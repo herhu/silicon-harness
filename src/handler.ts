@@ -255,6 +255,10 @@ function isRealModel(source: unknown): source is LLM {
   );
 }
 
+function cleanStreamReasoningChunk(text: string): string {
+  return text.replace(/__LM_STUDIO_INTERNAL_LSEP_SYNTHETIC_REASONING_END_[0-9a-fA-F]+__/g, "");
+}
+
 function buildRingDriftNote(rawPct: number, sentPct: number): string {
   return (
     `ℹ️ LM Studio's bottom-right ring counts the visible transcript (${rawPct}%), ` +
@@ -1057,9 +1061,12 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
               includeInContext: false,
               style: { type: "thinking" },
             });
-            thinkingBlock.appendText(fragment.content, { tokensCount: fragment.tokensCount });
+            const cleanThink = cleanStreamReasoningChunk(fragment.content);
+            if (cleanThink) {
+              thinkingBlock.appendText(cleanThink, { tokensCount: fragment.tokensCount });
+            }
             if (fragment.reasoningType === "reasoning") {
-              const tripped = watchdog.feed(fragment.content, fragment.tokensCount);
+              const tripped = watchdog.feed(cleanThink, fragment.tokensCount);
               if (tripped) {
                 loopAbort.abort();
                 void pred.cancel();
@@ -1134,9 +1141,12 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
               includeInContext: false,
               style: { type: "thinking" },
             });
-            thinkingBlock.appendText(fragment.content, { tokensCount: fragment.tokensCount });
+            const cleanThink = cleanStreamReasoningChunk(fragment.content);
+            if (cleanThink) {
+              thinkingBlock.appendText(cleanThink, { tokensCount: fragment.tokensCount });
+            }
             if (fragment.reasoningType === "reasoning") {
-              const tripped = watchdog.feed(fragment.content, fragment.tokensCount);
+              const tripped = watchdog.feed(cleanThink, fragment.tokensCount);
               if (tripped) {
                 loopAbort.abort();
               }

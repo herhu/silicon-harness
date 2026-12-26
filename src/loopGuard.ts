@@ -140,10 +140,25 @@ function stableJson(value: unknown): string {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(",")}}`;
 }
 
+const DEVICE_DISCONNECT_RE =
+  /no devices\/emulators found|device offline|device unauthorized|waiting for device|more than one device|device '.*' not found/i;
+
+function serializeResultText(res: unknown): string {
+  if (typeof res === "string") return res;
+  try {
+    return JSON.stringify(res ?? "");
+  } catch {
+    return String(res ?? "");
+  }
+}
+
 /**
- * Wraps every MCP / RemoteTool implementation with TWO resilience layers:
+ * Wraps every MCP / RemoteTool implementation with THREE resilience layers:
  * 1. Identical Tool-Call Loop Guard: blocks calling the exact same tool+args >= 3 times in one turn.
- * 2. Crash-Proof MCP Timeout Shield: catches `-32001` 60s timeouts & tool errors so `source.act()`
+ * 2. Interactive Device-Reconnect Pause: when `adb` / device tools report a disconnected or
+ *    unauthorized phone, pauses mid-turn using LM Studio's native Allow/Deny modal so the user
+ *    can plug in the phone and click Allow to retry immediately in the same turn.
+ * 3. Crash-Proof MCP Timeout Shield: catches `-32001` 60s timeouts & tool errors so `source.act()`
  *    never crashes the turn or loses prefill work.
  */
 export function wrapToolsForResilience(
@@ -152,6 +167,7 @@ export function wrapToolsForResilience(
   maxIdenticalCalls = 3,
 ): Tool[] {
   const callCounts = new Map<string, number>();
+  let nextPauseCallId = 90000;
 
   return tools.map((t) => {
     const anyTool = t as unknown as {
@@ -192,30 +208,82 @@ export function wrapToolsForResilience(
           });
         }
 
-        // Layer 2: Crash-proof MCP -32001 timeout & error recovery
-        try {
-          return await origImpl(params, ctx);
-        } catch (err) {
-          if (ctl.abortSignal.aborted) throw err;
-          const rawMsg = err instanceof Error ? err.message : String(err);
-          const isTimeout = /32001|timed?\s*out|ETIMEDOUT/i.test(rawMsg);
+        // Layer 2 & 3: Execute with crash-proof MCP shield + interactive device-reconnect pause
+        const runOnce = async (overrideParams: Record<string, unknown>) => {
+          try {
+            return { ok: true as const, value: await origImpl(overrideParams, ctx) };
+          } catch (err) {
+            if (ctl.abortSignal.aborted) throw err;
+            const rawMsg = err instanceof Error ? err.message : String(err);
+            const isTimeout = /32001|timed?\s*out|ETIMEDOUT/i.test(rawMsg);
+            try {
+              ctl.createStatus({
+                status: "error",
+                text: isTimeout
+                  ? `⏱️ Tool '${toolName}' hit MCP 60s timeout (-32001) — recovering cleanly`
+                  : `⚠️ Tool '${toolName}' error: ${rawMsg.split(/\r?\n/)[0].slice(0, 140)}`,
+              });
+            } catch {
+              // Ignore
+            }
+            return {
+              ok: false as const,
+              json: JSON.stringify({
+                ok: false,
+                error: isTimeout
+                  ? `MCP timeout (-32001, 60s limit) in tool '${toolName}'. Narrow your command/scope, add an explicit shell timeout/limit (e.g. head -n 100), or try a faster approach.`
+                  : `Tool '${toolName}' failed: ${rawMsg.split(/\r?\n/)[0].slice(0, 300)}`,
+              }),
+            };
+          }
+        };
+
+        const result = await runOnce(params);
+        if (!result.ok) return result.json;
+
+        const textOut = serializeResultText(result.value);
+        const match = textOut.match(DEVICE_DISCONNECT_RE);
+        if (match && !ctl.abortSignal.aborted) {
           try {
             ctl.createStatus({
-              status: "error",
-              text: isTimeout
-                ? `⏱️ Tool '${toolName}' hit MCP 60s timeout (-32001) — recovering cleanly`
-                : `⚠️ Tool '${toolName}' error: ${rawMsg.split(/\r?\n/)[0].slice(0, 140)}`,
+              status: "loading",
+              text: `📱 Device issue detected (${match[0]}) — plug in / unlock phone & click Allow to retry`,
+            });
+            const decision = await ctl.requestConfirmToolCall({
+              callId: nextPauseCallId++,
+              pluginIdentifier: "hernanhumana/silicon-harness",
+              name: `reconnect_device_and_retry_${toolName}`,
+              parameters: {
+                action: "Connect your phone / accept USB debugging prompt, then click Allow to retry immediately.",
+                detected: match[0],
+                original_tool: toolName,
+              },
+            });
+            if (decision.type === "allow") {
+              ctl.createStatus({
+                status: "loading",
+                text: `📱 Retrying '${toolName}' now...`,
+              });
+              const retried = await runOnce(decision.toolArgsOverride ?? params);
+              if (!retried.ok) return retried.json;
+              return retried.value;
+            }
+            ctl.createStatus({
+              status: "done",
+              text: `📱 Skipped device retry (${decision.denyReason || "user declined"})`,
+            });
+            return JSON.stringify({
+              ok: false,
+              user_skipped: true,
+              detected: match[0],
+              message: `Device was disconnected (${match[0]}) and the user chose not to reconnect it right now${decision.denyReason ? `: ${decision.denyReason}` : ""}. Continue with static/offline analysis instead.`,
             });
           } catch {
-            // Ignore
+            // Fall back to original output if modal is unavailable
           }
-          return JSON.stringify({
-            ok: false,
-            error: isTimeout
-              ? `MCP timeout (-32001, 60s limit) in tool '${toolName}'. Narrow your command/scope, add an explicit shell timeout/limit (e.g. head -n 100), or try a faster approach.`
-              : `Tool '${toolName}' failed: ${rawMsg.split(/\r?\n/)[0].slice(0, 300)}`,
-          });
         }
+
+        return result.value;
       },
     } as Tool;
   });
