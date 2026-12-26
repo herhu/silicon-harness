@@ -266,22 +266,36 @@ function buildRingDriftNote(rawPct: number, sentPct: number): string {
   );
 }
 
+function buildToolPluginMap(tools: Tool[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const t of tools) {
+    const anyT = t as unknown as { name?: string; pluginIdentifier?: string };
+    if (anyT.name && anyT.pluginIdentifier) {
+      map.set(anyT.name, anyT.pluginIdentifier);
+    }
+  }
+  return map;
+}
+
 /**
- * Runs a fast anti-loop recovery pass after the ThinkingLoopWatchdog breaks a runaway `<think>` loop,
- * delivering a clean final answer instead of leaving the user with an aborted turn.
+ * Runs a fast anti-loop recovery pass after the ThinkingLoopWatchdog breaks a runaway `<think>` loop.
+ * When tools are available, uses `source.act(...)` so the model executes real blue tool cards
+ * instead of printing raw `<tool_call>` XML as plain text!
  */
 async function runThinkingLoopRecovery(
   source: LLM,
   baseMessages: WireMessage[],
   watchdog: ThinkingLoopWatchdog,
   ctl: PredictionLoopHandlerController,
+  tools: Tool[] = [],
+  recordToolBlock?: (callId: number, block: ReturnType<typeof ctl.createContentBlock>, reqId?: string) => void,
 ): Promise<string> {
   const trip = watchdog.trip;
   if (!trip || ctl.abortSignal.aborted) return "";
 
   const recStatus = ctl.createStatus({
     status: "loading",
-    text: `⚡ Thinking loop broken (${trip.detail}) — generating final answer directly...`,
+    text: `⚡ Thinking loop broken (${trip.detail}) — ${tools.length > 0 ? "executing next step directly..." : "generating final answer directly..."}`,
   });
 
   const excerpt = watchdog.extractUsefulExcerpt(1400);
@@ -291,26 +305,66 @@ async function runThinkingLoopRecovery(
     `[ANTI-LOOP RECOVERY — DO NOT OVERTHINK OR REPEAT YOURSELF]\n` +
       `Your previous internal reasoning got stuck in a loop and was interrupted.\n` +
       `Useful notes already established:\n${excerpt}\n\n` +
-      `Output your concise, direct final answer right now with zero meta-commentary or further self-doubt.`,
+      (tools.length > 0
+        ? `Execute your next tool call immediately OR output your concise final answer right now with zero further <think> loops.`
+        : `Output your concise, direct final answer right now with zero meta-commentary or further self-doubt.`),
   );
 
-  const block = ctl.createContentBlock();
+  let activeBlock: ReturnType<typeof ctl.createContentBlock> | undefined;
+  const mainBlock = () => (activeBlock ??= ctl.createContentBlock());
   let finalText = "";
-  const pred = source.respond(recoveryChat, {
-    repeatPenalty: 1.15,
-    temperature: 0.6,
-    maxTokens: 2048,
-    contextOverflowPolicy: "stopAtLimit",
-    onPredictionFragment: (frag) => {
-      if (ctl.abortSignal.aborted) return;
-      if (frag.reasoningType === "none") {
-        finalText += frag.content;
-        block.appendText(frag.content, { tokensCount: frag.tokensCount });
-      }
-    },
-  });
-  ctl.onAborted(() => void pred.cancel());
-  await pred.result();
+
+  if (tools.length > 0) {
+    const toolPluginMap = buildToolPluginMap(tools);
+    await source.act(recoveryChat, tools, {
+      signal: ctl.abortSignal,
+      repeatPenalty: 1.15,
+      temperature: 0.6,
+      contextOverflowPolicy: "stopAtLimit",
+      onRoundStart: (roundIndex) => {
+        if (roundIndex > 0) activeBlock = undefined;
+      },
+      onPredictionCompleted: (res) => {
+        const text = (res.nonReasoningContent || res.content || "").trim();
+        if (text) finalText = text;
+      },
+      onPredictionFragment: (frag) => {
+        if (ctl.abortSignal.aborted) return;
+        if (frag.reasoningType === "none") {
+          finalText += frag.content;
+          mainBlock().appendText(frag.content, { tokensCount: frag.tokensCount });
+        }
+      },
+      onToolCallRequestFinalized: (_roundIndex, callId, info) => {
+        if (ctl.abortSignal.aborted) return;
+        const b = mainBlock();
+        recordToolBlock?.(callId, b, info.toolCallRequest.id);
+        b.appendToolRequest({
+          callId,
+          toolCallRequestId: info.toolCallRequest.id,
+          name: info.toolCallRequest.name,
+          parameters: info.toolCallRequest.arguments ?? {},
+          pluginIdentifier: toolPluginMap.get(info.toolCallRequest.name),
+        });
+      },
+    });
+  } else {
+    const pred = source.respond(recoveryChat, {
+      repeatPenalty: 1.15,
+      temperature: 0.6,
+      maxTokens: 2048,
+      contextOverflowPolicy: "stopAtLimit",
+      onPredictionFragment: (frag) => {
+        if (ctl.abortSignal.aborted) return;
+        if (frag.reasoningType === "none") {
+          finalText += frag.content;
+          mainBlock().appendText(frag.content, { tokensCount: frag.tokensCount });
+        }
+      },
+    });
+    ctl.onAborted(() => void pred.cancel());
+    await pred.result();
+  }
 
   try {
     recStatus.setState({
@@ -830,8 +884,34 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       });
     }
 
-    // Wrap every tool with Identical Tool-Call Loop Guard + Crash-Proof MCP -32001 Timeout Shield!
-    const resilientTools = wrapToolsForResilience(effectiveTools, ctl, 3);
+    // Track active tool-call blocks by callId so we can populate their blue UI Result card cleanly
+    const toolBlocks = new Map<
+      number,
+      { block: ReturnType<typeof ctl.createContentBlock>; reqId?: string }
+    >();
+    const recordToolBlock = (
+      callId: number,
+      block: ReturnType<typeof ctl.createContentBlock>,
+      reqId?: string,
+    ) => {
+      toolBlocks.set(callId, { block, reqId });
+    };
+
+    // Wrap every tool with Identical Tool-Call Loop Guard + Interactive Device-Reconnect Pause + MCP Shield + Pretty Result Card
+    const toolPluginMap = buildToolPluginMap(effectiveTools);
+    const resilientTools = wrapToolsForResilience(effectiveTools, ctl, {
+      maxIdenticalCalls: 3,
+      onToolResult: (callId, formattedUiText) => {
+        if (callId === undefined) return;
+        const entry = toolBlocks.get(callId);
+        if (!entry) return;
+        entry.block.appendToolResult({
+          callId,
+          toolCallRequestId: entry.reqId,
+          content: formattedUiText,
+        });
+      },
+    });
 
     // Prefix-Stability Ordering: Learned Permanent Rules → Pinned Plan → Conversation History
     let preparedWire: WireMessage[];
@@ -1156,11 +1236,14 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         onToolCallRequestFinalized: (_roundIndex, callId, info) => {
           markPrefillDone();
           if (loopAbort.signal.aborted) return;
-          mainBlock().appendToolRequest({
+          const b = mainBlock();
+          recordToolBlock(callId, b, info.toolCallRequest.id);
+          b.appendToolRequest({
             callId,
             toolCallRequestId: info.toolCallRequest.id,
             name: info.toolCallRequest.name,
             parameters: info.toolCallRequest.arguments ?? {},
+            pluginIdentifier: toolPluginMap.get(info.toolCallRequest.name),
           });
         },
       });
@@ -1170,7 +1253,14 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
     if (watchdog.trip && !ctl.abortSignal.aborted) {
       markPrefillDone();
-      const recovered = await runThinkingLoopRecovery(source, compactResp.messages, watchdog, ctl);
+      const recovered = await runThinkingLoopRecovery(
+        source,
+        compactResp.messages,
+        watchdog,
+        ctl,
+        resilientTools,
+        recordToolBlock,
+      );
       if (recovered) generatedOutput = recovered;
     }
 

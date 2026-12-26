@@ -153,6 +153,64 @@ function serializeResultText(res: unknown): string {
 }
 
 /**
+ * Formats tool results into clean, human-readable text/JSON for LM Studio's blue tool card,
+ * unwrapping nested MCP `[{ type: "text", text: "{...}" }]` JSON strings so they aren't
+ * buried under escaped quotes.
+ */
+export function formatToolResultForUi(res: unknown): string {
+  const tryPrettyJson = (raw: string): string | null => {
+    const trimmed = raw.trim();
+    if (!(trimmed.startsWith("{") || trimmed.startsWith("["))) return null;
+    try {
+      const parsed = JSON.parse(trimmed);
+      // Unwrap MCP content array [{ type: "text", text: "..." }]
+      if (
+        Array.isArray(parsed) &&
+        parsed.length === 1 &&
+        parsed[0] &&
+        typeof parsed[0] === "object" &&
+        parsed[0].type === "text" &&
+        typeof parsed[0].text === "string"
+      ) {
+        const inner = parsed[0].text.trim();
+        const innerPretty = tryPrettyJson(inner);
+        return innerPretty ?? inner;
+      }
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>;
+        if (typeof rec.stdout === "string" && Object.keys(rec).length <= 3) {
+          const code = rec.exit_code !== undefined ? `exit_code: ${rec.exit_code}\n` : "";
+          const err = rec.stderr ? `\nstderr:\n${String(rec.stderr)}` : "";
+          return `${code}${rec.stdout}${err}`.trim();
+        }
+      }
+      return JSON.stringify(parsed, null, 2);
+    } catch {
+      return null;
+    }
+  };
+
+  if (typeof res === "string") {
+    return tryPrettyJson(res) ?? res;
+  }
+  if (Array.isArray(res)) {
+    const pretty = tryPrettyJson(JSON.stringify(res));
+    if (pretty) return pretty;
+  }
+  try {
+    const raw = JSON.stringify(res ?? "", null, 2);
+    return tryPrettyJson(raw) ?? raw;
+  } catch {
+    return String(res ?? "");
+  }
+}
+
+export interface ResilienceHooks {
+  maxIdenticalCalls?: number;
+  onToolResult?: (callId: number | undefined, formattedUiText: string) => void;
+}
+
+/**
  * Wraps every MCP / RemoteTool implementation with THREE resilience layers:
  * 1. Identical Tool-Call Loop Guard: blocks calling the exact same tool+args >= 3 times in one turn.
  * 2. Interactive Device-Reconnect Pause: when `adb` / device tools report a disconnected or
@@ -164,8 +222,13 @@ function serializeResultText(res: unknown): string {
 export function wrapToolsForResilience(
   tools: Tool[],
   ctl: PredictionLoopHandlerController,
-  maxIdenticalCalls = 3,
+  maxIdenticalCallsOrHooks: number | ResilienceHooks = 3,
 ): Tool[] {
+  const hooks: ResilienceHooks =
+    typeof maxIdenticalCallsOrHooks === "number"
+      ? { maxIdenticalCalls: maxIdenticalCallsOrHooks }
+      : maxIdenticalCallsOrHooks;
+  const maxIdenticalCalls = hooks.maxIdenticalCalls ?? 3;
   const callCounts = new Map<string, number>();
   let nextPauseCallId = 90000;
 
@@ -180,6 +243,19 @@ export function wrapToolsForResilience(
     if (typeof anyTool.implementation !== "function") return t;
     const origImpl = anyTool.implementation.bind(t);
     const toolName = anyTool.name ?? "mcp_tool";
+
+    const emitUiResult = (ctx: unknown, value: unknown) => {
+      if (!hooks.onToolResult) return;
+      const callId =
+        ctx && typeof ctx === "object" && "callId" in ctx && typeof (ctx as { callId: unknown }).callId === "number"
+          ? (ctx as { callId: number }).callId
+          : undefined;
+      try {
+        hooks.onToolResult(callId, formatToolResultForUi(value));
+      } catch {
+        // Ignore UI update errors
+      }
+    };
 
     return {
       ...t,
@@ -202,10 +278,12 @@ export function wrapToolsForResilience(
           } catch {
             // Ignore
           }
-          return JSON.stringify({
+          const blockedJson = JSON.stringify({
             ok: false,
             error: `Loop guard: you already called '${toolName}' with identical arguments ${count - 1} times in this turn. Do NOT repeat the same call — use different parameters or synthesize your findings for the user.`,
           });
+          emitUiResult(ctx, blockedJson);
+          return blockedJson;
         }
 
         // Layer 2 & 3: Execute with crash-proof MCP shield + interactive device-reconnect pause
@@ -239,7 +317,10 @@ export function wrapToolsForResilience(
         };
 
         const result = await runOnce(params);
-        if (!result.ok) return result.json;
+        if (!result.ok) {
+          emitUiResult(ctx, result.json);
+          return result.json;
+        }
 
         const textOut = serializeResultText(result.value);
         const match = textOut.match(DEVICE_DISCONNECT_RE);
@@ -265,24 +346,31 @@ export function wrapToolsForResilience(
                 text: `📱 Retrying '${toolName}' now...`,
               });
               const retried = await runOnce(decision.toolArgsOverride ?? params);
-              if (!retried.ok) return retried.json;
+              if (!retried.ok) {
+                emitUiResult(ctx, retried.json);
+                return retried.json;
+              }
+              emitUiResult(ctx, retried.value);
               return retried.value;
             }
             ctl.createStatus({
               status: "done",
               text: `📱 Skipped device retry (${decision.denyReason || "user declined"})`,
             });
-            return JSON.stringify({
+            const skippedJson = JSON.stringify({
               ok: false,
               user_skipped: true,
               detected: match[0],
               message: `Device was disconnected (${match[0]}) and the user chose not to reconnect it right now${decision.denyReason ? `: ${decision.denyReason}` : ""}. Continue with static/offline analysis instead.`,
             });
+            emitUiResult(ctx, skippedJson);
+            return skippedJson;
           } catch {
             // Fall back to original output if modal is unavailable
           }
         }
 
+        emitUiResult(ctx, result.value);
         return result.value;
       },
     } as Tool;
