@@ -4,6 +4,8 @@ import * as path from "node:path";
 import type { Tool } from "@lmstudio/sdk";
 import type { WireMessage } from "./fallback";
 
+import { callRustRpcSync } from "./rustBridge";
+
 export type PlanStatus = "draft" | "approved";
 
 export interface PlanRecord {
@@ -35,6 +37,20 @@ export function filterReadOnlyTools(tools: Tool[]): {
   allowed: Tool[];
   blockedNames: string[];
 } {
+  // Prefer Pure Rust Rattle-contract tool gate when binary is present
+  const names = tools.map((t) => t.name ?? "unnamed_tool");
+  const rustRes = callRustRpcSync<{ allowed: string[]; blocked: string[] }>({
+    op: "gate_tools",
+    tool_names: names,
+  });
+  if (rustRes && Array.isArray(rustRes.allowed)) {
+    const allowSet = new Set(rustRes.allowed);
+    return {
+      allowed: tools.filter((t) => allowSet.has(t.name ?? "unnamed_tool")),
+      blockedNames: rustRes.blocked ?? [],
+    };
+  }
+
   const allowed: Tool[] = [];
   const blockedNames: string[] = [];
 
@@ -61,6 +77,8 @@ function slugifyGoal(goal: string): string {
 }
 
 export function loadActivePlan(): PlanRecord | undefined {
+  const rustRes = callRustRpcSync<{ plan: PlanRecord | null }>({ op: "plan_load" });
+  if (rustRes) return rustRes.plan ?? undefined;
   try {
     if (!fs.existsSync(ACTIVE_PLAN_FILE)) return undefined;
     const rec = JSON.parse(fs.readFileSync(ACTIVE_PLAN_FILE, "utf8")) as PlanRecord;
@@ -76,6 +94,14 @@ export function loadActivePlan(): PlanRecord | undefined {
 }
 
 export function saveActivePlan(goal: string, markdown: string, status: PlanStatus = "draft"): PlanRecord {
+  const rustRes = callRustRpcSync<{ plan: PlanRecord }>({
+    op: "plan_save",
+    goal,
+    markdown,
+    status,
+  });
+  if (rustRes?.plan) return rustRes.plan;
+
   fs.mkdirSync(PLANS_DIR, { recursive: true });
   const existing = loadActivePlan();
   const nowIso = new Date().toISOString();
@@ -99,6 +125,9 @@ export function saveActivePlan(goal: string, markdown: string, status: PlanStatu
 }
 
 export function approveActivePlan(): PlanRecord | undefined {
+  const rustRes = callRustRpcSync<{ plan: PlanRecord | null }>({ op: "plan_approve" });
+  if (rustRes) return rustRes.plan ?? undefined;
+
   const rec = loadActivePlan();
   if (!rec) return undefined;
   rec.status = "approved";
@@ -108,6 +137,9 @@ export function approveActivePlan(): PlanRecord | undefined {
 }
 
 export function clearActivePlan(): boolean {
+  const rustRes = callRustRpcSync<{ cleared: boolean }>({ op: "plan_clear" });
+  if (rustRes) return Boolean(rustRes.cleared);
+
   try {
     if (fs.existsSync(ACTIVE_PLAN_FILE)) {
       fs.unlinkSync(ACTIVE_PLAN_FILE);

@@ -3,6 +3,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { WireMessage } from "./fallback";
 
+import { callRustRpcSync } from "./rustBridge";
+
 export interface LearnedSkillSummary {
   slug: string;
   name: string;
@@ -52,6 +54,9 @@ export function getSkillsDirPath(): string {
 }
 
 export function loadRules(): string[] {
+  const rustRes = callRustRpcSync<{ rules: string[] }>({ op: "learn_list" });
+  if (rustRes && Array.isArray(rustRes.rules)) return rustRes.rules;
+
   try {
     if (!fs.existsSync(RULES_FILE)) return [];
     const raw = fs.readFileSync(RULES_FILE, "utf8");
@@ -87,6 +92,12 @@ export function saveRules(rules: string[]): void {
 }
 
 export function addRule(ruleText: string): { added: boolean; total: number; filePath: string } {
+  const rustRes = callRustRpcSync<{ added: boolean; total: number; filePath: string }>({
+    op: "learn_add_rule",
+    rule: ruleText,
+  });
+  if (rustRes && typeof rustRes.total === "number") return rustRes;
+
   const clean = ruleText.replace(/\s+/g, " ").trim();
   const current = loadRules();
   const exists = current.some((r) => r.toLowerCase() === clean.toLowerCase());
@@ -98,6 +109,14 @@ export function addRule(ruleText: string): { added: boolean; total: number; file
 }
 
 export function removeRuleByIndex(oneBasedIdx: number): { removed?: string; remaining: number } {
+  const rustRes = callRustRpcSync<{ removed?: string | null; remaining: number }>({
+    op: "learn_remove_rule",
+    index: oneBasedIdx,
+  });
+  if (rustRes && typeof rustRes.remaining === "number") {
+    return { removed: rustRes.removed ?? undefined, remaining: rustRes.remaining };
+  }
+
   const current = loadRules();
   const idx = oneBasedIdx - 1;
   if (idx < 0 || idx >= current.length) {
@@ -109,6 +128,9 @@ export function removeRuleByIndex(oneBasedIdx: number): { removed?: string; rema
 }
 
 export function clearAllRules(): number {
+  const rustRes = callRustRpcSync<{ cleared: number }>({ op: "learn_clear_rules" });
+  if (rustRes && typeof rustRes.cleared === "number") return rustRes.cleared;
+
   const count = loadRules().length;
   saveRules([]);
   return count;
@@ -130,6 +152,9 @@ export function saveLearnedSkill(name: string, description: string, body: string
 }
 
 export function listLearnedSkills(): LearnedSkillSummary[] {
+  const rustRes = callRustRpcSync<{ skills: LearnedSkillSummary[] }>({ op: "learn_list" });
+  if (rustRes && Array.isArray(rustRes.skills)) return rustRes.skills;
+
   try {
     if (!fs.existsSync(SKILLS_DIR)) return [];
     const files = fs.readdirSync(SKILLS_DIR).filter((f) => f.endsWith(".md")).sort();

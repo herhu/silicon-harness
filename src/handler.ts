@@ -16,6 +16,7 @@ import {
   type WireMessage,
   runTsFallbackCompact,
 } from "./fallback";
+import { callRustCompactAsync, callRustRpcSync, hasRustEngine } from "./rustBridge";
 import {
   addRule,
   buildLearnExtractionPrompt,
@@ -43,53 +44,13 @@ import {
   saveActivePlan,
 } from "./plan";
 
-const RUST_BIN =
-  process.env.SILICON_HARNESS_BIN ??
-  path.join(
-    os.homedir(),
-    "projects",
-    "harness-compact",
-    "target",
-    "release",
-    "silicon-harness",
-  );
-
-function callRustBinary(payload: CompactBridgePayload): Promise<CompactBridgeResponse> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(RUST_BIN, ["--compact-stdin"], {
-      stdio: ["pipe", "pipe", "pipe"],
-      env: process.env,
-    });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (d) => {
-      stdout += d.toString();
-    });
-    child.stderr.on("data", (d) => {
-      stderr += d.toString();
-    });
-    child.on("error", (err) => reject(err));
-    child.on("close", (code) => {
-      if (code !== 0) {
-        reject(new Error(`silicon-harness --compact-stdin exited ${code}: ${stderr.trim()}`));
-        return;
-      }
-      try {
-        const parsed = JSON.parse(stdout.trim()) as Omit<CompactBridgeResponse, "engine">;
-        resolve({ ...parsed, engine: "rust" });
-      } catch (e) {
-        reject(new Error(`Invalid JSON from Rust bridge: ${String(e)}`));
-      }
-    });
-    child.stdin.write(JSON.stringify(payload));
-    child.stdin.end();
-  });
-}
-
 async function compactMessages(payload: CompactBridgePayload): Promise<CompactBridgeResponse> {
-  if (fs.existsSync(RUST_BIN)) {
+  if (hasRustEngine()) {
     try {
-      return await callRustBinary(payload);
+      const parsed = await callRustCompactAsync<Omit<CompactBridgeResponse, "engine">>(
+        payload as unknown as Record<string, unknown>,
+      );
+      return { ...parsed, engine: "rust" };
     } catch {
       // Fall back cleanly to pure-TS engine
     }
