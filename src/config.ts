@@ -1,0 +1,55 @@
+import { createConfigSchematics } from "@lmstudio/sdk";
+
+/**
+ * Minimal, non-overlapping configuration (4 clean knobs total).
+ */
+export const configSchematics = createConfigSchematics()
+  .field(
+    "autoCompact",
+    "boolean",
+    {
+      displayName: "Auto-compact (HybridThreeTier)",
+      subtitle:
+        "Automatically run 1ms Tier-1 tool pruning & KV-safe compaction when context crosses threshold (uses Rust silicon-harness if installed, pure-TS fallback otherwise).",
+    },
+    true,
+  )
+  .field(
+    "triggerPercent",
+    "numeric",
+    {
+      displayName: "Trigger threshold (% of context)",
+      subtitle: "Compact when prompt tokens cross this share of the model window.",
+      min: 40,
+      max: 92,
+      int: true,
+      slider: { step: 5, min: 40, max: 92 },
+    },
+    75,
+  )
+  .field(
+    "keepRecentTokens",
+    "numeric",
+    {
+      displayName: "Keep recent verbatim (tokens)",
+      subtitle: "Most recent turns preserved untouched at full fidelity.",
+      min: 512,
+      max: 32000,
+      int: true,
+    },
+    6000,
+  )
+  .field(
+    "maxThinkingTokens",
+    "numeric",
+    {
+      displayName: "Thinking-loop breaker ceiling (tokens, 0 = off)",
+      subtitle:
+        "Auto-detects <think> loops and breaks runaway reasoning past this cap, then recovers with a clean final answer.",
+      min: 0,
+      max: 16000,
+      int: true,
+    },
+    3000,
+  )
+  .build();

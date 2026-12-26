@@ -1,0 +1,19 @@
+{
+  "name": "lms-plugin-silicon-harness",
+  "version": "1.0.0",
+  "description": "Full local AI agent harness for LM Studio: read-only /plan mode, persistent /learn memory, KV-cache /compact & /rescue with engine-verified llama.cpp meter, live thinking-loop circuit breaker, and crash-proof MCP timeout recovery.",
+  "main": "index.js",
+  "scripts": {
+    "dev": "lms dev",
+    "push": "lms push --write-revision",
+    "typecheck": "tsc --noEmit"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@lmstudio/sdk": "^1.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0"
+  }
+}

@@ -1,0 +1,98 @@
+{
+  "identifier": "@local:silicon-qwen-fastnothink",
+  "name": "Silicon-Qwen-FastNoThink",
+  "changed": false,
+  "operation": {
+    "fields": [
+      {
+        "key": "llm.prediction.temperature",
+        "value": 0.35
+      },
+      {
+        "key": "llm.prediction.topPSampling",
+        "value": {
+          "checked": true,
+          "value": 0.9
+        }
+      },
+      {
+        "key": "llm.prediction.minPSampling",
+        "value": {
+          "checked": true,
+          "value": 0.05
+        }
+      },
+      {
+        "key": "llm.prediction.topKSampling",
+        "value": 20
+      },
+      {
+        "key": "llm.prediction.repeatPenalty",
+        "value": {
+          "checked": true,
+          "value": 1.1
+        }
+      },
+      {
+        "key": "llm.prediction.llama.presencePenalty",
+        "value": {
+          "checked": true,
+          "value": 0.8
+        }
+      },
+      {
+        "key": "llm.prediction.reasoning.budgetTokens",
+        "value": {
+          "checked": true,
+          "value": 0
+        }
+      },
+      {
+        "key": "ext.virtualModel.customField.qwen.qwen435bA3b.enableThinking",
+        "value": false
+      },
+      {
+        "key": "ext.virtualModel.customField.qwen.qwen435bA3b.preserveThinking",
+        "value": false
+      },
+      {
+        "key": "ext.virtualModel.customField.qwen.qwen435bA3b.reasoningEffort",
+        "value": "off"
+      },
+      {
+        "key": "ext.virtualModel.customField.qwen.qwen3.59b.enableThinking",
+        "value": false
+      }
+    ]
+  },
+  "load": {
+    "fields": [
+      {
+        "key": "llm.load.contextLength",
+        "value": 65536
+      },
+      {
+        "key": "llm.load.offloadKVCacheToGpu",
+        "value": true
+      },
+      {
+        "key": "llm.load.llama.flashAttention",
+        "value": true
+      },
+      {
+        "key": "llm.load.llama.kCacheQuantizationType",
+        "value": {
+          "checked": true,
+          "value": "q8_0"
+        }
+      },
+      {
+        "key": "llm.load.llama.vCacheQuantizationType",
+        "value": {
+          "checked": true,
+          "value": "q8_0"
+        }
+      }
+    ]
+  }
+}

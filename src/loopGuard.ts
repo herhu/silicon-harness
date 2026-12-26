@@ -1,0 +1,222 @@
+import * as crypto from "node:crypto";
+import type { PredictionLoopHandlerController, Tool } from "@lmstudio/sdk";
+
+export interface LoopTripResult {
+  tripped: boolean;
+  reason: "phrase_repetition" | "dithering_spiral" | "token_budget" | null;
+  detail: string;
+  reasoningTokens: number;
+}
+
+const DITHER_RE =
+  /\b(wait,\s*let me|actually,\s*wait|hold on,\s*let me|let me double[- ]check|let me re-?verify|wait a second|no,\s*wait|hmm,\s*wait)\b/gi;
+
+function normalizeClause(s: string): string {
+  return s
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Real-time streaming `<think>` loop watchdog.
+ * Zero-allocation-heavy O(1) sliding window check on every streamed reasoning fragment.
+ */
+export class ThinkingLoopWatchdog {
+  private readonly maxThinkingTokens: number;
+  private reasoningTokens = 0;
+  private buffer = "";
+  private clauseCounts = new Map<string, number>();
+  private ditherHits = 0;
+  private trippedResult: LoopTripResult | null = null;
+  private lastScannedIdx = 0;
+
+  constructor(maxThinkingTokens: number) {
+    this.maxThinkingTokens = Math.max(0, maxThinkingTokens);
+  }
+
+  get totalReasoningTokens(): number {
+    return this.reasoningTokens;
+  }
+
+  get capturedReasoning(): string {
+    return this.buffer;
+  }
+
+  get trip(): LoopTripResult | null {
+    return this.trippedResult;
+  }
+
+  /**
+   * Feed a streamed reasoning fragment. Returns a tripped result the instant a loop or cap is hit.
+   */
+  feed(chunk: string, tokensCount: number): LoopTripResult | null {
+    if (this.trippedResult) return this.trippedResult;
+    if (this.maxThinkingTokens === 0) {
+      this.reasoningTokens += Math.max(0, tokensCount);
+      return null;
+    }
+
+    const tokInc = tokensCount > 0 ? tokensCount : Math.ceil(chunk.length / 4);
+    this.reasoningTokens += tokInc;
+    this.buffer += chunk;
+
+    // 1. Hard thinking token ceiling
+    if (this.reasoningTokens >= this.maxThinkingTokens) {
+      this.trippedResult = {
+        tripped: true,
+        reason: "token_budget",
+        detail: `reasoning exceeded ${this.maxThinkingTokens.toLocaleString()} tok cap`,
+        reasoningTokens: this.reasoningTokens,
+      };
+      return this.trippedResult;
+    }
+
+    // 2. Scan newly completed sentences/lines for repetition or dithering spirals
+    const unscanned = this.buffer.slice(this.lastScannedIdx);
+    const boundaryIdx = Math.max(
+      unscanned.lastIndexOf("\n"),
+      unscanned.lastIndexOf(". "),
+      unscanned.lastIndexOf("? "),
+      unscanned.lastIndexOf("! "),
+    );
+    if (boundaryIdx >= 20) {
+      const ready = unscanned.slice(0, boundaryIdx + 1);
+      this.lastScannedIdx += boundaryIdx + 1;
+
+      const ditherMatches = ready.match(DITHER_RE);
+      if (ditherMatches) {
+        this.ditherHits += ditherMatches.length;
+        if (this.ditherHits >= 8 && this.reasoningTokens >= 400) {
+          this.trippedResult = {
+            tripped: true,
+            reason: "dithering_spiral",
+            detail: `${this.ditherHits} self-doubt resets in ${this.reasoningTokens.toLocaleString()} reasoning tok`,
+            reasoningTokens: this.reasoningTokens,
+          };
+          return this.trippedResult;
+        }
+      }
+
+      const clauses = ready.split(/(?<=[.?!\n])\s+/);
+      for (const rawClause of clauses) {
+        const norm = normalizeClause(rawClause);
+        if (norm.length < 28) continue;
+        // Bucket by first 96 chars to catch near-identical repeated sentences
+        const key = norm.slice(0, 96);
+        const count = (this.clauseCounts.get(key) ?? 0) + 1;
+        this.clauseCounts.set(key, count);
+        if (count >= 3) {
+          this.trippedResult = {
+            tripped: true,
+            reason: "phrase_repetition",
+            detail: `repeated phrase ${count}x ("${key.slice(0, 48)}…") at ${this.reasoningTokens.toLocaleString()} tok`,
+            reasoningTokens: this.reasoningTokens,
+          };
+          return this.trippedResult;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Extracts a compact, non-looping excerpt of the useful initial reasoning for the recovery pass.
+   */
+  extractUsefulExcerpt(maxChars = 1400): string {
+    const trimmed = this.buffer.trim();
+    if (trimmed.length <= maxChars) return trimmed;
+    return `${trimmed.slice(0, maxChars)}\n...[truncated runaway reasoning loop]`;
+  }
+}
+
+function stableJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(",")}}`;
+}
+
+/**
+ * Wraps every MCP / RemoteTool implementation with TWO resilience layers:
+ * 1. Identical Tool-Call Loop Guard: blocks calling the exact same tool+args >= 3 times in one turn.
+ * 2. Crash-Proof MCP Timeout Shield: catches `-32001` 60s timeouts & tool errors so `source.act()`
+ *    never crashes the turn or loses prefill work.
+ */
+export function wrapToolsForResilience(
+  tools: Tool[],
+  ctl: PredictionLoopHandlerController,
+  maxIdenticalCalls = 3,
+): Tool[] {
+  const callCounts = new Map<string, number>();
+
+  return tools.map((t) => {
+    const anyTool = t as unknown as {
+      name?: string;
+      implementation?: (
+        params: Record<string, unknown>,
+        ctx: unknown,
+      ) => Promise<unknown> | unknown;
+    };
+    if (typeof anyTool.implementation !== "function") return t;
+    const origImpl = anyTool.implementation.bind(t);
+    const toolName = anyTool.name ?? "mcp_tool";
+
+    return {
+      ...t,
+      implementation: async (params: Record<string, unknown>, ctx: unknown) => {
+        // Layer 1: Identical tool-call loop detection
+        const sigHash = crypto
+          .createHash("sha256")
+          .update(`${toolName}:${stableJson(params ?? {})}`)
+          .digest("hex")
+          .slice(0, 16);
+        const count = (callCounts.get(sigHash) ?? 0) + 1;
+        callCounts.set(sigHash, count);
+
+        if (count >= maxIdenticalCalls) {
+          try {
+            ctl.createStatus({
+              status: "done",
+              text: `⚡ Tool-call loop guard blocked repeated '${toolName}' call (#${count})`,
+            });
+          } catch {
+            // Ignore
+          }
+          return JSON.stringify({
+            ok: false,
+            error: `Loop guard: you already called '${toolName}' with identical arguments ${count - 1} times in this turn. Do NOT repeat the same call — use different parameters or synthesize your findings for the user.`,
+          });
+        }
+
+        // Layer 2: Crash-proof MCP -32001 timeout & error recovery
+        try {
+          return await origImpl(params, ctx);
+        } catch (err) {
+          if (ctl.abortSignal.aborted) throw err;
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const isTimeout = /32001|timed?\s*out|ETIMEDOUT/i.test(rawMsg);
+          try {
+            ctl.createStatus({
+              status: "error",
+              text: isTimeout
+                ? `⏱️ Tool '${toolName}' hit MCP 60s timeout (-32001) — recovering cleanly`
+                : `⚠️ Tool '${toolName}' error: ${rawMsg.split(/\r?\n/)[0].slice(0, 140)}`,
+            });
+          } catch {
+            // Ignore
+          }
+          return JSON.stringify({
+            ok: false,
+            error: isTimeout
+              ? `MCP timeout (-32001, 60s limit) in tool '${toolName}'. Narrow your command/scope, add an explicit shell timeout/limit (e.g. head -n 100), or try a faster approach.`
+              : `Tool '${toolName}' failed: ${rawMsg.split(/\r?\n/)[0].slice(0, 300)}`,
+          });
+        }
+      },
+    } as Tool;
+  });
+}
