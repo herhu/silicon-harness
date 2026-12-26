@@ -9,6 +9,7 @@ import {
   type PredictionLoopHandlerController,
   type Tool,
 } from "@lmstudio/sdk";
+import { selectAdaptivePhase } from "./adaptiveMode";
 import { configSchematics } from "./config";
 import {
   type CompactBridgePayload,
@@ -858,10 +859,32 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       toolBlocks.set(callId, { block, reqId });
     };
 
-    // Wrap every tool with Identical Tool-Call Loop Guard + Interactive Device-Reconnect Pause + MCP Shield + Pretty Result Card
+    // Adaptive 2-Phase Router: FAST_EXEC (384 thinking cap) vs DEEP_REASON (full cap)
+    // Appends only a tail directive so the Frozen KV Prefix (messages[0]) stays 100% cached!
+    const phase = selectAdaptivePhase(lastText, cfg.get("maxThinkingTokens"), {
+      isPlanTurn: isPlanCreationTurn,
+      hasActiveApprovedPlan: activePlan?.status === "approved",
+    });
+
+    // Live Under-the-Hood Telemetry HUD (shows phase, round, tok/s, thinking progress, and tool timer)
+    let hudStatus: ReturnType<typeof ctl.createStatus> | undefined;
+    const setHudText = (status: "loading" | "done" | "error", text: string) => {
+      try {
+        if (!hudStatus) {
+          hudStatus = ctl.createStatus({ status, text });
+        } else {
+          hudStatus.setState({ status, text });
+        }
+      } catch {
+        // Ignore if controller closed
+      }
+    };
+
+    // Wrap every tool with Identical Tool-Call Loop Guard + Live Tool Timer + Device-Reconnect Pause + MCP Shield + Pretty Result Card
     const toolPluginMap = buildToolPluginMap(effectiveTools);
     const resilientTools = wrapToolsForResilience(effectiveTools, ctl, {
       maxIdenticalCalls: 3,
+      onToolStatus: (text) => setHudText("loading", text),
       onToolResult: (callId, formattedUiText) => {
         if (callId === undefined) return;
         const entry = toolBlocks.get(callId);
@@ -888,6 +911,18 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       ];
     } else {
       preparedWire = injectPinnedPlan(injectLearnedMemory(wireMessages), activePlan);
+      if (phase.tailDirective && preparedWire.length > 0) {
+        const lastIdx = preparedWire.length - 1;
+        if (preparedWire[lastIdx].role === "user") {
+          preparedWire = [
+            ...preparedWire.slice(0, lastIdx),
+            {
+              ...preparedWire[lastIdx],
+              content: `${preparedWire[lastIdx].content}\n\n${phase.tailDirective}`,
+            },
+          ];
+        }
+      }
     }
 
     const compactResp = await compactMessages({
@@ -987,7 +1022,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       try {
         prefillStatus.setState({
           status: "done",
-          text: `Real context: ${displayTok} / ${contextLength.toLocaleString()} tok ${renderBar(effectiveTok / contextLength)} ${effectivePct}%${savedStr}${verifiedStr}${kvStr}${ttftStr}${planBadge}`,
+          text: `Real context: ${displayTok} / ${contextLength.toLocaleString()} tok ${renderBar(effectiveTok / contextLength)} ${effectivePct}%${savedStr}${verifiedStr}${kvStr}${ttftStr}${planBadge} · ${phase.phase === "fast_exec" ? "⚡ FAST_EXEC" : "🧠 DEEP_REASON"}`,
         });
       } catch {
         // Ignore
@@ -1032,8 +1067,26 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       }
     });
 
-    const watchdog = new ThinkingLoopWatchdog(cfg.get("maxThinkingTokens"));
+    const watchdog = new ThinkingLoopWatchdog(phase.thinkingCap);
     let generatedOutput = "";
+    let currentRound = 1;
+    let genTokInRound = 0;
+    let genStartMs = Date.now();
+    let lastHudUpdateMs = 0;
+
+    const updateGenHud = (isThinking: boolean) => {
+      const now = Date.now();
+      if (now - lastHudUpdateMs < 1200) return;
+      lastHudUpdateMs = now;
+      const elapsedSec = Math.max(0.5, (now - genStartMs) / 1000);
+      const tps = (genTokInRound / elapsedSec).toFixed(1);
+      const modeTag = phase.phase === "fast_exec" ? "⚡ FAST_EXEC" : "🧠 DEEP";
+      const capStr = phase.thinkingCap > 0 ? `/${phase.thinkingCap.toLocaleString()}` : "";
+      const detail = isThinking
+        ? `Thinking ${watchdog.totalReasoningTokens.toLocaleString()}${capStr} tok`
+        : `Generating ${genTokInRound} tok`;
+      setHudText("loading", `${modeTag} · Round ${currentRound} · ${detail} · ${tps} tok/s`);
+    };
 
     const maybePersistPlan = () => {
       if (ctl.abortSignal.aborted) return;
@@ -1088,15 +1141,19 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const mainBlock = () => (activeBlock ??= ctl.createContentBlock());
 
       const pred = source.respond(view, {
+        temperature: phase.temperature,
+        repeatPenalty: phase.repeatPenalty,
         contextOverflowPolicy: "stopAtLimit",
         onPromptProcessingProgress: (progress) => updatePrefillProgress(progress),
         onPredictionFragment: (fragment) => {
           markPrefillDone();
           if (loopAbort.signal.aborted) return;
+          genTokInRound += Math.max(1, fragment.tokensCount || 1);
           if (fragment.reasoningType === "none") {
             thinkingBlock = undefined;
             generatedOutput += fragment.content;
             mainBlock().appendText(fragment.content, { tokensCount: fragment.tokensCount });
+            updateGenHud(false);
           } else {
             thinkingBlock ??= ctl.createContentBlock({
               includeInContext: false,
@@ -1108,6 +1165,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
             }
             if (fragment.reasoningType === "reasoning") {
               const tripped = watchdog.feed(cleanThink, fragment.tokensCount);
+              updateGenHud(true);
               if (tripped) {
                 loopAbort.abort();
                 void pred.cancel();
@@ -1124,6 +1182,10 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           generatedOutput = (res.nonReasoningContent || res.content || generatedOutput).trim();
           prefillDone = true;
           renderFinalReceipt(res.stats);
+          setHudText(
+            "done",
+            `${phase.phase === "fast_exec" ? "⚡ FAST_EXEC" : "🧠 DEEP"} done · ${res.stats?.predictedTokensCount ?? genTokInRound} tok @ ${(res.stats?.tokensPerSecond ?? 0).toFixed(1)} tok/s`,
+          );
         }
       } catch (err) {
         if (!watchdog.trip) throw err;
@@ -1147,13 +1209,29 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     try {
       await source.act(view, resilientTools, {
         signal: loopAbort.signal,
+        temperature: phase.temperature,
+        repeatPenalty: phase.repeatPenalty,
         contextOverflowPolicy: "stopAtLimit",
-        onPromptProcessingProgress: (_roundIndex, progress) => updatePrefillProgress(progress),
+        onPromptProcessingProgress: (roundIndex, progress) => {
+          if (roundIndex === 0) {
+            updatePrefillProgress(progress);
+          } else {
+            setHudText(
+              "loading",
+              `${phase.phase === "fast_exec" ? "⚡ FAST_EXEC" : "🧠 DEEP"} · Round ${roundIndex + 1} prefilling ${Math.round(progress * 100)}%...`,
+            );
+          }
+        },
         onPredictionCompleted: (predictionResult) => {
           prefillDone = true;
           const text = (predictionResult.nonReasoningContent || predictionResult.content || "").trim();
           if (text) generatedOutput = text;
           renderFinalReceipt(predictionResult.stats);
+          const s = predictionResult.stats;
+          setHudText(
+            "done",
+            `${phase.phase === "fast_exec" ? "⚡ FAST_EXEC" : "🧠 DEEP"} · Round ${currentRound} · ${s?.predictedTokensCount ?? genTokInRound} tok @ ${(s?.tokensPerSecond ?? 0).toFixed(1)} tok/s`,
+          );
         },
         handleInvalidToolRequest: (error, request) => {
           markPrefillDone();
@@ -1169,14 +1247,25 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           return `Tool call error: ${firstLine}. Fix arguments and retry.`;
         },
         onRoundStart: (roundIndex) => {
-          if (roundIndex > 0) activeBlock = undefined;
+          currentRound = roundIndex + 1;
+          genTokInRound = 0;
+          genStartMs = Date.now();
+          if (roundIndex > 0) {
+            activeBlock = undefined;
+            setHudText(
+              "loading",
+              `${phase.phase === "fast_exec" ? "⚡ FAST_EXEC" : "🧠 DEEP"} · Round ${currentRound} starting...`,
+            );
+          }
         },
         onPredictionFragment: (fragment) => {
           markPrefillDone();
           if (loopAbort.signal.aborted) return;
+          genTokInRound += Math.max(1, fragment.tokensCount || 1);
           if (fragment.reasoningType === "none") {
             thinkingBlock = undefined;
             mainBlock().appendText(fragment.content, { tokensCount: fragment.tokensCount });
+            updateGenHud(false);
           } else {
             thinkingBlock ??= ctl.createContentBlock({
               includeInContext: false,
@@ -1188,6 +1277,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
             }
             if (fragment.reasoningType === "reasoning") {
               const tripped = watchdog.feed(cleanThink, fragment.tokensCount);
+              updateGenHud(true);
               if (tripped) {
                 loopAbort.abort();
               }

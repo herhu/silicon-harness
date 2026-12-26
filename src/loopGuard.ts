@@ -208,6 +208,7 @@ export function formatToolResultForUi(res: unknown): string {
 export interface ResilienceHooks {
   maxIdenticalCalls?: number;
   onToolResult?: (callId: number | undefined, formattedUiText: string) => void;
+  onToolStatus?: (text: string) => void;
 }
 
 /**
@@ -286,10 +287,25 @@ export function wrapToolsForResilience(
           return blockedJson;
         }
 
-        // Layer 2 & 3: Execute with crash-proof MCP shield + interactive device-reconnect pause
+        // Layer 2 & 3: Execute with live timer HUD + crash-proof MCP shield + interactive device-reconnect pause
         const runOnce = async (overrideParams: Record<string, unknown>) => {
+          const toolStart = Date.now();
+          let timerHandle: ReturnType<typeof setInterval> | undefined;
+          if (hooks.onToolStatus) {
+            hooks.onToolStatus(`⏳ Running '${toolName}' (0s / 60s MCP limit)...`);
+            timerHandle = setInterval(() => {
+              if (ctl.abortSignal.aborted) return;
+              const sec = Math.round((Date.now() - toolStart) / 1000);
+              hooks.onToolStatus?.(`⏳ Running '${toolName}' (${sec}s / 60s MCP limit)...`);
+            }, 3000);
+          }
           try {
-            return { ok: true as const, value: await origImpl(overrideParams, ctx) };
+            const val = await origImpl(overrideParams, ctx);
+            if (hooks.onToolStatus) {
+              const sec = ((Date.now() - toolStart) / 1000).toFixed(1);
+              hooks.onToolStatus(`✓ '${toolName}' finished (${sec}s)`);
+            }
+            return { ok: true as const, value: val };
           } catch (err) {
             if (ctl.abortSignal.aborted) throw err;
             const rawMsg = err instanceof Error ? err.message : String(err);
@@ -313,6 +329,8 @@ export function wrapToolsForResilience(
                   : `Tool '${toolName}' failed: ${rawMsg.split(/\r?\n/)[0].slice(0, 300)}`,
               }),
             };
+          } finally {
+            if (timerHandle) clearInterval(timerHandle);
           }
         };
 
