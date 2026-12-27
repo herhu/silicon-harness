@@ -19,7 +19,7 @@ jobs:
       - run: npm run verify-versions
       - run: npm run typecheck
       - run: npm test
-      - run: npm run bench -- --ci
+      - run: npm run bench:ci
 
   rust-daemon-e2e:
     runs-on: ubuntu-latest
@@ -51,4 +51,4 @@ jobs:
           SHA="$(sha256sum "$BIN_PATH" | awk '{print $1}')"
           echo "Verified Rust binary SHA-256: $SHA"
           SILICON_HARNESS_BIN="$BIN_PATH" SILICON_HARNESS_SHA256="$SHA" npm test
-          SILICON_HARNESS_BIN="$BIN_PATH" SILICON_HARNESS_SHA256="$SHA" npm run bench -- --ci
+          SILICON_HARNESS_BIN="$BIN_PATH" SILICON_HARNESS_SHA256="$SHA" npm run bench:ci
