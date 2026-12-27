@@ -4,7 +4,7 @@ import * as path from "node:path";
 import type { Tool } from "@lmstudio/sdk";
 import type { WireMessage } from "./fallback";
 
-import { callRustRpcSync } from "./rustBridge";
+import { callRustRpcSync, writeFileAtomic } from "./rustBridge";
 
 export type PlanStatus = "draft" | "approved";
 
@@ -28,7 +28,17 @@ const MUTATING_TOOL_RE =
   /(?:^|[_.\-/])(exec|execute|bash|shell|terminal|run|cmd|command|write|edit|patch|delete|remove|rm|create|update|insert|drop|push|commit|deploy|install|uninstall|kill|stop|start|send|post|put|mutate|modify|apply|move|rename|mkdir|chmod|chown|set|add|trash|archive|upload|reset|format|eval|eval_js|click|type|submit|reboot|power)(?:$|[_.\-/])/i;
 
 const READONLY_TOOL_RE =
-  /(?:^|[_.\-/])(read|get|list|ls|find|search|grep|glob|job|inspect|view|show|cat|stat|info|status|describe|analyze|disassemble|decompile|xref|xrefs|strings|symbols|functions|sections|headers|check|verify|diff|log|logs|fetch|query|lookup|resolve|decode|count|tree|outline|schema|ping|version|help|dump|peek|ps|whoami)(?:$|[_.\-/])/i;
+  /(?:^|[_.\-/])(read|get|list|ls|find|search|grep|glob|job|inspect|view|show|cat|stat|info|status|describe|analyze|disassemble|decompile|xref|xrefs|strings|symbols|functions|sections|headers|check|verify|diff|log|logs|decode|count|tree|outline|schema|version|help|dump|peek|ps)(?:$|[_.\-/])/i;
+
+function normalizeToolNameTokens(name: string): string {
+  return name.replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+}
+
+function isConfinedToDir(targetPath: string, baseDir: string): boolean {
+  const resolvedBase = path.resolve(baseDir) + path.sep;
+  const resolvedTarget = path.resolve(targetPath);
+  return resolvedTarget.startsWith(resolvedBase);
+}
 
 /**
  * Fail-closed read-only tool filter for /plan mode.
@@ -55,13 +65,14 @@ export function filterReadOnlyTools(tools: Tool[]): {
   const blockedNames: string[] = [];
 
   for (const t of tools) {
-    const name = t.name ?? "";
-    const isMutating = MUTATING_TOOL_RE.test(name);
-    const isReadOnly = READONLY_TOOL_RE.test(name);
+    const rawName = t.name ?? "";
+    const normalized = normalizeToolNameTokens(rawName);
+    const isMutating = MUTATING_TOOL_RE.test(normalized);
+    const isReadOnly = READONLY_TOOL_RE.test(normalized);
     if (isReadOnly && !isMutating) {
       allowed.push(t);
     } else {
-      blockedNames.push(name || "unnamed_tool");
+      blockedNames.push(rawName || "unnamed_tool");
     }
   }
   return { allowed, blockedNames };
@@ -83,7 +94,11 @@ export function loadActivePlan(): PlanRecord | undefined {
     if (!fs.existsSync(ACTIVE_PLAN_FILE)) return undefined;
     const rec = JSON.parse(fs.readFileSync(ACTIVE_PLAN_FILE, "utf8")) as PlanRecord;
     if (!rec || typeof rec.markdown !== "string") return undefined;
-    if (rec.filePath && fs.existsSync(rec.filePath)) {
+    if (
+      rec.filePath &&
+      isConfinedToDir(rec.filePath, PLANS_DIR) &&
+      fs.existsSync(rec.filePath)
+    ) {
       const diskMd = fs.readFileSync(rec.filePath, "utf8").trim();
       if (diskMd) rec.markdown = diskMd;
     }
@@ -109,7 +124,7 @@ export function saveActivePlan(goal: string, markdown: string, status: PlanStatu
   const filePath = existing && existing.goal === goal ? existing.filePath : path.join(PLANS_DIR, `${id}.md`);
 
   const cleanMd = markdown.trim();
-  fs.writeFileSync(filePath, `${cleanMd}\n`, "utf8");
+  writeFileAtomic(filePath, `${cleanMd}\n`);
 
   const rec: PlanRecord = {
     id,
@@ -120,7 +135,7 @@ export function saveActivePlan(goal: string, markdown: string, status: PlanStatu
     createdAt: existing && existing.goal === goal ? existing.createdAt : nowIso,
     updatedAt: nowIso,
   };
-  fs.writeFileSync(ACTIVE_PLAN_FILE, JSON.stringify(rec, null, 2), "utf8");
+  writeFileAtomic(ACTIVE_PLAN_FILE, JSON.stringify(rec, null, 2));
   return rec;
 }
 
@@ -132,7 +147,7 @@ export function approveActivePlan(): PlanRecord | undefined {
   if (!rec) return undefined;
   rec.status = "approved";
   rec.updatedAt = new Date().toISOString();
-  fs.writeFileSync(ACTIVE_PLAN_FILE, JSON.stringify(rec, null, 2), "utf8");
+  writeFileAtomic(ACTIVE_PLAN_FILE, JSON.stringify(rec, null, 2));
   return rec;
 }
 

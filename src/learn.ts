@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { WireMessage } from "./fallback";
 
-import { callRustRpcSync } from "./rustBridge";
+import { callRustRpcSync, writeFileAtomic } from "./rustBridge";
 
 export interface LearnedSkillSummary {
   slug: string;
@@ -88,7 +88,7 @@ export function saveRules(rules: string[]): void {
     `# Silicon Harness — Learned Rules\n\n` +
     deduped.map((r) => `- ${r}`).join("\n") +
     (deduped.length > 0 ? "\n" : "");
-  fs.writeFileSync(RULES_FILE, content, "utf8");
+  writeFileAtomic(RULES_FILE, content);
 }
 
 export function addRule(ruleText: string): { added: boolean; total: number; filePath: string } {
@@ -147,7 +147,7 @@ export function saveLearnedSkill(name: string, description: string, body: string
     `description: ${cleanDesc}\n` +
     `---\n\n` +
     `${body.trim()}\n`;
-  fs.writeFileSync(filePath, md, "utf8");
+  writeFileAtomic(filePath, md);
   return filePath;
 }
 
@@ -179,7 +179,7 @@ export function listLearnedSkills(): LearnedSkillSummary[] {
 
 export function savePendingProposal(proposal: PendingLearnProposal): void {
   ensureMemoryDirs();
-  fs.writeFileSync(PENDING_FILE, JSON.stringify(proposal, null, 2), "utf8");
+  writeFileAtomic(PENDING_FILE, JSON.stringify(proposal, null, 2));
 }
 
 export function loadPendingProposal(): PendingLearnProposal | undefined {
@@ -249,7 +249,11 @@ export function injectLearnedMemory(messages: WireMessage[]): WireMessage[] {
       skills.map((s) => `- ${s.name}: ${s.description || s.filePath}`).join("\n");
   }
   if (block.length > MAX_INJECTED_RULES_CHARS) {
-    block = block.slice(0, MAX_INJECTED_RULES_CHARS) + "\n...[truncated to protect KV budget]";
+    const cut = block.lastIndexOf("\n", MAX_INJECTED_RULES_CHARS);
+    const safeEnd = cut > 0 ? cut : MAX_INJECTED_RULES_CHARS;
+    block =
+      block.slice(0, safeEnd) +
+      "\n...[omitted older/extra learned entries to protect 6,000-char KV budget — prune via /learn remove <N>]";
   }
 
   if (messages.some((m) => m.role === "system" && m.content.includes(PINNED_RULES_HEADER))) {

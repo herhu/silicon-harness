@@ -1,6 +1,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { writeFileAtomic } from "./rustBridge";
 
 export interface WireMessage {
   role: "system" | "user" | "assistant" | "tool";
@@ -99,8 +100,6 @@ function writeRescuedLmsConversation(
 
     let inheritedTitle = fallbackTitle;
     let lastUsedModel: unknown = modelId ? { identifier: modelId } : undefined;
-    let plugins: unknown[] = [];
-    let pluginConfigs: Record<string, unknown> = {};
 
     try {
       const files = fs
@@ -122,10 +121,6 @@ function writeRescuedLmsConversation(
           inheritedTitle = `${cleanName} (Rescued)`;
         }
         if (latest.lastUsedModel) lastUsedModel = latest.lastUsedModel;
-        if (Array.isArray(latest.plugins)) plugins = latest.plugins;
-        if (latest.pluginConfigs && typeof latest.pluginConfigs === "object") {
-          pluginConfigs = latest.pluginConfigs as Record<string, unknown>;
-        }
       }
     } catch {
       // Proceed cleanly with minimal metadata
@@ -176,7 +171,8 @@ function writeRescuedLmsConversation(
       });
 
     const totalTok = estimateTokens(cleanedMsgs.filter((m) => m.role !== "system"));
-    const outPath = path.join(rescueDir, `${nowMs}.conversation.json`);
+    const uniqueSuffix = Math.random().toString(16).slice(2, 6);
+    const outPath = path.join(rescueDir, `${nowMs}-${uniqueSuffix}.conversation.json`);
     const payload = {
       name: inheritedTitle,
       pinned: false,
@@ -192,13 +188,13 @@ function writeRescuedLmsConversation(
       userLastMessagedAt: nowMs,
       assistantLastMessagedAt: nowMs,
       lastUsedModel,
-      plugins,
-      pluginConfigs,
+      plugins: [],
+      pluginConfigs: {},
       disabledPluginTools: [],
       looseFiles: [],
       notes: [],
     };
-    fs.writeFileSync(outPath, JSON.stringify(payload, null, 2), "utf8");
+    writeFileAtomic(outPath, JSON.stringify(payload, null, 2));
     return outPath;
   } catch {
     return undefined;

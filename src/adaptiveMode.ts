@@ -4,22 +4,21 @@ export interface PhaseDecision {
   phase: ExecutionPhase;
   reason: string;
   thinkingCap: number;
-  temperature: number;
-  repeatPenalty: number;
   tailDirective: string;
 }
 
 const DEEP_INTENT_RE =
-  /\b(why|analyze|analyse|explain|architect|design|plan|compare|trade-?off|debug|root\s*cause|reverse|decompile|security|audit|strategy|investigate|how\s+does)\b/i;
+  /\b(why|analyze|analyse|explain|architect|design|plan|compare|trade-?off|debug|root\s*cause|reverse|decompile|security|audit|strategy|investigate|prove|theorem|race\s*condition|how\s+does)\b/i;
 
 const FAST_EXEC_RE =
   /^(run\s+it|continue|go|next|retry|do\s+it|ok|yes|proceed|check\b|test\b|install\b|execute\b|show\b|list\b|find\b|grep\b|pull\b|push\b|commit\b|status\b)/i;
 
 /**
  * Adaptive 2-Phase Router:
- * Automatically switches between `FAST_EXEC` (tight 384-tok thinking cap for tool/continuation turns)
- * and `DEEP_REASON` (full mastered loop budget for complex analysis/planning) WITHOUT mutating the
- * Frozen KV Prefix (`messages[0]`), so `f_keep` KV reuse stays near 100%.
+ * Automatically selects `FAST_EXEC` (tight 384-tok thinking cap) vs `DEEP_REASON`
+ * without overriding the user's LM Studio preset sampling (`temperature` / `repeatPenalty`)
+ * and without mutating `messages[0]` (Frozen KV Prefix).
+ * Supports explicit `/fast` and `/deep` overrides.
  */
 export function selectAdaptivePhase(
   userText: string,
@@ -28,19 +27,37 @@ export function selectAdaptivePhase(
     isPlanTurn?: boolean;
     hasActiveApprovedPlan?: boolean;
     isRecovery?: boolean;
+    forcePhase?: ExecutionPhase;
   } = {},
 ): PhaseDecision {
   const fullCap = Math.max(0, configuredMaxThinking);
   const fastCap = fullCap === 0 ? 0 : Math.min(fullCap, 384);
   const trimmed = userText.trim();
 
+  if (options.forcePhase === "fast_exec") {
+    return {
+      phase: "fast_exec",
+      reason: "manual-/fast",
+      thinkingCap: fastCap,
+      tailDirective:
+        "[MODE: FAST_EXEC — Think only briefly (<300 tok), then immediately call the tool or give the direct result.]",
+    };
+  }
+
+  if (options.forcePhase === "deep_reason") {
+    return {
+      phase: "deep_reason",
+      reason: "manual-/deep",
+      thinkingCap: fullCap,
+      tailDirective: "",
+    };
+  }
+
   if (options.isPlanTurn) {
     return {
       phase: "deep_reason",
       reason: "planning",
       thinkingCap: fullCap,
-      temperature: 0.55,
-      repeatPenalty: 1.12,
       tailDirective: "",
     };
   }
@@ -50,13 +67,10 @@ export function selectAdaptivePhase(
       phase: "fast_exec",
       reason: "loop-recovery",
       thinkingCap: fastCap,
-      temperature: 0.5,
-      repeatPenalty: 1.15,
       tailDirective: "",
     };
   }
 
-  // Short continuation / execution prompts -> FAST_EXEC (saves 75-90% of thinking latency)
   if (
     FAST_EXEC_RE.test(trimmed) ||
     (options.hasActiveApprovedPlan && trimmed.length < 140 && !DEEP_INTENT_RE.test(trimmed)) ||
@@ -66,8 +80,6 @@ export function selectAdaptivePhase(
       phase: "fast_exec",
       reason: options.hasActiveApprovedPlan ? "approved-plan-step" : "direct-exec",
       thinkingCap: fastCap,
-      temperature: 0.45,
-      repeatPenalty: 1.12,
       tailDirective:
         "[MODE: FAST_EXEC — Think only briefly (<300 tok), then immediately call the tool or give the direct result.]",
     };
@@ -78,8 +90,6 @@ export function selectAdaptivePhase(
       phase: "deep_reason",
       reason: "deep-analysis",
       thinkingCap: fullCap,
-      temperature: 0.6,
-      repeatPenalty: 1.12,
       tailDirective: "",
     };
   }
@@ -88,9 +98,6 @@ export function selectAdaptivePhase(
     phase: "fast_exec",
     reason: "default-fast",
     thinkingCap: fastCap,
-    temperature: 0.5,
-    repeatPenalty: 1.12,
-    tailDirective:
-      "[MODE: FAST_EXEC — Be concise; skip long deliberation and act directly.]",
+    tailDirective: "[MODE: FAST_EXEC — Be concise; skip long deliberation and act directly.]",
   };
 }

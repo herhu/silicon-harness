@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,7 +8,7 @@ import {
   type PredictionLoopHandlerController,
   type Tool,
 } from "@lmstudio/sdk";
-import { selectAdaptivePhase } from "./adaptiveMode";
+import { type ExecutionPhase, selectAdaptivePhase } from "./adaptiveMode";
 import { configSchematics } from "./config";
 import {
   type CompactBridgePayload,
@@ -17,7 +16,7 @@ import {
   type WireMessage,
   runTsFallbackCompact,
 } from "./fallback";
-import { callRustCompactAsync, callRustRpcSync, hasRustEngine } from "./rustBridge";
+import { callRustCompactAsync, hasRustEngine } from "./rustBridge";
 import {
   addRule,
   buildLearnExtractionPrompt,
@@ -384,12 +383,19 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
   let isPlanCreationTurn = false;
   let planGoal = "";
+  let forcedPhase: ExecutionPhase | undefined;
+  let effectiveUserText = lastText;
 
   if (isSlash) {
     const parts = lastText.split(/\s+/);
     const cmd = parts[0].toLowerCase();
     const sub = (parts[1] ?? "").toLowerCase();
     const priorMessages = wireMessages.slice(0, -1);
+
+    if (cmd === "/fast" || cmd === "/deep") {
+      forcedPhase = cmd === "/fast" ? "fast_exec" : "deep_reason";
+      effectiveUserText = lastText.replace(/^\/(?:fast|deep)\b/i, "").trim() || "continue";
+    }
 
     if (cmd === "/help") {
       const block = ctl.createContentBlock({
@@ -407,8 +413,10 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           `• /learn save         — Persist the pending /learn proposal\n` +
           `• /learn list         — Show all learned Rules & Skills\n` +
           `• /learn remove <N>   — Remove rule #N  |  /learn clear — Clear all rules\n` +
-          `• /compact [--deep]   — 1ms Tier-1 prune (or --deep native summary)\n` +
+          `• /compact [--deep]   — Tier-1 prune (or --deep native summary)\n` +
           `• /rescue [--deep]    — Reset a 100%-stuck UI context ring in a fresh LM Studio session\n` +
+          `• /fast <prompt>      — Force FAST_EXEC (384-tok thinking cap) for this turn\n` +
+          `• /deep <prompt>      — Force DEEP_REASON (full thinking cap) for this turn\n` +
           `• /status             — Exact model-tokenizer usage, plan, learned memory & loop guard status`,
       );
       return;
@@ -863,10 +871,11 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     };
 
     // Adaptive 2-Phase Router: FAST_EXEC (384 thinking cap) vs DEEP_REASON (full cap)
-    // Appends only a tail directive so the Frozen KV Prefix (messages[0]) stays 100% cached!
-    const phase = selectAdaptivePhase(lastText, cfg.get("maxThinkingTokens"), {
+    // Respects user preset sampling (`temperature` / `repeatPenalty`) and supports /fast & /deep overrides.
+    const phase = selectAdaptivePhase(effectiveUserText, cfg.get("maxThinkingTokens"), {
       isPlanTurn: isPlanCreationTurn,
       hasActiveApprovedPlan: activePlan?.status === "approved",
+      forcePhase: forcedPhase,
     });
 
     // Live Under-the-Hood Telemetry HUD (shows phase, round, tok/s, thinking progress, and tool timer)
@@ -1144,8 +1153,6 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const mainBlock = () => (activeBlock ??= ctl.createContentBlock());
 
       const pred = source.respond(view, {
-        temperature: phase.temperature,
-        repeatPenalty: phase.repeatPenalty,
         contextOverflowPolicy: "stopAtLimit",
         onPromptProcessingProgress: (progress) => updatePrefillProgress(progress),
         onPredictionFragment: (fragment) => {
@@ -1212,8 +1219,6 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     try {
       await source.act(view, resilientTools, {
         signal: loopAbort.signal,
-        temperature: phase.temperature,
-        repeatPenalty: phase.repeatPenalty,
         contextOverflowPolicy: "stopAtLimit",
         onPromptProcessingProgress: (roundIndex, progress) => {
           if (roundIndex === 0) {

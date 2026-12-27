@@ -123,12 +123,15 @@ export class ThinkingLoopWatchdog {
   }
 
   /**
-   * Extracts a compact, non-looping excerpt of the useful initial reasoning for the recovery pass.
+   * Extracts both head (initial framing) and tail (latest conclusions) of reasoning
+   * so recovery preserves recent breakthroughs without repeating the loop.
    */
-  extractUsefulExcerpt(maxChars = 1400): string {
+  extractUsefulExcerpt(maxChars = 1600): string {
     const trimmed = this.buffer.trim();
     if (trimmed.length <= maxChars) return trimmed;
-    return `${trimmed.slice(0, maxChars)}\n...[truncated runaway reasoning loop]`;
+    const headLen = Math.floor(maxChars * 0.45);
+    const tailLen = Math.floor(maxChars * 0.45);
+    return `${trimmed.slice(0, headLen)}\n...[truncated middle reasoning]...\n${trimmed.slice(-tailLen)}`;
   }
 }
 
@@ -281,7 +284,7 @@ export function wrapToolsForResilience(
           }
           const blockedJson = JSON.stringify({
             ok: false,
-            error: `Loop guard: you already called '${toolName}' with identical arguments ${count - 1} times in this turn. Do NOT repeat the same call — use different parameters or synthesize your findings for the user.`,
+            error: `Loop guard: blocked attempt #${count} of '${toolName}' after ${count - 1} identical calls in this turn. Do NOT repeat the same call — change parameters or synthesize your findings.`,
           });
           emitUiResult(ctx, blockedJson);
           return blockedJson;
