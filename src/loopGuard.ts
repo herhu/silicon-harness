@@ -214,6 +214,13 @@ export interface ResilienceHooks {
   onToolResult?: (callId: number | undefined, formattedUiText: string) => void;
   onToolStatus?: (text: string) => void;
   onSecretsRedacted?: (toolName: string, count: number, kinds: string[]) => void;
+  /** Captures compact tool outcome events for episodic memory consolidation (0 ms I/O). */
+  onToolEvent?: (event: {
+    tool: string;
+    status: "ok" | "error";
+    filePath?: string;
+    summary: string;
+  }) => void;
   /** Max characters allowed per single tool return before head+tail KV-safe capping (default 16,384). */
   maxToolOutputChars?: number;
 }
@@ -388,7 +395,19 @@ export function wrapToolsForResilience(
         };
 
         const result = await runOnce(params);
+        const paramPath =
+          typeof params?.path === "string"
+            ? params.path
+            : typeof params?.source === "string"
+              ? params.source
+              : undefined;
         if (!result.ok) {
+          hooks.onToolEvent?.({
+            tool: toolName,
+            status: "error",
+            filePath: paramPath,
+            summary: result.json.slice(0, 200),
+          });
           emitUiResult(ctx, result.json);
           return result.json;
         }
@@ -443,6 +462,15 @@ export function wrapToolsForResilience(
         }
 
         const scrubbedValue = scrubToolReturnValue(result.value, toolName, hooks);
+        const outPreview = serializeResultText(scrubbedValue);
+        const isSoftErr =
+          /"(?:ok|success)"\s*:\s*false\b|"exit_code"\s*:\s*[1-9]\d*\b/i.test(outPreview);
+        hooks.onToolEvent?.({
+          tool: toolName,
+          status: isSoftErr ? "error" : "ok",
+          filePath: paramPath,
+          summary: outPreview.replace(/\s+/g, " ").trim().slice(0, 200),
+        });
         emitUiResult(ctx, scrubbedValue);
         return scrubbedValue;
       },

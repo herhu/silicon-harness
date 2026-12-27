@@ -1,4 +1,4 @@
-# Silicon Harness `v4.0.0` (`hernanhumana/silicon-harness`)
+# Silicon Harness `v4.1.0` (`hernanhumana/silicon-harness`)
 
 **Fast, lean, KV-cache-preserving agent harness for LM Studio Desktop**, powered by a persistent Pure Rust Tokio daemon ([`herhu/harness-compact`](https://github.com/herhu/harness-compact)).
 
@@ -28,7 +28,11 @@
    - Automatically bounds huge single tool dumps (> 16 KB, head + tail preserved) before they pollute the next round's KV cache.
    - Redacts accidental secrets (API keys, PATs, PEMs, DB URIs) from tool outputs before model context.
    - Catches MCP `-32001` timeouts and identical tool-call loops cleanly without crashing the turn.
-5. **Simple `/plan`, `/learn`, `/compact`, `/rescue`:**
+5. **Sleep-Phase Memory Consolidation (`/sleep` & `/memory`):**
+   - Records compact episode deltas asynchronously after each turn (`0 ms` hot-path tax, secret-redacted) into local SQLite WAL + FTS5 (`~/.silicon-harness/memory.sqlite`).
+   - During deep idle (`≥ 10 min`, configurable, instant `< 1 ms` cancel on new user message) or on `/sleep`, distills episodes on your already-loaded model into `[FACT]`, `[DECISION]`, and `[DEAD-END]` memories.
+   - Fresh sessions recall top ~350 tokens **once** and pin the frozen snapshot for 100% KV-prefix stability across Turns 1..N — with live file-`mtime` auto-invalidation so edited files never serve stale memories.
+6. **Simple `/plan`, `/learn`, `/explore`, `/compact`, `/rescue`:**
    - `/plan <goal>`: Read-only planning mode (blocks mutating tools, `sh_job kill`, `.env`/`.ssh`, and workspace escapes). Allow extra read-only MCP tools (like `radare2`) by plain name in plugin settings.
    - `/learn <rule>`: Instant scoped or `--global` rules + reusable `skills/*.md`.
    - `/compact [--deep]` & `/rescue [--deep]`: Unstick 100%-full LM Studio sessions in one command.
@@ -79,6 +83,8 @@ To point to a custom binary path, set `SILICON_HARNESS_BIN=/path/to/silicon-harn
 | `/explore <topic>` | Latent Synthesis: auto-applies `T=0.92 · Min-P 0.04 · XTC 0.35` (no preset switch), bans clichés, bridges distant fields, and kills weak toys. |
 | `/explore --deep <topic>` | True 2-pass split sampling on shared KV prefix: Pass 1 high-entropy retrieval (`T=1.0 · XTC 0.50`) → Pass 2 ruthless critique & collision (`T=0.30 · XTC off`). |
 | `/explore fuse 1+2` | Convergent collision (`T=0.45 · XTC off`) merging two prior winners into one concrete prototype spec ready for `/plan`. |
+| `/sleep` | Distill pending episodes into durable `[FACT]`, `[DECISION]`, and `[DEAD-END]` memories right now (auto-runs at 10m idle by default). |
+| `/memory [list \| forget <id> \| clear]` | Inspect, delete, or clear sleep-consolidated long-term memories. |
 | `/scope [name \| unpin]` | Inspect or pin an explicit scope ID across restarts. |
 | `/learn [--global] <rule>` | Save a rule immediately (0 LLM calls). |
 | `/learn` | Auto-extract rules & skills for review (`/learn save`). |

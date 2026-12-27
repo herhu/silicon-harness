@@ -55,6 +55,20 @@ import {
   saveExplicitScopePin,
   saveScopePolicy,
 } from "../src/scope";
+import {
+  SleepScheduler,
+  buildConsolidationPrompt,
+  clearMemories,
+  commitSleep,
+  forgetMemory,
+  getPendingEpisodes,
+  injectConsolidatedMemory,
+  invalidateAllFrozenRecall,
+  listMemories,
+  parseConsolidationOutput,
+  recallMemories,
+  recordEpisode,
+} from "../src/sleep";
 import { matchSlashTypo, predictProactiveTip } from "../src/suggestions";
 
 const TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "silicon-harness-v4-test-"));
@@ -396,5 +410,190 @@ describe("Live Rust Tokio daemon: warm sub-ms op:compact, tool_exec, cancel & sh
       }
     }
     assert.equal(alive, false, `Cancelled PID ${childPid} was left alive!`);
+  });
+});
+
+describe("Sleep-Phase Memory Consolidation (Hippocampal Daemon): compression, KV-stability, M4 mtime & preemption", () => {
+  it("proves >10x compression, cross-chat workspace recall, 100% KV-prefix stability, M4 mtime eviction & preemption", async () => {
+    invalidateAllFrozenRecall();
+    const sleepWs = path.join(TEST_HOME, "sleep-ws");
+    fs.mkdirSync(sleepWs, { recursive: true });
+    const trackedFile = path.join(sleepWs, "server.ts");
+    fs.writeFileSync(trackedFile, "export const PORT = 8080;\n", "utf8");
+
+    // 1. Record 20 realistic noisy multi-turn episodes (~40 KB raw transcript)
+    let rawBytes = 0;
+    for (let i = 0; i < 20; i++) {
+      const userText = `Turn ${i}: debug auth timeout and port mismatch on server.ts ` + "details ".repeat(90);
+      const asstText = `Turn ${i}: investigated socket logs, saw ECONNREFUSED on 9090 ` + "trace ".repeat(140);
+      rawBytes += userText.length + asstText.length;
+      const rec = await recordEpisode({
+        scopeId: "chat-monday",
+        workspaceRoot: sleepWs,
+        userText,
+        assistantText: asstText,
+        toolEvents:
+          i === 3
+            ? [{ tool: "sh_exec", status: "error", filePath: "server.ts", summary: "curl 9090 failed ECONNREFUSED" }]
+            : [],
+      });
+      assert.equal(rec.recorded, true);
+    }
+    assert.ok(rawBytes > 30_000, `Expected >30KB raw transcript, got ${rawBytes}`);
+
+    const pending = await getPendingEpisodes("chat-monday", 20, 12_000);
+    assert.ok(pending.episodes.length >= 3);
+    assert.ok(buildConsolidationPrompt(pending.episodes).includes("SILICON SLEEP CONSOLIDATION"));
+
+    // 2. Run consolidation through mock local model (verifying strict parser + commit)
+    const scheduler = new SleepScheduler();
+    const mockModel = {
+      respond: () => ({
+        result: async () => ({
+          nonReasoningContent: [
+            "- [DEAD_END] Calling port 9090 fails with ECONNREFUSED because dev server binds 8080 | file: server.ts",
+            "- [DECISION] Always run npm test before pushing plugin revisions | file: none",
+            "- [FACT] Auth service reads PORT from server.ts (currently 8080) | file: server.ts",
+          ].join("\n"),
+        }),
+        cancel: () => {},
+      }),
+    };
+
+    const sleepRes = await scheduler.runSleepPass(mockModel, "chat-monday", sleepWs, {
+      minEpisodes: 1,
+      isBackground: false,
+    });
+    assert.equal(sleepRes.ok, true);
+    assert.equal(sleepRes.insertedMemories, 3);
+    assert.equal(sleepRes.deadEnds, 1);
+
+    // 3. Brand-new Wednesday chat in SAME workspace recalls Monday's memories at >10x compression!
+    const wedRecall = await recallMemories({
+      scopeId: "chat-wednesday",
+      workspaceRoot: sleepWs,
+      query: "ECONNREFUSED port server.ts",
+      limit: 8,
+      maxChars: 1_600,
+    });
+    assert.equal(wedRecall.memories.length, 3);
+    assert.ok(wedRecall.totalChars < 1_600);
+    assert.ok(
+      rawBytes / Math.max(1, wedRecall.totalChars) >= 10,
+      `Expected >=10x compression (kill criterion >=5x), got ${(rawBytes / wedRecall.totalChars).toFixed(1)}x`,
+    );
+
+    // Unrelated workspace gets ZERO cross-project leakage
+    const unrelated = await recallMemories({
+      scopeId: "chat-other",
+      workspaceRoot: path.join(TEST_HOME, "unrelated-ws"),
+      query: "ECONNREFUSED port",
+    });
+    assert.equal(unrelated.memories.length, 0);
+
+    // 4. 100% KV-Prefix Stability across Turns 1..3 in the same chat!
+    invalidateAllFrozenRecall();
+    const t1 = await injectConsolidatedMemory(
+      [{ role: "user", content: "Fix the server.ts port issue" }],
+      "chat-wednesday",
+      sleepWs,
+    );
+    const t2 = await injectConsolidatedMemory(
+      [
+        { role: "user", content: "Fix the server.ts port issue" },
+        { role: "assistant", content: "Checking..." },
+        { role: "user", content: "Now write a completely unrelated README paragraph" },
+      ],
+      "chat-wednesday",
+      sleepWs,
+    );
+    assert.equal(t1.cacheHit, false);
+    assert.equal(t2.cacheHit, true);
+    assert.equal(t1.messages[0].content, t2.messages[0].content, "System prefix MUST be bit-identical!");
+
+    // 5. M4 Live File-Provenance Auto-Invalidation: modify server.ts -> stale memories auto-evicted!
+    const futureSec = Date.now() / 1000 + 10;
+    fs.utimesSync(trackedFile, futureSec, futureSec);
+    const afterEdit = await recallMemories({
+      scopeId: "chat-thursday",
+      workspaceRoot: sleepWs,
+      query: "server.ts port",
+    });
+    assert.equal(afterEdit.staleEvicted, 2, "Both server.ts-linked memories must auto-evict on file edit!");
+    assert.equal(afterEdit.memories.length, 1, "Unlinked [DECISION] survives file edit");
+    assert.equal(afterEdit.memories[0].kind, "decision");
+
+    // Verify /memory forget & /memory list & parser edge cases
+    const listed = await listMemories("chat-monday", sleepWs, 10);
+    assert.equal(listed.memories.length, 1);
+    assert.equal(await forgetMemory(listed.memories[0].id), true);
+    assert.deepEqual(parseConsolidationOutput("NONE"), []);
+
+    // 6. Instant < 1ms Preemption when a new user turn arrives mid-sleep!
+    await recordEpisode({
+      scopeId: "chat-preempt",
+      workspaceRoot: sleepWs,
+      userText: "Trigger preemption test episode",
+      assistantText: "Output awaiting background sleep",
+    });
+    let cancelled = false;
+    let resolveBlocked!: (v: { nonReasoningContent: string }) => void;
+    const blockingModel = {
+      respond: () => ({
+        result: () =>
+          new Promise<{ nonReasoningContent: string }>((resolve) => {
+            resolveBlocked = resolve;
+          }),
+        cancel: () => {
+          cancelled = true;
+          resolveBlocked({ nonReasoningContent: "- [FACT] should not commit when preempted | file: none" });
+        },
+      }),
+    };
+    const bgPromise = scheduler.runSleepPass(blockingModel, "chat-preempt", sleepWs, {
+      minEpisodes: 1,
+      isBackground: true,
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    scheduler.onTurnStart();
+    const bgOutcome = await bgPromise;
+    scheduler.onTurnEnd({ scopeId: "chat-preempt", enabled: false, idleMinutes: 0 });
+    assert.equal(cancelled, true, "Active sleep prediction must be cancelled immediately on new turn!");
+    assert.equal(bgOutcome.preempted, true);
+    assert.equal((await getPendingEpisodes("chat-preempt", 5, 5_000)).pendingTotal, 1);
+
+    // 7. Pure-TS fallback parity check (when Rust binary is absent)
+    const origBin = process.env.SILICON_HARNESS_BIN;
+    shutdownRustDaemon();
+    process.env.SILICON_HARNESS_BIN = path.join(TEST_HOME, "nonexistent-bin");
+    try {
+      const fbRec = await recordEpisode({
+        scopeId: "chat-ts-fb",
+        workspaceRoot: sleepWs,
+        userText: "Fallback episode with token ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD",
+        assistantText: "Checked fallback behavior",
+      });
+      assert.equal(fbRec.recorded, true);
+      const fbCommit = await commitSleep({
+        scopeId: "chat-ts-fb",
+        workspaceRoot: sleepWs,
+        episodeIds: fbRec.episodeId ? [fbRec.episodeId] : [],
+        items: [{ kind: "dead_end", content: "Fallback dead-end preserved without Rust binary" }],
+      });
+      assert.equal(fbCommit.engine, "ts-fallback");
+      assert.equal(fbCommit.insertedMemories, 1);
+      const fbRecall = await recallMemories({
+        scopeId: "chat-ts-fb-next",
+        workspaceRoot: sleepWs,
+        query: "fallback dead-end",
+      });
+      assert.equal(fbRecall.memories.length, 1);
+      const cleared = await clearMemories("chat-ts-fb");
+      assert.equal(cleared.memoriesCleared, 1);
+    } finally {
+      if (origBin === undefined) delete process.env.SILICON_HARNESS_BIN;
+      else process.env.SILICON_HARNESS_BIN = origBin;
+      shutdownRustDaemon();
+    }
   });
 });

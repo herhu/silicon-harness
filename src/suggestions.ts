@@ -14,6 +14,14 @@ const KNOWN_COMMANDS: Array<{ cmd: string; desc: string }> = [
     cmd: "/explore",
     desc: "Latent synthesis (/explore [--deep] <topic> or /explore fuse 1+2)",
   },
+  {
+    cmd: "/sleep",
+    desc: "Consolidate pending episodes into durable facts, decisions & dead-ends now",
+  },
+  {
+    cmd: "/memory",
+    desc: "Inspect or manage consolidated memory (/memory [list|sleep|forget <id>|clear])",
+  },
   { cmd: "/approve", desc: "Unlock execution tools for the active draft plan" },
   { cmd: "/learn", desc: "Save a rule (/learn <rule>) or auto-extract (/learn -> /learn save)" },
   { cmd: "/skill", desc: "List or load a learned skill (/skill <name|list>)" },

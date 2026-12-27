@@ -73,12 +73,36 @@ export const configSchematics = createConfigSchematics()
     "",
   )
   .field(
+    "sleepConsolidation",
+    "boolean",
+    {
+      displayName: "Sleep-Phase Memory Consolidation",
+      subtitle:
+        "Records compact episode deltas (0 ms hot-path) and distills durable facts, decisions & failed dead-ends into local SQLite FTS5 when idle (or on /sleep).",
+    },
+    true,
+  )
+  .field(
+    "sleepIdleMinutes",
+    "numeric",
+    {
+      displayName: "Sleep idle delay (minutes, 0 = manual /sleep only)",
+      subtitle:
+        "Quiet minutes before background consolidation runs on the loaded model (10 min protects warm KV cache during active work; set 0 for manual /sleep only).",
+      min: 0,
+      max: 60,
+      int: true,
+      slider: { step: 5, min: 0, max: 60 },
+    },
+    10,
+  )
+  .field(
     "proactiveCommandTips",
     "boolean",
     {
       displayName: "Proactive command suggestions",
       subtitle:
-        "Suggests /plan, /explore, /learn, /compact, /rescue, or /fast automatically when needed. Commands: /plan, /explore, /approve, /learn, /skill, /compact, /rescue, /fast, /deep, /scope, /status, /help.",
+        "Suggests /plan, /explore, /sleep, /learn, /compact, /rescue, or /fast when needed. Commands: /plan, /explore, /sleep, /memory, /approve, /learn, /skill, /compact, /rescue, /fast, /deep, /scope, /status, /help.",
     },
     true,
   )

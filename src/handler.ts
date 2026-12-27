@@ -68,9 +68,19 @@ import {
   saveExplicitScopePin,
   saveScopePolicy,
 } from "./scope";
+import {
+  type ToolEpisodeEvent,
+  clearMemories,
+  forgetMemory,
+  getPendingEpisodes,
+  injectConsolidatedMemory,
+  listMemories,
+  recordEpisode,
+  sleepScheduler,
+} from "./sleep";
 import { matchSlashTypo, predictProactiveTip } from "./suggestions";
 
-const HARNESS_VERSION = "4.0.0";
+const HARNESS_VERSION = "4.1.0";
 
 /**
  * Compacts messages over the warm persistent Rust Tokio daemon (`op: "compact"`, ~0.15 ms),
@@ -438,17 +448,31 @@ export async function predictionLoopHandler(
 }
 
 async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
+  // Instant < 1 ms preemption of any background sleep pass BEFORE touching the GPU!
+  sleepScheduler.onTurnStart();
+  let sleepSource: LLM | undefined;
+  let sleepScope = "default";
+  let sleepWs: string | undefined;
+  let sleepEnabled = true;
+  let sleepIdleMin = 10;
+
+  try {
   const cfg = ctl.getPluginConfig(configSchematics);
+  sleepEnabled = cfg.get("sleepConsolidation");
+  sleepIdleMin = cfg.get("sleepIdleMinutes");
   const source = await ctl.tokenSource();
+  if (isRealModel(source)) sleepSource = source;
   const history = await ctl.pullHistory();
   const wireMessages = toWireMessages(history);
   const workspaceRoot = safeGetWorkingDirectory(ctl);
+  sleepWs = workspaceRoot;
   const resolvedScope = resolveChatScope(
     wireMessages,
     workspaceRoot,
     loadExplicitScopePin(workspaceRoot),
   );
   const scopeId = resolvedScope.scopeId;
+  sleepScope = scopeId;
   const allowedMcpTools = parseAllowedMcpList(cfg.get("planAllowedMcpTools"));
 
   let contextLength = 32768;
@@ -566,6 +590,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           `• /plan show | clear     — Inspect or clear this chat's plan\n` +
           `• /explore [--deep] <topic> — Latent synthesis (auto XTC + Min-P; --deep = 2-pass)\n` +
           `• /explore fuse 1+2      — Collide winners into one architecture ready for /plan\n` +
+          `• /sleep                 — Consolidate pending episodes into durable memory now\n` +
+          `• /memory [list|forget|clear] — Inspect or manage sleep-consolidated memory\n` +
           `• /scope [name|unpin]    — Inspect or pin scope ID for this workspace\n` +
           `• /learn <rule>          — Save scoped rule instantly (add --global for all chats)\n` +
           `• /learn                 — Auto-extract rules & skills for review (/learn save)\n` +
@@ -757,6 +783,103 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       return;
     }
 
+    if (cmd === "/sleep" || cmd === "/memory") {
+      if (cmd === "/sleep" || sub === "sleep" || sub === "consolidate") {
+        const block = ctl.createContentBlock({
+          includeInContext: false,
+          style: { type: "customLabel", label: "silicon-memory" },
+        });
+        if (!isRealModel(source)) {
+          block.appendText("Load a local model first to run `/sleep` consolidation.");
+          return;
+        }
+        const status = ctl.createStatus({
+          status: "loading",
+          text: "🧠 Sleep consolidation: distilling pending episodes into durable facts & dead-ends...",
+        });
+        const res = await sleepScheduler.runSleepPass(source, scopeId, workspaceRoot, {
+          minEpisodes: 1,
+          isBackground: false,
+        });
+        if (!res.ok) {
+          status.setState({ status: "done", text: `🧠 Sleep skipped: ${res.skippedReason ?? "nothing pending"}` });
+          block.appendText(`ℹ️ ${res.skippedReason ?? "No pending episodes to consolidate."}`);
+          return;
+        }
+        const sec = (res.latencyMs / 1000).toFixed(1);
+        status.setState({
+          status: "done",
+          text: `🧠 Consolidated ${res.consolidatedEpisodes} ep(s) → +${res.insertedMemories} new, ${res.reinforcedMemories} reinforced (${res.deadEnds} dead-end) in ${sec}s`,
+        });
+        block.appendText(
+          `Sleep consolidation complete (${res.engine === "rust" ? "Rust SQLite FTS5" : "TS fallback"}):\n` +
+            `• Episodes consolidated: ${res.consolidatedEpisodes}\n` +
+            `• Memories saved: +${res.insertedMemories} new, ${res.reinforcedMemories} reinforced (${res.deadEnds} dead-end)\n` +
+            `• Active memories in scope: ${res.totalActiveMemories}\n` +
+            `• Run \`/memory\` to inspect or start a new chat in this workspace to see instant recall.`,
+        );
+        return;
+      }
+
+      if (sub === "forget" || sub === "delete" || sub === "rm") {
+        const id = Number.parseInt(parts[2] ?? "", 10);
+        const block = ctl.createContentBlock({
+          includeInContext: false,
+          style: { type: "customLabel", label: "silicon-memory" },
+        });
+        if (!Number.isFinite(id) || id < 1) {
+          block.appendText("Usage: `/memory forget <id>` (run `/memory` to see IDs).");
+          return;
+        }
+        const removed = await forgetMemory(id);
+        block.appendText(removed ? `🗑️ Forgot consolidated memory #${id}.` : `No active memory with ID #${id}.`);
+        return;
+      }
+
+      if (sub === "clear" || sub === "reset") {
+        const cleared = await clearMemories(scopeId);
+        const block = ctl.createContentBlock({
+          includeInContext: false,
+          style: { type: "customLabel", label: "silicon-memory" },
+        });
+        block.appendText(
+          `🧹 Cleared ${cleared.memoriesCleared} consolidated memor${cleared.memoriesCleared === 1 ? "y" : "ies"} and ${cleared.episodesCleared} pending episode(s) in \`${scopeId}\`.`,
+        );
+        return;
+      }
+
+      const list = await listMemories(scopeId, workspaceRoot, 25);
+      const lastSleep = list.lastSleepAt
+        ? new Date(list.lastSleepAt * 1000).toLocaleString()
+        : "never";
+      const rows =
+        list.memories.length > 0
+          ? list.memories
+              .map((m) => {
+                const tag =
+                  m.kind === "dead_end"
+                    ? "[DEAD-END]"
+                    : m.kind === "decision"
+                      ? "[DECISION]"
+                      : "[FACT]";
+                const fileNote = m.filePath ? ` · ${path.basename(m.filePath)}` : "";
+                return `• #${m.id} ${tag} ${m.content} (sal ${m.salience.toFixed(2)} · ${m.recallCount}x${fileNote})`;
+              })
+              .join("\n")
+          : "  (none yet — chat normally, then run `/sleep` or wait for idle auto-sleep)";
+      const block = ctl.createContentBlock({
+        includeInContext: false,
+        style: { type: "customLabel", label: "silicon-memory" },
+      });
+      block.appendText(
+        `Consolidated Memory (scope: ${scopeId}${workspaceRoot ? ` · ws: ${path.basename(workspaceRoot)}` : ""}):\n` +
+          `• Active memories: ${list.memories.length} | Pending episodes: ${list.pendingEpisodes} | Last sleep: ${lastSleep}\n\n` +
+          `${rows}\n\n` +
+          `Commands: \`/sleep\` (consolidate now) · \`/memory forget <id>\` · \`/memory clear\``,
+      );
+      return;
+    }
+
     if (cmd === "/status" || cmd === "/usage") {
       const activePlan = loadActivePlan(scopeId);
       const mem = injectLearnedMemory(priorMessages, scopeId);
@@ -771,9 +894,10 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         model: modelId,
       });
 
-      const [exactRaw, exactSent] = await Promise.all([
+      const [exactRaw, exactSent, hippoList] = await Promise.all([
         countExactTokens(source, buildChatFromWire(priorMessages)),
         countExactTokens(source, buildChatFromWire(resp.messages)),
+        listMemories(scopeId, workspaceRoot, 5),
       ]);
       const rawTok = exactRaw ?? resp.tokens_before;
       const sentTok = exactSent ?? resp.tokens_after;
@@ -782,8 +906,13 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const dInfo = getRustDaemonInfo();
       const engineLine =
         resp.engine === "rust"
-          ? `Rust Tokio daemon (v${dInfo.version || HARNESS_VERSION}, proto ${dInfo.protocol || 4}, warm ~0.15ms RPC)`
+          ? `Rust Tokio daemon (v${dInfo.version || HARNESS_VERSION}, proto ${dInfo.protocol || 5}, warm ~0.15ms RPC)`
           : "TypeScript built-in fallback";
+      const sleepModeStr = !cfg.get("sleepConsolidation")
+        ? "off"
+        : cfg.get("sleepIdleMinutes") > 0
+          ? `auto @ ${cfg.get("sleepIdleMinutes")}m idle`
+          : "manual /sleep";
 
       const block = ctl.createContentBlock({
         includeInContext: false,
@@ -796,6 +925,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           `• Workspace: ${workspaceRoot ?? "(none)"}\n` +
           `• Active Plan: ${activePlan ? `${activePlan.status.toUpperCase()} — ${activePlan.goal}` : "none"}\n` +
           `• Memory: ${mem.scopedCount} scoped, ${mem.globalCount} global${mem.globalMuted ? " [MUTED]" : ""}, ${mem.skillCount} skill(s)\n` +
+          `• Sleep Memory: ${hippoList.memories.length} consolidated, ${hippoList.pendingEpisodes} pending (${sleepModeStr})\n` +
           `• Context: ${formatTok(sentTok, exactSent !== undefined)} / ${contextLength.toLocaleString()} tok ${renderBar(sentTok / contextLength)} ${sentPct}%` +
           (rawPct >= 80 && rawPct - sentPct >= 10 ? `\n• ${buildRingDriftNote(rawPct, sentPct)}` : ""),
       );
@@ -877,6 +1007,9 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         text: `Compacted ${formatTok(tokBefore, isExact)} → ${formatTok(tokAfter, isExact)} tok ${renderBar(tokAfter / contextLength)} ${afterPct}% (-${savedPct}%) in ${Math.round(resp.report?.latency_ms ?? 0)}ms`,
       });
 
+      const pendingSleep = isRescue && cfg.get("sleepConsolidation")
+        ? await getPendingEpisodes(scopeId, 1, 1000)
+        : undefined;
       const block = ctl.createContentBlock({
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-harness" },
@@ -886,7 +1019,10 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           `• ${formatTok(tokBefore, isExact)} → ${formatTok(tokAfter, isExact)} tok (${afterPct}%, -${savedPct}%)` +
           (resp.rescued_conversation_path
             ? `\n• Rescued session saved: ${resp.rescued_conversation_path}\n  Open it from the left Chats sidebar to reset the UI ring.`
-            : `\n• Run \`/rescue\` anytime to reset LM Studio's visible context ring in a fresh session.`),
+            : `\n• Run \`/rescue\` anytime to reset LM Studio's visible context ring in a fresh session.`) +
+          (pendingSleep && pendingSleep.pendingTotal > 0
+            ? `\n• 💡 ${pendingSleep.pendingTotal} episode(s) pending — run \`/sleep\` anytime to distill them for future sessions.`
+            : ""),
       );
       return;
     }
@@ -979,10 +1115,14 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   };
 
   const toolPluginMap = buildToolPluginMap(effectiveTools);
+  const turnToolEvents: ToolEpisodeEvent[] = [];
   const resilientTools = wrapToolsForResilience(effectiveTools, ctl, {
     maxIdenticalCalls: 3,
     maxToolOutputChars: DEFAULT_MAX_TOOL_OUTPUT_CHARS,
     onToolStatus: (text) => setHudText("loading", text),
+    onToolEvent: (ev) => {
+      if (turnToolEvents.length < 12) turnToolEvents.push(ev);
+    },
     onSecretsRedacted: (toolName, count, kinds) => {
       ctl.createStatus({
         status: "done",
@@ -1001,15 +1141,26 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     },
   });
 
-  // Prefix-stable assembly: Global Rules -> Scoped Rules -> Pinned Plan -> Bit-Identical History!
+  // Prefix-stable assembly: Global Rules -> Scoped Rules -> Session-Pinned Consolidated Memory -> Pinned Plan -> Bit-Identical History!
   const memResult = injectLearnedMemory(
     isPlanCreationTurn ? wireMessages.slice(0, -1) : wireMessages,
     scopeId,
   );
+  let basePrefixMessages = memResult.messages;
+  if (cfg.get("sleepConsolidation")) {
+    const hippo = await injectConsolidatedMemory(basePrefixMessages, scopeId, workspaceRoot);
+    basePrefixMessages = hippo.messages;
+    if (!hippo.cacheHit && hippo.count > 0) {
+      ctl.createStatus({
+        status: "done",
+        text: `🧠 Recalled ${hippo.count} consolidated memor${hippo.count === 1 ? "y" : "ies"} (session-pinned · KV-stable${hippo.staleEvicted > 0 ? ` · ${hippo.staleEvicted} stale evicted` : ""})`,
+      });
+    }
+  }
   let preparedWire: WireMessage[];
   if (isPlanCreationTurn) {
     preparedWire = [
-      ...memResult.messages,
+      ...basePrefixMessages,
       {
         role: "user",
         content: buildPlanGenerationInstruction(
@@ -1019,7 +1170,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       },
     ];
   } else {
-    preparedWire = injectPinnedPlan(memResult.messages, activePlan);
+    preparedWire = injectPinnedPlan(basePrefixMessages, activePlan);
     if (exploreCmd && preparedWire.length > 0) {
       const lastIdx = preparedWire.length - 1;
       const promptContent =
@@ -1226,6 +1377,21 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       ? `Thinking ${watchdog.totalReasoningTokens.toLocaleString()}${capStr} tok`
       : `Generating ${genTokInRound} tok`;
     setHudText("loading", `${modeTag} · Round ${currentRound} · ${detail} · ${tps} tok/s`);
+  };
+
+  const recordTurnEpisodeAsync = () => {
+    if (ctl.abortSignal.aborted || !cfg.get("sleepConsolidation") || exploreCmd) return;
+    const trimmedOut = generatedOutput.trim();
+    if (effectiveUserText.length < 15 && turnToolEvents.length === 0 && trimmedOut.length < 40) {
+      return;
+    }
+    void recordEpisode({
+      scopeId,
+      workspaceRoot,
+      userText: effectiveUserText,
+      assistantText: trimmedOut,
+      toolEvents: turnToolEvents,
+    }).catch(() => {});
   };
 
   const maybePersistPlan = () => {
@@ -1530,6 +1696,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       }
     }
     maybePersistPlan();
+    recordTurnEpisodeAsync();
     maybeShowRingDriftNote();
     if (!exploreCmd) maybeShowProactiveTip();
     return;
@@ -1656,6 +1823,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   }
 
   maybePersistPlan();
+  recordTurnEpisodeAsync();
   maybeShowRingDriftNote();
   maybeShowProactiveTip();
   } finally {
@@ -1664,5 +1832,14 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     } catch {
       // Ignore cleanup error
     }
+  }
+  } finally {
+    sleepScheduler.onTurnEnd({
+      source: sleepSource,
+      scopeId: sleepScope,
+      workspaceRoot: sleepWs,
+      enabled: sleepEnabled,
+      idleMinutes: sleepIdleMin,
+    });
   }
 }

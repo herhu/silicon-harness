@@ -6,6 +6,7 @@ import { StringDecoder } from "node:string_decoder";
 
 export const MIN_DAEMON_PROTOCOL = 3;
 export const WARM_COMPACT_PROTOCOL = 4;
+export const HIPPOCAMPUS_PROTOCOL = 5;
 
 export function resolveRustBinPath(): string {
   return (
@@ -202,7 +203,7 @@ class RustDaemonClient {
     if (this.pending.size >= MAX_PENDING_CALLS) return null;
 
     const id = String(this.nextId++);
-    const line = `${JSON.stringify({ id, ...payload })}\n`;
+    const line = `${JSON.stringify({ ...payload, id })}\n`;
 
     let resolvePending!: (value: T | null) => void;
     const responsePromise = new Promise<T | null>((resolve) => {
@@ -269,6 +270,13 @@ class RustDaemonClient {
       const ok = await this.ensureHandshake(child);
       if (!ok) return null;
       if (payload.op === "compact" && this.protocolVersion < WARM_COMPACT_PROTOCOL) {
+        return null;
+      }
+      if (
+        typeof payload.op === "string" &&
+        payload.op.startsWith("memory_") &&
+        this.protocolVersion < HIPPOCAMPUS_PROTOCOL
+      ) {
         return null;
       }
     }
