@@ -35,6 +35,40 @@
 
 ---
 
+## Terminal & Native Rust Workspace Tools (Replaces `mcp/terminal`)
+
+Enabled by default (`Native Rust Workspace Tools = true`). Disable any standalone `mcp/terminal` plugin in LM Studio to save ~1,500 duplicate tool-schema tokens and eliminate 60s `-32001` MCP timeouts.
+
+All tools run over **one warm persistent Rust Tokio daemon** (`silicon-harness --daemon`, ~0.15 ms RPC, true parallel execution, 16 KB inline head+tail KV cap, automatic secret redaction):
+
+| Tool | Key Parameters | What It Does |
+| :--- | :--- | :--- |
+| **`sh_exec`** | `command`, `cwd?`, `wait_ms?` (default `20000`, max `45000`), `login_shell?` | Runs shell commands in an isolated process group (PGID) with a 12-pattern destructive-command safety floor. Any command running longer than `wait_ms` automatically promotes to a background **`job_id`** instead of hitting LM Studio's 60s timeout. |
+| **`sh_job`** | `action` (`list` \| `status` \| `tail` \| `kill`), `job_id?`, `tail_chars?` | Inspects, tails logs, lists, or cleanly kills (entire PGID) background jobs started by `sh_exec`. `list`/`status`/`tail` are allowed in read-only `/plan` mode; `kill` is blocked. |
+| **`sh_read`** | `path`, `cwd?`, `offset?`, `limit?` (default `200`, max `800`), `list_dir?`, `show_hidden?` | Streaming line-range file reader (safe on multi-GB logs/dumps) and directory lister. Allowed in `/plan` mode. |
+| **`sh_grep`** | `pattern`, `path?`, `cwd?`, `max_results?` (default `50`, max `200`) | Multi-core `.gitignore`-aware regex search across the workspace (replaces slow `grep -rn`). Allowed in `/plan` mode. |
+| **`sh_edit`** | `path`, `cwd?`, `old_string?`, `new_string?`, `write_content?` | 9-stage **FuzzyCascade** code editor (handles indentation/whitespace drift) or atomic full-file write. |
+| **`sh_fs`** | `action` (`mkdir` \| `move` \| `copy` \| `delete`), `source`, `destination?`, `overwrite?`, `recursive?` | Safe filesystem operations with root-path hardline protection. |
+| **`sh_skill`** | `action` (`list` \| `read`), `name?` | Lists or loads bounded (16 KB) learned skill procedures from `~/.silicon-harness/`. Allowed in `/plan` mode. |
+
+### How Auto-Backgrounding Works
+1. Model calls `sh_exec(command: "cargo build --release")`.
+2. If it finishes within `20s`, output returns inline immediately.
+3. If it runs longer than `20s`, `sh_exec` returns `{ status: "running", job_id: "job-..." }` right away — **zero `-32001` timeout**.
+4. Model polls `sh_job(action: "tail", job_id: "job-...")` or terminates the entire process group via `sh_job(action: "kill", job_id: "job-...")`.
+
+### Rust Daemon Setup (Optional Turbo Engine)
+Build [`herhu/harness-compact`](https://github.com/herhu/harness-compact) once — Silicon Harness auto-discovers it immediately (no manual hash pinning required):
+
+```bash
+git clone https://github.com/herhu/harness-compact ~/projects/harness-compact
+cd ~/projects/harness-compact && cargo build --release --bin silicon-harness
+```
+
+To point to a custom binary path, set `SILICON_HARNESS_BIN=/path/to/silicon-harness`. Without the Rust binary, compaction, `/plan`, `/learn`, `/rescue`, loop-breaking, and `sh_read` still work via the built-in TypeScript fallback.
+
+---
+
 ## Slash Commands
 
 | Command | Description |
