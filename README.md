@@ -9,7 +9,7 @@ flowchart LR
     LMS["LM Studio Desktop"] -->|"predictionLoopHandler"| Plugin["silicon-harness plugin\n(/plan /project /explore /sleep /notch)"]
     Bionic["LM Studio Bionic"] -->|"stdio MCP (--mcp)"| Rust["Rust Engine\nharness-compact"]
     Plugin -->|"warm NDJSON (--daemon)"| Rust
-    Rust --> State[("Shared Local State\n~/.silicon-harness/\nmemory.sqlite · live-hud.json · plans/")]
+    Rust --> State[("Shared Local State\n~/.silicon-harness/\nmemory.sqlite · live-hud*.json · plans/")]
     State --> Notch["SiliconNotch.app\n(macOS 14+ Dynamic Island)"]
     LMS -. "conversations + server-logs" .-> Notch
     Bionic -. "ng-sessions.sqlite + server-logs" .-> Notch
@@ -19,17 +19,17 @@ flowchart LR
 
 ## Measured Local Benchmarks (`qwen/qwen4-35b-a3b` Q4_K_M · Apple Silicon Metal)
 
-Head-to-head comparison of unharnessed baseline vs Silicon Harness running locally on LM Studio:
+Head-to-head comparison of an **unharnessed local loop** vs **Silicon Harness** on LM Studio (`127.0.0.1:1234`):
 
-| Benchmark | Baseline (Unharnessed) | Silicon Harness | Measured Delta |
-| :--- | ---: | ---: | :--- |
-| **L2: 15-round bloated context** (3 giant logs) | `28,100` tok · TTFT `213.0s` · Total `226.5s` | **`2,332` tok** · TTFT **`13.9s`** · Total **`37.3s`** | **91.7% fewer tokens · 15.3× faster TTFT · 6.1× faster total** (exact line 84 fix preserved) |
-| **L3: Loop-prone constraint trap** | `90.7s` · `1,724` think tok | **`20.7s`** · **`352` think tok** | **4.4× faster · 79.6% fewer thinking tokens** (broke & recovered accurately) |
-| **B1: Compaction engine** (155 KB → 6.3 KB) | `155,334` chars (`38,977` est. tok) | **`6,326` chars** (`1,726` est. tok) | **95.6% smaller** (warm Rust `op:compact` `p50 20.6 ms` / `p95 22.1 ms`) |
-| **B2: Thinking-loop watchdog** (10k-tok loop) | `10,000` tok | **Tripped at `90` tok** (`phrase_repetition`) | **99.1% tokens saved** (`0.88 ms` CPU overhead) |
-| **B3: Hippocampal Sleep Memory** (8 episodes) | `10,660` chars | **`451` chars** (`8/8` recall) | **23.6× compression** (warm SQLite FTS5 `p50 1.4 ms` / `p95 3.7 ms`) |
+| Benchmark | Baseline (Unharnessed Local Loop) | Silicon Harness | Measured Delta | Winner |
+| :--- | ---: | ---: | :--- | :---: |
+| **L2: 15-round bloated context** (3 giant logs) | `28,100` tok · TTFT `213.0s` · Total `226.5s` | **`2,332` tok** · TTFT **`13.9s`** · Total **`37.3s`** | **91.7% fewer tokens · 15.3× faster TTFT · 6.1× faster total** (exact line 84 fix preserved) | **Silicon Harness** |
+| **L3: Loop-prone constraint trap** | `90.7s` · `1,724` think tok | **`20.7s`** · **`352` think tok** | **4.4× faster · 79.6% fewer thinking tokens** (broke & recovered accurately) | **Silicon Harness** |
+| **B1: Compaction engine** (155 KB → 6.3 KB) | `155,334` chars (`38,977` est. tok) | **`6,326` chars** (`1,726` est. tok) | **95.6% smaller** (warm Rust `op:compact` `p50 20.6 ms` / `p95 22.1 ms`) | **Silicon Harness** |
+| **B2: Thinking-loop watchdog** (10k-tok loop) | `10,000` tok | **Tripped at `90` tok** (`phrase_repetition`) | **99.1% tokens saved** (`0.88 ms` CPU overhead) | **Silicon Harness** |
+| **B3: Hippocampal Sleep Memory** (8 episodes) | `10,660` chars | **`451` chars** (`8/8` recall) | **23.6× compression** (warm SQLite FTS5 `p50 1.4 ms` / `p95 3.7 ms`) | **Silicon Harness** |
 
-*Note: Compaction latency depends on payload size; the live Rust benchmark above reflects a 52 KB capped transcript (`p50 20.6 ms`). Warm KV prefix reuse depends on LM Studio / `llama.cpp` slot retention.*
+*Measured against an unharnessed local LM Studio API loop on `qwen/qwen4-35b-a3b` (not Bionic's closed-source UI). Pairing Bionic with `silicon-harness --mcp` brings the 16 KB tool-output cap, `1.4 ms` shared SQLite FTS5 memory, and `SiliconNotch` HUD into Bionic's workflow. Compaction latency reflects a 52 KB capped transcript (`p50 20.6 ms`). Warm KV prefix reuse depends on LM Studio / `llama.cpp` slot retention.*
 
 ---
 
