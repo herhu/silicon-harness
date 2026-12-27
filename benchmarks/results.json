@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-27T14:32:54.690Z",
+  "generatedAt": "2026-12-27T14:45:47.769Z",
   "environment": {
     "node": "v26.11.1",
     "platform": "darwin",
@@ -7,9 +7,9 @@
     "cpus": 10
   },
   "planSecurityGateRegression": {
-    "adversarialCasesBlocked": "32/32",
+    "adversarialCasesBlocked": "35/35",
     "safeCasesAllowed": "6/6",
-    "staticAllowedCount": 19,
+    "staticAllowedCount": 22,
     "workspaceConfinementEnforced": true
   },
   "thinkingLoopRegression": {
@@ -35,11 +35,11 @@
   "rustDaemon": {
     "available": true,
     "samples": 100,
-    "p50_ms": 0.075,
+    "p50_ms": 0.077,
     "p95_ms": 0.121,
-    "p99_ms": 0.311,
-    "measured_sequential_5x200ms_wall_ms": 1084.9,
-    "measured_parallel_5x200ms_wall_ms": 217.4,
-    "measured_speedup": 4.99
+    "p99_ms": 0.254,
+    "measured_sequential_5x200ms_wall_ms": 1063.6,
+    "measured_parallel_5x200ms_wall_ms": 222.5,
+    "measured_speedup": 4.78
   }
 }

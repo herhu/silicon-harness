@@ -557,7 +557,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         style: { type: "customLabel", label: "silicon-harness" },
       });
       block.appendText(
-        `Silicon Harness v2.1.0 — Slash Command Palette (scope: ${scopeId} · ${resolvedScope.source}):\n` +
+        `Silicon Harness v2.1.1 — Slash Command Palette (scope: ${scopeId} · ${resolvedScope.source}):\n` +
           `• /scope [name]          — Inspect or pin an explicit scope ID for this chat\n` +
           `• /plan <goal>           — Strict capability-isolated blueprint (workspace-confined, no network/secrets)\n` +
           `• /plan show | scope     — Show this chat's plan or list all chat scopes\n` +
@@ -866,7 +866,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const normPct = Math.round((normTok / contextLength) * 100);
       const engineLabel =
         resp.engine === "rust"
-          ? "Pure Rust Tokio daemon (v2.1.0, SHA-256 verified)"
+          ? "Pure Rust Tokio daemon (v2.1.1, SHA-256 verified)"
           : "TypeScript built-in fallback";
       const planLine = activePlan
         ? `${activePlan.status.toUpperCase()} (${activePlan.status === "draft" ? "Read-Only" : "Execution"}) — ${activePlan.filePath}`
@@ -884,7 +884,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         style: { type: "customLabel", label: "silicon-harness" },
       });
       block.appendText(
-        `Silicon Harness v2.1.0 Status (scope: ${scopeId} · ${resolvedScope.source}):\n` +
+        `Silicon Harness v2.1.1 Status (scope: ${scopeId} · ${resolvedScope.source}):\n` +
           `• Model: ${modelId || "unknown"} (context: ${contextLength.toLocaleString()} tok)\n` +
           `• Workspace root: ${workspaceRoot ?? "(none set in LM Studio)"}\n` +
           `• Engine: ${engineLabel}\n` +

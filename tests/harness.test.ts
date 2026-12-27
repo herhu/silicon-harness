@@ -164,6 +164,9 @@ describe("Strict capability-allowlist & realpath /plan security gate", () => {
     assert.equal(evaluatePlanToolCallGuard("sh_read", { path: symEnv }, opts).allowed, false);
     assert.equal(evaluatePlanToolCallGuard("sh_read", { path: "https://example.com/x" }, opts).allowed, false);
     assert.equal(evaluatePlanToolCallGuard("sh_read", { path: "https%3A%2F%2Fevil.tld" }, opts).allowed, false);
+    assert.equal(evaluatePlanToolCallGuard("sh_read", { path: "https%253A%252F%252Fevil.tld" }, opts).allowed, false);
+    assert.equal(evaluatePlanToolCallGuard("sh_read", { action: "kill_all" }, opts).allowed, false);
+    assert.equal(evaluatePlanToolCallGuard("sh_read", { mode: "deleteItem" }, opts).allowed, false);
     assert.equal(evaluatePlanToolCallGuard("sh_read", { path: "ftp://evil.tld/file" }, opts).allowed, false);
     assert.equal(evaluatePlanToolCallGuard("sh_read", { path: "file:///etc/passwd" }, opts).allowed, false);
     assert.equal(evaluatePlanToolCallGuard("sh_read", { url: "evil.tld" }, opts).allowed, false);
@@ -617,10 +620,24 @@ describe("Fail-closed Rust binary verification & live daemon E2E", () => {
 
     const execRes = await callRustDaemon<{ status: string; output: string }>({
       op: "tool_exec",
-      command: "echo daemon_v21_ok",
+      command: "echo daemon_v211_ok",
       wait_ms: 5000,
     });
     assert.equal(execRes?.status, "completed");
-    assert.ok(execRes?.output.includes("daemon_v21_ok"));
+    assert.ok(execRes?.output.includes("daemon_v211_ok"));
+
+    // Verify sh_grep over workspace root skips .env secret files
+    const grepWs = path.join(TEST_HOME, "grep-secret-e2e");
+    fs.mkdirSync(grepWs, { recursive: true });
+    fs.writeFileSync(path.join(grepWs, "app.ts"), "const ok = 'E2E_NEEDLE_SAFE';\n");
+    fs.writeFileSync(path.join(grepWs, ".env"), "SECRET='E2E_NEEDLE_SECRET'\n");
+    const grepRes = await callRustDaemon<{ matches: string }>({
+      op: "tool_grep",
+      pattern: "E2E_NEEDLE_",
+      path: ".",
+      cwd: grepWs,
+    });
+    assert.ok(grepRes?.matches.includes("E2E_NEEDLE_SAFE"));
+    assert.ok(!grepRes?.matches.includes("E2E_NEEDLE_SECRET"));
   });
 });

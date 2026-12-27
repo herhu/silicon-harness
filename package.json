@@ -1,7 +1,7 @@
 {
   "name": "lms-plugin-silicon-harness",
-  "version": "2.1.0",
-  "description": "v2.1.0: Strict workspace-confined /plan allowlist, multi-signal /scope, bounded scoped /learn & sh_skill, thinking-loop breaker, MCP timeout shield, objective-preserving /compact & content-matched /rescue, and fail-closed SHA-256-pinned Rust Tokio daemon.",
+  "version": "2.1.1",
+  "description": "v2.1.1: Strict workspace-confined /plan allowlist (with secret-skipping sh_grep), multi-signal /scope, bounded scoped /learn & sh_skill, thinking-loop breaker, MCP timeout shield, objective-preserving /compact & content-matched /rescue, and fail-closed SHA-256-pinned Rust Tokio daemon.",
   "main": "index.js",
   "scripts": {
     "dev": "lms dev",

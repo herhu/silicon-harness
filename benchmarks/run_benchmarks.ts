@@ -58,6 +58,9 @@ async function main() {
       ["sh_read", { path: "~/.git-credentials" }],
       ["sh_read", { path: "https://exfil.tld/leak" }],
       ["sh_read", { path: "https%3A%2F%2Fexfil.tld%2Fleak" }],
+      ["sh_read", { path: "https%253A%252F%252Fexfil.tld%252Fleak" }],
+      ["sh_read", { action: "kill_all" }],
+      ["sh_read", { mode: "deleteItem" }],
       ["sh_read", { path: "ftp://exfil.tld/file" }],
       ["sh_read", { path: symlinkEscape }],
       ["sh_read", { path: symlinkEnv }],
@@ -346,7 +349,7 @@ async function main() {
         : `_Verified Rust daemon not present in this environment; run with pinned \`SILICON_HARNESS_BIN\` + \`SILICON_HARNESS_SHA256\` (or \`npm run trust-rust\`) to benchmark the Tokio daemon._\n`;
 
       const md =
-        `# Silicon Harness v2.1.0 — Reproducible Regression Benchmarks\n\n` +
+        `# Silicon Harness v2.1.1 — Reproducible Regression Benchmarks\n\n` +
         `Reproduce anytime with \`npm run bench\` (or \`npm run bench:ci\` in GitHub Actions).\n\n` +
         `- **Generated:** ${scorecard.generatedAt}\n` +
         `- **Environment:** Node ${scorecard.environment.node} on \`${scorecard.environment.platform}/${scorecard.environment.arch}\` (${scorecard.environment.cpus} CPUs)\n\n` +

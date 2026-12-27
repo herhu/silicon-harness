@@ -1,4 +1,4 @@
-# Silicon Harness `v2.1.0` (`hernanhumana/silicon-harness`)
+# Silicon Harness `v2.1.1` (`hernanhumana/silicon-harness`)
 
 > **LM Studio agents loop, forget corrections, mutate files during planning, and stall at 100% context.**
 > Silicon Harness adds strict capability-allowlisted & workspace-confined `/plan` mode, multi-signal `/scope` isolation, scoped + bounded `sh_skill` loading, a bounded thinking-loop circuit breaker, MCP timeout recovery, objective-preserving `/compact` + content-matched `/rescue`, and a fail-closed SHA-256-pinned Rust Tokio daemon.
@@ -7,11 +7,11 @@
 
 ---
 
-## Architecture & Verifiable Guarantees (`v2.1.0`)
+## Architecture & Verifiable Guarantees (`v2.1.1`)
 
 1. **Strict Capability-Allowlisted & Workspace-Confined `/plan` Mode (`src/plan.ts`, `src/handler.ts`)**
    - **Layer 1 (Static Capability Allowlist):** By default, ONLY our 4 audited native read-only tools (`sh_read`, `sh_grep`, `sh_skill`, and `sh_job`) are enabled in `/plan` — eliminating regex guessing against arbitrary external MCP tools (`getHTTPData`, `searchWebpage`, `view_page`, `read_feed`, `list_remote_files`, etc.). Power users can explicitly opt in specific external tools via `planAllowedMcpTools`, which still pass an acronym-aware network/mutating denylist.
-   - **Layer 2 (Runtime Argument + Realpath Isolation):** Enforced via `guardToolCall` on both primary and recovery turns — blocks non-read-only actions on *any* `*job*` tool and mutating `action`/`op`/`method` parameters on any tool; blocks all URL schemes (`http(s)`, `ftp(s)`, `ws(s)`, `ssh`, `file`, `data`, `gopher`), percent-encoded `%3a%2f%2f`, and network keys (`url`/`uri`/`endpoint`/`host`/`proxy`); resolves symlinks via `realpathSync` / `fs::canonicalize` to block sensitive credential paths (`.env*`, `~/.ssh`, `~/.aws`, `~/.kube/config`, `~/.git-credentials`, `*.pem`/`*.key`, `/etc/shadow`) and confines reads strictly inside LM Studio's active `ctl.getWorkingDirectory()` workspace root.
+   - **Layer 2 (Runtime Argument + Realpath Isolation + Secret-Skipping `sh_grep`):** Enforced via `guardToolCall` on both primary and recovery turns — blocks non-read-only actions on *any* `*job*` tool and compound mutating `action`/`op`/`method` parameters (`kill_all`, `deleteItem`) on any tool; decodes up to 2 percent-encoding layers to block all URL schemes (`http(s)`, `ftp(s)`, `ws(s)`, `ssh`, `file`, `data`, `gopher`), `%253A%252F%252F`, and network keys (`url`/`uri`/`endpoint`/`host`/`proxy`); resolves symlinks via `realpathSync` / `fs::canonicalize` to block sensitive credential paths (`.env*`, `~/.ssh`, `~/.aws`, `~/.kube/config`, `~/.git-credentials`, `*.pem`/`*.key`, `/etc/shadow`), skips sensitive files & symlinks inside `sh_grep`, and confines reads strictly inside LM Studio's active `ctl.getWorkingDirectory()` workspace root.
 2. **Multi-Signal `/scope` Isolation + Explicit Global Opt-In (`src/scope.ts`, `src/learn.ts`)**
    - Resolves scope in strict priority order: (1) latest explicit `/scope <name>` command in chat history (immune to message edits/compaction), (2) `ctl.getWorkingDirectory()` + first substantive non-slash user prompt (skipping trivial greetings like `"hi"`/`"continue"`), (3) `chat-ephemeral` with a visible UI warning.
    - Plans, pending `/learn` proposals, project rules, and skills all default to per-scope storage under `~/.silicon-harness/scopes/<scopeId>/`; global rules/skills require explicit `--global`.
@@ -22,7 +22,7 @@
    - Unified single state root (`~/.silicon-harness/`, including `lineage.sqlite`, with idempotent per-file legacy migration).
    - **Fail-closed by default:** Requires an exact SHA-256 match from `SILICON_HARNESS_SHA256` or `~/.silicon-harness/trusted-binary.sha256` (created in one command via `npm run trust-rust`), unless `SILICON_HARNESS_ALLOW_UNPINNED=1` is explicitly set for local development.
    - Verifies canonical `realpath`, regular executable file, POSIX owner UID (`self` or `root`), non-group/world-writable binary (`0o022`), and safe parent directories up to `$HOME`/`/`; caches async streaming SHA-256 by `(realpath, dev, ino, mtimeMs, size)`.
-   - Zero synchronous RPC calls (`callRustRpcSync` removed); validates both `protocol === 2` AND `version === "2.1.0"` on daemon `ping`; sends `op: "cancel"` to abort timed-out Tokio tasks and cleanly recycles the daemon on framing overflow or repeated timeouts.
+   - Zero synchronous RPC calls (`callRustRpcSync` removed); validates both `protocol === 2` AND `version === "2.1.1"` on daemon `ping`; uses `StringDecoder("utf8")` chunk-safe framing, continuously drains `stderr` into a bounded 4 KB ring buffer, caps in-flight requests (`64`) & `stdin` backpressure, sends `op: "cancel"` to abort timed-out Tokio tasks, and cleanly recycles the daemon on framing overflow or repeated timeouts.
    - CI checks out [`herhu/harness-compact`](https://github.com/herhu/harness-compact) at the **exact 40-char commit SHA pinned in `rust-engine.lock.json`**, verifies cross-repo version/protocol lock, runs `cargo clippy -D warnings` + `cargo test`, pins the compiled SHA-256, and executes the full TypeScript E2E + benchmark suite.
 5. **Bounded Thinking-Loop Breaker, Objective-Preserving Compaction & Content-Matched `/rescue`**
    - Live `<think>` watchdog detects phrase repetition, dithering spirals, and configurable token caps; recovers with a `head + tail` excerpt, tools enabled, runtime `guardToolCall`, and a secondary 768-tok recovery watchdog.

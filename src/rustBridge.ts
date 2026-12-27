@@ -3,10 +3,11 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { getStateRoot } from "./scope";
 
 export const EXPECTED_DAEMON_PROTOCOL = 2;
-export const EXPECTED_HARNESS_VERSION = "2.1.0";
+export const EXPECTED_HARNESS_VERSION = "2.1.1";
 
 export function resolveRustBinPath(): string {
   return (
@@ -25,6 +26,8 @@ export function resolveRustBinPath(): string {
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 const EXEC_RPC_TIMEOUT_MS = 50_000;
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+const MAX_STDERR_RING_CHARS = 4_096;
+const MAX_PENDING_CALLS = 64;
 const MAX_CONSECUTIVE_TIMEOUTS = 2;
 
 export interface BinaryVerificationResult {
@@ -293,6 +296,8 @@ class RustDaemonClient {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private procBinPath = "";
   private lineBuf = "";
+  private stdoutDecoder = new StringDecoder("utf8");
+  private stderrRing = "";
   private nextId = 1;
   private pending = new Map<string, PendingDaemonCall>();
   private handshakePromise: Promise<boolean> | null = null;
@@ -302,6 +307,10 @@ class RustDaemonClient {
 
   get warning(): string | null {
     return this.lastWarning;
+  }
+
+  get recentStderr(): string {
+    return this.stderrRing;
   }
 
   private async ensureStarted(): Promise<ChildProcessWithoutNullStreams | null> {
@@ -349,8 +358,20 @@ class RustDaemonClient {
       }
     };
 
+    const stdoutDecoder = new StringDecoder("utf8");
+    this.stdoutDecoder = stdoutDecoder;
+    this.stderrRing = "";
+
+    // Drain stderr continuously into a bounded ring buffer so OS pipe buffer never deadlocks the daemon
+    child.stderr.on("data", (chunk: Buffer) => {
+      this.stderrRing += chunk.toString("utf8");
+      if (this.stderrRing.length > MAX_STDERR_RING_CHARS) {
+        this.stderrRing = this.stderrRing.slice(-MAX_STDERR_RING_CHARS);
+      }
+    });
+
     child.stdout.on("data", (chunk: Buffer) => {
-      this.lineBuf += chunk.toString("utf8");
+      this.lineBuf += stdoutDecoder.write(chunk);
       if (this.lineBuf.length > MAX_OUTPUT_BYTES) {
         this.lastWarning = "Rust daemon stdout exceeded 8 MiB framing limit — recycling daemon.";
         failAll("daemon framing overflow");
@@ -416,6 +437,13 @@ class RustDaemonClient {
     payload: Record<string, unknown>,
     timeoutMs: number,
   ): Promise<T | null> {
+    if (
+      this.pending.size >= MAX_PENDING_CALLS ||
+      child.stdin.writableLength > MAX_OUTPUT_BYTES
+    ) {
+      this.lastWarning = `Rust daemon backpressure limit reached (${this.pending.size} pending calls); falling back to TS.`;
+      return Promise.resolve(null);
+    }
     const id = String(this.nextId++);
     return new Promise<T | null>((resolve) => {
       const timer = setTimeout(() => {
@@ -493,6 +521,8 @@ class RustDaemonClient {
       this.proc = null;
       this.procBinPath = "";
       this.lineBuf = "";
+      this.stdoutDecoder.end();
+      this.stdoutDecoder = new StringDecoder("utf8");
       this.protocolVerified = false;
       this.handshakePromise = null;
       for (const [id, entry] of this.pending.entries()) {

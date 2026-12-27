@@ -53,7 +53,25 @@ const SENSITIVE_PATH_RE =
   /(?:^|[/\\])(\.env(?:\.[^/\\]+)?|\.ssh(?:[/\\]|$)|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|\.aws(?:[/\\]|$)|\.kube[/\\]config|\.config[/\\]gcloud|\.docker[/\\]config\.json|\.lmstudio[/\\]credentials|\.git-credentials|\.pgpass|\.npmrc|\.netrc|\.pypirc|secrets?\.ya?ml|credentials\.json|keychain|[^/\\]+\.(?:pem|key|p12|pfx)|etc[/\\](?:shadow|passwd))(?:$|[/\\])/i;
 
 const MUTATING_ACTION_RE =
-  /^(?:kill|terminate|stop|cancel|delete|remove|rm|write|edit|patch|create|update|set|put|post|send|upload|exec|execute|run|move|rename|copy|mkdir|chmod|chown|apply|mutate|drop|reset|clear|purge)$/i;
+  /(?:^|[_.\-/\s])(kill|terminate|stop|cancel|delete|remove|rm|write|edit|patch|create|update|set|put|post|send|upload|exec|execute|run|move|rename|copy|mkdir|chmod|chown|apply|mutate|drop|reset|clear|purge)(?:$|[_.\-/\s])/i;
+
+function decodePercentLayers(input: string): string {
+  let cur = input;
+  for (let i = 0; i < 2; i++) {
+    try {
+      const next = decodeURIComponent(cur);
+      if (next === cur) break;
+      cur = next;
+    } catch {
+      const next = cur.replace(/%([0-9a-fA-F]{2})/g, (_, hex: string) =>
+        String.fromCharCode(Number.parseInt(hex, 16)),
+      );
+      if (next === cur) break;
+      cur = next;
+    }
+  }
+  return cur;
+}
 
 const NETWORK_ARG_KEYS = new Set(["url", "uri", "endpoint", "webhook", "host", "proxy"]);
 const ACTION_ARG_KEYS = new Set(["action", "op", "operation", "method", "mode"]);
@@ -242,8 +260,10 @@ export function evaluatePlanToolCallGuard(
   for (const [key, val] of pairs) {
     const lk = key.toLowerCase();
     const trimmed = val.trim();
+    const decoded = decodePercentLayers(val);
+    const normAction = normalizeToolNameTokens(trimmed);
 
-    if (ACTION_ARG_KEYS.has(lk) && MUTATING_ACTION_RE.test(trimmed)) {
+    if (ACTION_ARG_KEYS.has(lk) && MUTATING_ACTION_RE.test(normAction)) {
       return {
         allowed: false,
         reason: `PLAN MODE: mutating parameter ${key}='${trimmed}' is blocked in read-only mode.`,
@@ -257,14 +277,14 @@ export function evaluatePlanToolCallGuard(
       };
     }
 
-    if (EXTERNAL_URL_RE.test(val)) {
+    if (EXTERNAL_URL_RE.test(val) || EXTERNAL_URL_RE.test(decoded)) {
       return {
         allowed: false,
         reason: "PLAN MODE: external/encoded URL argument blocked to prevent network egress.",
       };
     }
 
-    if (SENSITIVE_PATH_RE.test(val)) {
+    if (SENSITIVE_PATH_RE.test(val) || SENSITIVE_PATH_RE.test(decoded)) {
       return {
         allowed: false,
         reason: `PLAN MODE: accessing sensitive credential/secret path '${val}' is blocked.`,

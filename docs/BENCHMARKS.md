@@ -1,19 +1,19 @@
-# Silicon Harness v2.1.0 — Reproducible Regression Benchmarks
+# Silicon Harness v2.1.1 — Reproducible Regression Benchmarks
 
 Reproduce anytime with `npm run bench` (or `npm run bench:ci` in GitHub Actions).
 
-- **Generated:** 2026-12-27T14:32:54.690Z
+- **Generated:** 2026-12-27T14:45:47.769Z
 - **Environment:** Node v26.11.1 on `darwin/arm64` (10 CPUs)
 
 ---
 
 ## Part A — CI-Reproducible Offline & Daemon Regression Suite
 
-### 1. Strict Capability + Realpath `/plan` Security Regression (32 adversarial + 6 safe cases)
+### 1. Strict Capability + Realpath `/plan` Security Regression (35 adversarial + 6 safe cases)
 
 | Regression Suite | Result |
 | :--- | :--- |
-| Adversarial cases blocked (`getHTTPData`, `view_page`, `list_remote_files`, `mcp__ops__job(kill)`, encoded URLs, symlink escapes, `.env`, `~/.kube/config`, etc.) | **32/32** |
+| Adversarial cases blocked (`getHTTPData`, `view_page`, `list_remote_files`, `mcp__ops__job(kill)`, encoded URLs, symlink escapes, `.env`, `~/.kube/config`, etc.) | **35/35** |
 | Workspace-confined read-only native calls allowed (`sh_read`, `sh_grep`, `sh_job(list/status)`, `sh_skill`) | **6/6** |
 
 ### 2. Thinking-Loop Detector Regression (18 Labeled Synthetic Traces)
@@ -38,11 +38,11 @@ _Note: Offline CI tests run without a live LLM tokenizer and therefore report he
 
 | Metric | Measured |
 | :--- | :--- |
-| Daemon RPC p50 (100 warm calls) | **0.075 ms** |
+| Daemon RPC p50 (100 warm calls) | **0.077 ms** |
 | Daemon RPC p95 | **0.121 ms** |
-| Daemon RPC p99 | **0.311 ms** |
-| Measured sequential 5 × `sleep 0.20` | **1084.9 ms** |
-| Measured parallel 5 × `sleep 0.20` | **217.4 ms** (**4.99×** measured speedup) |
+| Daemon RPC p99 | **0.254 ms** |
+| Measured sequential 5 × `sleep 0.20` | **1063.6 ms** |
+| Measured parallel 5 × `sleep 0.20` | **222.5 ms** (**4.78×** measured speedup) |
 
 ---
 
