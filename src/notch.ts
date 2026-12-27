@@ -10,11 +10,24 @@ const LAUNCH_CHECK_INTERVAL_MS = 30_000;
 let lastLaunchCheckMs = 0;
 
 /**
- * Resolves the bundled SiliconNotch Swift source directory (repo checkout,
+ * Resolves the bundled Colo Swift source directory (repo checkout,
  * `.lmstudio/production.js` parent, or installed LM Studio plugin folder).
+ * Falls back to legacy `macos/SiliconNotch` if present.
  */
 export function resolveNotchSourceDir(): string | undefined {
   const candidates = [
+    path.resolve(__dirname, "..", "macos", "Colo"),
+    path.resolve(__dirname, "macos", "Colo"),
+    path.join(
+      os.homedir(),
+      ".lmstudio",
+      "extensions",
+      "plugins",
+      "hernanhumana",
+      "silicon-harness",
+      "macos",
+      "Colo",
+    ),
     path.resolve(__dirname, "..", "macos", "SiliconNotch"),
     path.resolve(__dirname, "macos", "SiliconNotch"),
     path.join(
@@ -40,7 +53,7 @@ export function resolveNotchSourceDir(): string | undefined {
 }
 
 /**
- * Finds the first valid installed SiliconNotch.app bundle.
+ * Finds the first valid installed Colo.app bundle (with legacy SiliconNotch.app fallback).
  * Accepts `customCandidates` for deterministic unit testing.
  */
 export function findInstalledNotchApp(customCandidates?: string[]): string | undefined {
@@ -50,18 +63,26 @@ export function findInstalledNotchApp(customCandidates?: string[]): string | und
   } else {
     if (process.platform !== "darwin") return undefined;
     candidates = [
+      path.join(os.homedir(), "Applications", "Colo.app"),
+      "/Applications/Colo.app",
+      path.join(getStateRoot(), "Colo.app"),
       path.join(os.homedir(), "Applications", "SiliconNotch.app"),
       "/Applications/SiliconNotch.app",
       path.join(getStateRoot(), "SiliconNotch.app"),
     ];
     const srcDir = resolveNotchSourceDir();
     if (srcDir) {
+      candidates.push(path.join(srcDir, "build", "Colo.app"));
       candidates.push(path.join(srcDir, "build", "SiliconNotch.app"));
     }
   }
 
   for (const appPath of candidates) {
-    if (appPath && fs.existsSync(path.join(appPath, "Contents", "MacOS", "SiliconNotch"))) {
+    if (!appPath) continue;
+    if (
+      fs.existsSync(path.join(appPath, "Contents", "MacOS", "Colo")) ||
+      fs.existsSync(path.join(appPath, "Contents", "MacOS", "SiliconNotch"))
+    ) {
       return appPath;
     }
   }
@@ -70,19 +91,22 @@ export function findInstalledNotchApp(customCandidates?: string[]): string | und
 
 export function isNotchRunning(): boolean {
   if (process.platform !== "darwin") return false;
-  try {
-    execFileSync("pgrep", ["-x", "SiliconNotch"], {
-      timeout: 1_500,
-      stdio: "ignore",
-    });
-    return true;
-  } catch {
-    return false;
+  for (const name of ["Colo", "SiliconNotch"]) {
+    try {
+      execFileSync("pgrep", ["-x", name], {
+        timeout: 1_500,
+        stdio: "ignore",
+      });
+      return true;
+    } catch {
+      // Check next binary name
+    }
   }
+  return false;
 }
 
 /**
- * Launches SiliconNotch.app in the background (`open -g`) with `--follow-lms`
+ * Launches Colo.app in the background (`open -g`) with `--follow-lms`
  * if installed and not already running. Rate-limited unless `force` is true.
  * Never throws and never silently installs anything.
  */
@@ -122,22 +146,24 @@ export function ensureNotchLaunched(force = false): {
 export function quitNotchApp(): boolean {
   if (process.platform !== "darwin") return false;
   try {
-    execFileSync("osascript", ["-e", 'tell application "SiliconNotch" to quit'], {
+    execFileSync("osascript", ["-e", 'tell application "Colo" to quit'], {
       timeout: 3_000,
       stdio: "ignore",
     });
-    return true;
   } catch {
+    // Fallback to pkill below
+  }
+  for (const name of ["Colo", "SiliconNotch"]) {
     try {
-      execFileSync("pkill", ["-x", "SiliconNotch"], {
+      execFileSync("pkill", ["-x", name], {
         timeout: 2_000,
         stdio: "ignore",
       });
-      return true;
     } catch {
-      return !isNotchRunning();
+      // Not running
     }
   }
+  return !isNotchRunning();
 }
 
 export async function installNotchApp(): Promise<{
@@ -149,7 +175,7 @@ export async function installNotchApp(): Promise<{
     return {
       ok: false,
       message:
-        "Silicon Notch is macOS-only (macOS 14+). On Windows/Linux, enable the built-in Bottom HUD Footer Card in plugin settings.",
+        "Colo is macOS-only (macOS 14+). On Windows/Linux, enable the built-in Bottom HUD Footer Card in plugin settings.",
     };
   }
 
@@ -159,7 +185,7 @@ export async function installNotchApp(): Promise<{
     return {
       ok: false,
       message:
-        "Xcode Command Line Tools (`swiftc`) are required. Run `xcode-select --install` in Terminal, then re-run `/notch install`.",
+        "Xcode Command Line Tools (`swiftc`) are required. Run `xcode-select --install` in Terminal, then re-run `/colo install`.",
     };
   }
 
@@ -168,8 +194,8 @@ export async function installNotchApp(): Promise<{
     return {
       ok: false,
       message:
-        "Bundled SiliconNotch source not found. Install via Terminal:\n" +
-        "`curl -fsSL https://raw.githubusercontent.com/herhu/silicon-harness/main/macos/SiliconNotch/install.sh | bash`",
+        "Bundled Colo source not found. Install via Terminal:\n" +
+        "`curl -fsSL https://raw.githubusercontent.com/herhu/silicon-harness/main/macos/Colo/install.sh | bash`",
     };
   }
 
@@ -184,13 +210,13 @@ export async function installNotchApp(): Promise<{
     return {
       ok: true,
       appPath,
-      message: out || `Installed ${appPath ?? "~/Applications/SiliconNotch.app"}`,
+      message: out || `Installed ${appPath ?? "~/Applications/Colo.app"}`,
     };
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     return {
       ok: false,
-      message: `Failed to compile/install SiliconNotch: ${detail}`,
+      message: `Failed to compile/install Colo: ${detail}`,
     };
   }
 }

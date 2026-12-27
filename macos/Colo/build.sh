@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-APP_DIR="$ROOT/build/SiliconNotch.app"
+APP_DIR="$ROOT/build/Colo.app"
 UNIVERSAL=0
 
 while [[ $# -gt 0 ]]; do
@@ -15,7 +15,7 @@ done
 
 MACOS_DIR="$APP_DIR/Contents/MacOS"
 RES_DIR="$APP_DIR/Contents/Resources"
-BIN_PATH="$MACOS_DIR/SiliconNotch"
+BIN_PATH="$MACOS_DIR/Colo"
 
 VERSION="${NOTCH_VERSION:-}"
 if [[ -z "$VERSION" && -f "$ROOT/../../package.json" ]]; then
@@ -48,9 +48,9 @@ compile_slice() {
 }
 
 if [[ "$UNIVERSAL" -eq 1 ]]; then
-  compile_slice "arm64" "$TMP_BUILD/SiliconNotch-arm64"
-  compile_slice "x86_64" "$TMP_BUILD/SiliconNotch-x86_64"
-  lipo -create "$TMP_BUILD/SiliconNotch-arm64" "$TMP_BUILD/SiliconNotch-x86_64" -output "$BIN_PATH"
+  compile_slice "arm64" "$TMP_BUILD/Colo-arm64"
+  compile_slice "x86_64" "$TMP_BUILD/Colo-x86_64"
+  lipo -create "$TMP_BUILD/Colo-arm64" "$TMP_BUILD/Colo-x86_64" -output "$BIN_PATH"
 else
   HOST_ARCH="$(uname -m)"
   if [[ "$HOST_ARCH" != "arm64" && "$HOST_ARCH" != "x86_64" ]]; then
@@ -86,13 +86,13 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key>
-  <string>SiliconNotch</string>
+  <string>Colo</string>
   <key>CFBundleIdentifier</key>
-  <string>ai.siliconharness.notch</string>
+  <string>ai.siliconharness.colo</string>
   <key>CFBundleName</key>
-  <string>SiliconNotch</string>
+  <string>Colo</string>
   <key>CFBundleDisplayName</key>
-  <string>Silicon Notch</string>
+  <string>Colo</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundlePackageType</key>

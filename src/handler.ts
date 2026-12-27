@@ -678,7 +678,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           `• /plan approve          — Unlock execution tools & pin plan\n` +
           `• /plan show | clear     — Inspect or clear this chat's plan\n` +
           `• /project [path|new name|init|undo|clear] — Sandboxed coding project & AGENTS.md\n` +
-          `• /notch [open|install|quit|status] — macOS Dynamic Island HUD companion\n` +
+          `• /colo [open|install|quit|status] — macOS Dynamic Island HUD companion (/notch alias)\n` +
           `• /explore [--deep] <topic> — Latent synthesis (auto XTC + Min-P; --deep = 2-pass)\n` +
           `• /explore fuse 1+2      — Collide winners into one architecture ready for /plan\n` +
           `• /sleep                 — Consolidate pending episodes into durable memory now\n` +
@@ -696,26 +696,26 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       return;
     }
 
-    if (cmd === "/notch") {
+    if (cmd === "/colo" || cmd === "/notch") {
       const notchSub = (parts[1] ?? "status").toLowerCase();
       const block = ctl.createContentBlock({
         includeInContext: false,
-        style: { type: "customLabel", label: "silicon-notch" },
+        style: { type: "customLabel", label: "colo" },
       });
 
       if (notchSub === "install") {
         const status = ctl.createStatus({
           status: "loading",
-          text: "Compiling & installing SiliconNotch.app (~4s)...",
+          text: "Compiling & installing Colo.app (~4s)...",
         });
         const res = await installNotchApp();
         status.setState({
           status: res.ok ? "done" : "error",
-          text: res.ok ? "SiliconNotch installed & launched" : "SiliconNotch install failed",
+          text: res.ok ? "Colo installed & launched" : "Colo install failed",
         });
         block.appendText(
           res.ok
-            ? `✅ SiliconNotch installed at \`${res.appPath ?? "~/Applications/SiliconNotch.app"}\` and launched with Follow LM Studio enabled.\n• Auto-quits cleanly when you quit LM Studio (\`⌘Q\`).`
+            ? `✅ Colo installed at \`${res.appPath ?? "~/Applications/Colo.app"}\` and launched with Follow LM Studio & Bionic enabled.\n• Auto-quits cleanly when both LM Studio and Bionic close.`
             : `⚠️ ${res.message}`,
         );
         return;
@@ -723,18 +723,18 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
       if (notchSub === "open" || notchSub === "start") {
         if (process.platform !== "darwin") {
-          block.appendText("Silicon Notch is macOS-only (macOS 14+). Enable Bottom HUD Footer Card in plugin settings.");
+          block.appendText("Colo is macOS-only (macOS 14+). Enable Bottom HUD Footer Card in plugin settings.");
           return;
         }
         const res = ensureNotchLaunched(true);
         if (res.launched) {
-          block.appendText(`✅ Launched SiliconNotch (\`${res.appPath}\`) with Follow LM Studio enabled.`);
+          block.appendText(`✅ Launched Colo (\`${res.appPath}\`) with Follow LM Studio & Bionic enabled.`);
         } else if (res.alreadyRunning) {
-          block.appendText(`ℹ️ SiliconNotch is already running (\`${res.appPath}\`).`);
+          block.appendText(`ℹ️ Colo is already running (\`${res.appPath}\`).`);
         } else {
           block.appendText(
-            `SiliconNotch.app is not installed yet.\n` +
-              `• Run \`/notch install\` to compile & install locally (~4s, zero Gatekeeper popup).`,
+            `Colo.app is not installed yet.\n` +
+              `• Run \`/colo install\` to compile & install locally (~4s, zero Gatekeeper popup).`,
           );
         }
         return;
@@ -742,7 +742,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
       if (notchSub === "quit" || notchSub === "stop") {
         const stopped = quitNotchApp();
-        block.appendText(stopped ? "🛑 SiliconNotch stopped." : "ℹ️ SiliconNotch was not running.");
+        block.appendText(stopped ? "🛑 Colo stopped." : "ℹ️ Colo was not running.");
         return;
       }
 
@@ -750,12 +750,12 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const running = isNotchRunning();
       const autoLaunch = cfg.get("autoLaunchNotch") ? "on" : "off";
       block.appendText(
-        `Silicon Notch (macOS Dynamic Island HUD):\n` +
+        `Colo (macOS Dynamic Island HUD):\n` +
           `• Platform: ${process.platform === "darwin" ? "macOS ✓" : `${process.platform} (unsupported; use Bottom HUD Footer Card)`}\n` +
-          `• Installed: ${appPath ? `\`${appPath}\`` : "not installed — run `/notch install`"}\n` +
+          `• Installed: ${appPath ? `\`${appPath}\`` : "not installed — run `/colo install`"}\n` +
           `• Status: ${running ? "running ✓" : "stopped"}\n` +
-          `• Auto-launch: ${autoLaunch} (Follow LM Studio auto-quit enabled by default)\n\n` +
-          `Commands: \`/notch open\` · \`/notch install\` · \`/notch quit\``,
+          `• Auto-launch: ${autoLaunch} (Follow LM Studio & Bionic auto-quit enabled by default)\n\n` +
+          `Commands: \`/colo open\` · \`/colo install\` · \`/colo quit\` *(alias: \`/notch\`)*`,
       );
       return;
     }
@@ -1261,7 +1261,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
       const statusHasAgents = Boolean(findProjectAgentsFile(boundProject?.rootPath));
       const statusSkillCount = listProjectSkills(boundProject?.rootPath).length;
-      // Do NOT overwrite contextTokens / contextPct from /status — SiliconNotch tracks
+      // Do NOT overwrite contextTokens / contextPct from /status — Colo tracks
       // true full-context tokens (incl. tool schemas) from llama.cpp & LM Studio ring.
       publishLiveHud(
         {

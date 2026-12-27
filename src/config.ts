@@ -102,7 +102,7 @@ export const configSchematics = createConfigSchematics()
     {
       displayName: "Bottom HUD Footer Card",
       subtitle:
-        "Displays a compact 2-line Context / KV / Memory card at the bottom of each reply (0 context tokens; complements Silicon Notch on macOS).",
+        "Displays a compact 2-line Context / KV / Memory card at the bottom of each reply (0 context tokens; complements Colo on macOS).",
     },
     true,
   )
@@ -110,9 +110,9 @@ export const configSchematics = createConfigSchematics()
     "autoLaunchNotch",
     "boolean",
     {
-      displayName: "Auto-launch Silicon Notch (macOS)",
+      displayName: "Auto-launch Colo (macOS)",
       subtitle:
-        "Automatically opens SiliconNotch.app when installed (and auto-quits when LM Studio closes). Never installs silently — run /notch install on macOS to set up.",
+        "Automatically opens Colo.app when installed (and auto-quits when LM Studio & Bionic close). Never installs silently — run /colo install on macOS to set up.",
     },
     true,
   )
@@ -122,7 +122,7 @@ export const configSchematics = createConfigSchematics()
     {
       displayName: "Proactive command suggestions",
       subtitle:
-        "Suggests /plan, /explore, /sleep, /learn, /compact, /rescue, or /fast when needed. Commands: /plan, /project, /notch, /explore, /sleep, /memory, /approve, /learn, /skill, /compact, /rescue, /fast, /deep, /scope, /status, /help.",
+        "Suggests /plan, /explore, /sleep, /learn, /compact, /rescue, or /fast when needed. Commands: /plan, /project, /colo, /explore, /sleep, /memory, /approve, /learn, /skill, /compact, /rescue, /fast, /deep, /scope, /status, /help.",
     },
     true,
   )

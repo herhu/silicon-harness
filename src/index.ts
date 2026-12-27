@@ -9,6 +9,6 @@ export async function main(context: PluginContext) {
   try {
     ensureNotchLaunched();
   } catch {
-    // Non-fatal: never block plugin startup if SiliconNotch cannot launch
+    // Non-fatal: never block plugin startup if Colo cannot launch
   }
 }

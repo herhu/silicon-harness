@@ -20,8 +20,8 @@ const KNOWN_COMMANDS: Array<{ cmd: string; desc: string }> = [
     desc: "Bind or scaffold a sandboxed coding project (/project <path|new name|init|undo|clear>)",
   },
   {
-    cmd: "/notch",
-    desc: "Manage macOS Silicon Notch companion HUD (/notch [open|install|quit|status])",
+    cmd: "/colo",
+    desc: "Manage macOS Colo Dynamic Island HUD (/colo [open|install|quit|status])",
   },
   {
     cmd: "/explore",
@@ -49,6 +49,7 @@ const KNOWN_COMMANDS: Array<{ cmd: string; desc: string }> = [
 
 const KNOWN_SET = new Set([
   ...KNOWN_COMMANDS.map((c) => c.cmd),
+  "/notch",
   "/diverge",
   "/compress",
   "/usage",
@@ -124,7 +125,7 @@ export function predictProactiveTip(ctx: ProactiveTipContext): string | null {
     return `💡 Context at ${ctx.contextPct}% — tip: \`/compact --deep\` (1-call summary) or \`/rescue\` (fresh session).`;
   }
   if (ctx.hasBoundProject === false && ctx.mutatingToolUsed) {
-    return "💡 Files edited with no project bound (saved in LM Studio temp dir) — click + Add Project in Silicon Notch or run `/project new <name>` to sandbox & enable git undo.";
+    return "💡 Files edited with no project bound (saved in LM Studio temp dir) — click + Add Project in Colo or run `/project new <name>` to sandbox & enable git undo.";
   }
   if (!ctx.isSlash) {
     const trimmed = ctx.userText.trim();
@@ -135,7 +136,7 @@ export function predictProactiveTip(ctx: ProactiveTipContext): string | null {
       return "💡 Correction detected — tip: save it permanently with `/learn <rule>` (0 LLM calls).";
     }
     if (ctx.hasBoundProject === false && CODING_APP_INTENT_RE.test(trimmed)) {
-      return "💡 No project bound yet — click + Add Project in Silicon Notch or run `/project new <name>` so code stays sandboxed in your folder with AGENTS.md & git undo.";
+      return "💡 No project bound yet — click + Add Project in Colo or run `/project new <name>` so code stays sandboxed in your folder with AGENTS.md & git undo.";
     }
     if (!ctx.hasActivePlan && COMPLEX_TASK_RE.test(trimmed)) {
       return "💡 Multi-step task — tip: `/plan <goal>` inspects read-only first before editing files.";

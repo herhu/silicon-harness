@@ -144,7 +144,13 @@ final class HudModel: ObservableObject {
     @Published var activeProjectPath: String? = nil
     @Published var activeProjectArtifacts: ProjectArtifacts = ProjectArtifacts(hasAgentsMd: false, agentsPath: nil, skillFiles: [])
     @Published var isModalOpen: Bool = false
-    @Published var autoSendEnabled: Bool = UserDefaults.standard.bool(forKey: "siliconNotch.autoSendEnabled")
+    @Published var autoSendEnabled: Bool = {
+        let d = UserDefaults.standard
+        if d.object(forKey: "colo.autoSendEnabled") != nil {
+            return d.bool(forKey: "colo.autoSendEnabled")
+        }
+        return d.bool(forKey: "siliconNotch.autoSendEnabled")
+    }()
     @Published var currentVerb: String = ""
     private var lastVerbState: String = "idle"
     private var lastVerbRotateMs: Double = 0
@@ -291,6 +297,14 @@ final class HudModel: ObservableObject {
             next.promptCount = lastBionicPromptCount
             if lastBionicSessionTsMs > 0 {
                 next.sessionStartedAtMs = lastBionicSessionTsMs
+            }
+            let nowMs = Date().timeIntervalSince1970 * 1000.0
+            let hudAgeSec = next.updatedAtMs > 0 ? (nowMs - next.updatedAtMs) / 1000.0 : .infinity
+            let logDrivenActive = snapshot.state == "prefilling" || snapshot.state == "thinking" || snapshot.state == "generating"
+            if logDrivenActive && !(next.state == "tool" && hudAgeSec < 20.0) {
+                next.state = snapshot.state
+                next.prefillProgress = snapshot.prefillProgress
+                next.statusLine = snapshot.statusLine
             }
             snapshot = next
             syncVerb(force: false)
@@ -640,7 +654,7 @@ final class HudModel: ObservableObject {
     }
 
     var collapsedWingWidth: CGFloat {
-        isActiveAnimationState ? 142 : 78
+        isActiveAnimationState ? 156 : 78
     }
 
     func syncVerb(force: Bool) {
@@ -712,14 +726,14 @@ final class HudModel: ObservableObject {
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                let decayed = self.applyStaleDecay(self.snapshot)
-                if decayed != self.snapshot {
-                    self.snapshot = decayed
-                }
                 self.refreshHostAvailability()
                 if self.activeHost == .bionic {
                     self.refreshBionicTelemetry(force: false)
                 } else {
+                    let decayed = self.applyStaleDecay(self.snapshot)
+                    if decayed != self.snapshot {
+                        self.snapshot = decayed
+                    }
                     self.refreshLoadedModelContext(force: false)
                     self.lmsFallbackPollCounter += 1
                     if self.lmsFallbackPollCounter >= 10 {
@@ -979,28 +993,37 @@ final class HudModel: ObservableObject {
                         if let m = Self.lastMatch(#"stop processing:\s*n_tokens\s*=\s*(\d+)"#, in: tail), let n = Int(m) {
                             parsedTokens = n
                         }
-                        if logAgeSec <= 4.0 {
+                        if logAgeSec <= 25.0 {
                             let lines = tail.split(separator: "\n")
                             for l in lines.reversed() {
-                                if l.contains("prompt processing"), l.contains("progress =") {
-                                    if let pStr = Self.lastMatch(#"progress\s*=\s*([0-9.]+)"#, in: String(l)),
-                                       let p = Double(pStr), p < 1.0 {
-                                        parsedState = "prefilling"
-                                        parsedProgress = p
-                                    }
+                                if l.contains("stop processing:") {
+                                    parsedState = "idle"
                                     break
                                 } else if l.contains("n_gen =") {
                                     parsedState = "generating"
                                     break
-                                } else if l.contains("stop processing:") {
-                                    parsedState = "idle"
+                                } else if l.contains("prompt processing"), l.contains("progress =") {
+                                    if let pStr = Self.lastMatch(#"progress\s*=\s*([0-9.]+)"#, in: String(l)),
+                                       let p = Double(pStr) {
+                                        if p < 1.0 {
+                                            parsedState = "prefilling"
+                                            parsedProgress = p
+                                        } else {
+                                            parsedState = "thinking"
+                                        }
+                                    } else {
+                                        parsedState = "prefilling"
+                                    }
+                                    break
+                                } else if l.contains("launch_slot_:") {
+                                    parsedState = "prefilling"
                                     break
                                 }
                             }
                         }
                     }
                 }
-            } else if !logChanged && logAgeSec > 4.0 {
+            } else if !logChanged && logAgeSec > 25.0 {
                 parsedState = "idle"
             }
 
@@ -1057,18 +1080,27 @@ final class HudModel: ObservableObject {
                 }
 
                 if !hudToolActive, let st = parsedState {
-                    let line = st == "prefilling"
-                        ? "Bionic · Prefilling \(Int(round((parsedProgress ?? 0) * 100)))%"
-                        : st == "generating"
-                            ? "Bionic · Generating"
-                            : "Bionic · Ready"
+                    let line: String
+                    if st == "prefilling" {
+                        if let p = parsedProgress, p > 0 && p < 1.0 {
+                            line = "Bionic · Prefilling \(Int(round(p * 100)))%"
+                        } else {
+                            line = "Bionic · Prefilling"
+                        }
+                    } else if st == "thinking" {
+                        line = "Bionic · Thinking"
+                    } else if st == "generating" {
+                        line = "Bionic · Generating"
+                    } else {
+                        line = "Bionic · Ready"
+                    }
                     if next.state != st || next.prefillProgress != parsedProgress || next.statusLine != line {
                         next.state = st
                         next.prefillProgress = parsedProgress
                         next.statusLine = line
                         changed = true
                     }
-                } else if !hudToolActive && hudAgeSec > 10.0 && next.statusLine != "Bionic · Ready" {
+                } else if !hudToolActive && hudAgeSec > 10.0 && next.state == "idle" && next.statusLine != "Bionic · Ready" {
                     next.statusLine = "Bionic · Ready"
                     changed = true
                 }
@@ -1212,7 +1244,7 @@ final class HudModel: ObservableObject {
     func toggleAutoSend() {
         let next = !autoSendEnabled
         autoSendEnabled = next
-        UserDefaults.standard.set(next, forKey: "siliconNotch.autoSendEnabled")
+        UserDefaults.standard.set(next, forKey: "colo.autoSendEnabled")
         if next && !AXIsProcessTrusted() {
             let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
             let opts = [promptKey: true] as CFDictionary
@@ -1329,28 +1361,22 @@ final class HudModel: ObservableObject {
     }
 
     var wingReadoutText: String {
+        let ctxPct = Int(round(snapshot.contextPct))
         let verb = currentVerb.isEmpty ? SpinnerVerbs.nextVerb(for: snapshot.state, avoiding: "") : currentVerb
         switch snapshot.state {
-        case "sleeping":
-            return "\(verb)…"
-        case "loop_caught":
-            return verb.isEmpty ? "Untangling!" : verb
-        case "plan_blocked":
-            return verb.isEmpty ? "Shielded!" : verb
-        case "tool":
-            return "\(verb)…"
         case "prefilling":
-            let pct = Int(round((snapshot.prefillProgress ?? 0) * 100))
-            return pct > 0 ? "\(verb) \(pct)%" : "\(verb)…"
-        case "generating":
-            if let tps = snapshot.tokensPerSec, tps > 0 {
-                return "\(verb) · \(Int(round(tps)))t"
+            if let p = snapshot.prefillProgress, p > 0 && p < 1.0 {
+                return "\(verb) \(Int(round(p * 100)))%"
             }
-            return "\(verb)…"
-        case "thinking":
-            return "\(verb)…"
+            return "\(verb) · \(ctxPct)%"
+        case "thinking", "generating", "tool", "sleeping":
+            return "\(verb) · \(ctxPct)%"
+        case "loop_caught":
+            return "\(verb.isEmpty ? "Untangling!" : verb) \(ctxPct)%"
+        case "plan_blocked":
+            return "\(verb.isEmpty ? "Shielded!" : verb) \(ctxPct)%"
         default:
-            return "\(Int(round(snapshot.contextPct)))%"
+            return "\(ctxPct)%"
         }
     }
 

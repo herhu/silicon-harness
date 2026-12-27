@@ -121,7 +121,6 @@ struct NotchIslandView: View {
                     .transition(.opacity)
                 }
                 Text(model.wingReadoutText)
-                    .id(model.wingReadoutText)
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundColor(
                         model.isActiveAnimationState ? model.modeAccentColor : model.contextBarColor
@@ -134,8 +133,8 @@ struct NotchIslandView: View {
                     )
                     .lineLimit(1)
                     .minimumScaleFactor(0.80)
-                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
-                    .animation(.easeInOut(duration: 0.28), value: model.wingReadoutText)
+                    .contentTransition(.numericText())
+                    .animation(.easeInOut(duration: 0.25), value: model.currentVerb)
             }
             .padding(.leading, 4)
             .padding(.trailing, 18)
@@ -196,7 +195,7 @@ struct NotchIslandView: View {
                     .clipShape(Circle())
             }
             .buttonStyle(.plain)
-            .help(model.isPetDetached ? "Dock Silicon Pet back into Notch" : "Detach floating Silicon Pet")
+            .help(model.isPetDetached ? "Dock Colo Pet back into Notch" : "Detach floating Colo Pet")
         }
     }
 

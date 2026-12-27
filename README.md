@@ -1,18 +1,18 @@
 # Silicon Harness `v4.1.0` (`hernanhumana/silicon-harness`)
 
-**Fast, KV-cache-friendly agent harness for LM Studio Desktop & LM Studio Bionic**, powered by a persistent Pure Rust Tokio daemon ([`herhu/harness-compact`](https://github.com/herhu/harness-compact)) and the native macOS **SiliconNotch** Dynamic Island HUD.
+**Fast, KV-cache-friendly agent harness for LM Studio Desktop & LM Studio Bionic**, powered by a persistent Pure Rust Tokio daemon ([`herhu/harness-compact`](https://github.com/herhu/harness-compact)) and the native macOS **Colo** Dynamic Island HUD.
 
 > Built for **accuracy, low latency, and zero friction** — 1 runtime dependency (`@lmstudio/sdk`), zero external Swift packages, zero telemetry, zero cloud calls.
 
 ```mermaid
 flowchart LR
-    LMS["LM Studio Desktop"] -->|"predictionLoopHandler"| Plugin["silicon-harness plugin\n(/plan /project /explore /sleep /notch)"]
+    LMS["LM Studio Desktop"] -->|"predictionLoopHandler"| Plugin["silicon-harness plugin\n(/plan /project /explore /sleep /colo)"]
     Bionic["LM Studio Bionic"] -->|"stdio MCP (--mcp)"| Rust["Rust Engine\nharness-compact"]
     Plugin -->|"warm NDJSON (--daemon)"| Rust
     Rust --> State[("Shared Local State\n~/.silicon-harness/\nmemory.sqlite · live-hud*.json · plans/")]
-    State --> Notch["SiliconNotch.app\n(macOS 14+ Dynamic Island)"]
-    LMS -. "conversations + server-logs" .-> Notch
-    Bionic -. "ng-sessions.sqlite + server-logs" .-> Notch
+    State --> Colo["Colo.app\n(macOS 14+ Dynamic Island)"]
+    LMS -. "conversations + server-logs" .-> Colo
+    Bionic -. "ng-sessions.sqlite + server-logs" .-> Colo
 ```
 
 ---
@@ -39,7 +39,7 @@ Head-to-head comparison of an **unharnessed local loop** vs **Silicon Harness** 
 | **Shared SQLite FTS5 recall (25 calls)** | **`0.83 ms` p50 · `0.96 ms` p95 · `6/6` (100%)** | Shared `~/.silicon-harness/memory.sqlite` (WAL + `busy_timeout = 3000 ms`) |
 | **Dual-app HUD isolation** | **`live-hud-bionic.json` only** | `live-hud.json` untouched — zero contention when LM Studio & Bionic are both open |
 
-*Measured against an unharnessed local LM Studio API loop on `qwen/qwen4-35b-a3b` (not Bionic's closed-source UI). Pairing Bionic with `silicon-harness --mcp --memory-only` adds `0.83 ms` shared SQLite FTS5 memory and the `SiliconNotch` HUD without duplicating Bionic's built-in tools. Compaction latency reflects a 52 KB capped transcript (`p50 20.6 ms`). Warm KV prefix reuse depends on LM Studio / `llama.cpp` slot retention.*
+*Measured against an unharnessed local LM Studio API loop on `qwen/qwen4-35b-a3b` (not Bionic's closed-source UI). Pairing Bionic with `silicon-harness --mcp --memory-only` adds `0.83 ms` shared SQLite FTS5 memory and the `Colo` HUD without duplicating Bionic's built-in tools. Compaction latency reflects a 52 KB capped transcript (`p50 20.6 ms`). Warm KV prefix reuse depends on LM Studio / `llama.cpp` slot retention.*
 
 ---
 
@@ -60,29 +60,29 @@ cd ~/projects/harness-compact && cargo build --release --bin silicon-harness
 
 Auto-discovered immediately (or override with `SILICON_HARNESS_BIN=/path/to/silicon-harness`).
 
-### 3. Install SiliconNotch on macOS 14+ (Optional)
+### 3. Install Colo on macOS 14+ (Optional)
 Inside any LM Studio chat, run:
 
 ```text
-/notch install
+/colo install
 ```
 
 Or from Terminal (zero `sudo`, compiles & ad-hoc signs locally in ~4s with zero Gatekeeper quarantine popup):
 
 ```bash
-bash macos/SiliconNotch/install.sh
+bash macos/Colo/install.sh
 ```
 
-*(Pass `--system` to install to `/Applications/SiliconNotch.app` instead of `~/Applications/SiliconNotch.app`.)*
+*(Pass `--system` to install to `/Applications/Colo.app` instead of `~/Applications/Colo.app`. Upgrading from older builds automatically removes & unregisters `SiliconNotch.app` so Spotlight shows only `Colo`.)*
 
 ---
 
-## SiliconNotch (macOS 14+ Dynamic Island HUD & Pet)
+## Colo (macOS 14+ Dynamic Island HUD & Pet)
 
 A lightweight native SwiftUI accessory app (`0` external dependencies) that lives cleanly in the MacBook camera notch (or top-center pill on non-notched displays) and works across **both LM Studio and Bionic**:
 
 - **Dual-host lifecycle (`Follow LM Studio & Bionic`):**
-  - Automatically launches in the background (`open -g`) when LM Studio loads `silicon-harness` (configurable via `autoLaunchNotch`, default `true`). Never installs silently — first install is always explicit via `/notch install` or `install.sh`.
+  - Automatically launches in the background (`open -g`) when LM Studio loads `silicon-harness` (configurable via `autoLaunchNotch`, default `true`). Never installs silently — first install is always explicit via `/colo install` or `install.sh`.
   - Watches both `ai.elementlabs.lmstudio` and `ai.elementlabs.bionic` — only auto-quits when **both** apps are closed. Toggle anytime from the menu-bar CPU icon.
   - Built-in single-instance guard so repeated launches never stack duplicate notches.
 - **Live telemetry & rotating status verbs:**
@@ -98,23 +98,23 @@ A lightweight native SwiftUI accessory app (`0` external dependencies) that live
 
 > **Companion, not replacement:** Bionic always runs its own built-in agent loop, system prompt, context manager, and file/terminal tools (`predictionLoopHandler` plugins are LM Studio Desktop only). Use Silicon Harness with Bionic for the **zero-overlap wins** — and pass **`--memory-only`** so you don't expose duplicate shell/file tools or trigger duplicate MCP servers.
 
-| Capability | **LM Studio Desktop** (`silicon-harness` plugin) | **LM Studio Bionic** (`--mcp --memory-only` + Notch) |
+| Capability | **LM Studio Desktop** (`silicon-harness` plugin) | **LM Studio Bionic** (`--mcp --memory-only` + Colo) |
 | :--- | :---: | :---: |
 | **Compaction (`15.3×` TTFT / `6.1×` total)** | Full control | Bionic manages its own context |
 | **Thinking-Loop Breaker (`4.4×` faster)** | Full control | Bionic owns the stream |
 | **Slash commands (`/plan`, `/explore`, `/rescue`, `/sleep`)** | Full control | Bionic owns slash UI |
 | **Shared SQLite FTS5 Memory (`0.83 ms` recall)** | Automatic + `/sleep` | Via `sh_memory_*` MCP |
-| **`SiliconNotch` Dynamic Island HUD & Pet** | Full telemetry | Live `BIONIC` mode + manual `LMS ↔ BIONIC` switch |
+| **`Colo` Dynamic Island HUD & Pet** | Full telemetry | Live `BIONIC` mode + manual `LMS ↔ BIONIC` switch |
 | **`AGENTS.md` + `.agents/skills/`** | Shared | Shared (`@silicon-harness`) |
 
 1. **Shared Rust MCP Memory Server (`silicon-harness --mcp --memory-only`):**
    - Exposes **only the 3 zero-overlap Hippocampal memory tools** (`sh_memory_recall`, `sh_memory_record`, `sh_memory_list`) over stdio JSON-RPC 2.0 (~300 tok schema, `p50 0.83 ms` recall). Decisions and dead-ends saved in LM Studio appear in Bionic and vice versa via `~/.silicon-harness/memory.sqlite` (SQLite WAL, `busy_timeout = 3000 ms`).
    - *(Omit `--memory-only` only for bare MCP clients that don't have built-in shell/file tools — full `--mcp` exposes all 8 tools including `sh_exec`, `sh_job`, `sh_read`, `sh_grep`, and `sh_edit`.)*
-   - Emits live tool telemetry strictly to `~/.silicon-harness/live-hud-bionic.json` so `SiliconNotch` animates during Bionic tool calls without touching LM Studio's `live-hud.json`.
+   - Emits live tool telemetry strictly to `~/.silicon-harness/live-hud-bionic.json` so `Colo` animates during Bionic tool calls without touching LM Studio's `live-hud.json`.
 2. **Universal Agent Skills (`.agents/skills/`):**
    Silicon Harness discovers standard `<project>/.agents/skills/<slug>/SKILL.md` (and `<slug>.md`) alongside `.silicon/skills/*.md`, so skills are shared seamlessly across **LM Studio, Bionic, Claude Code, and Codex**. Invoke explicitly in Bionic's composer with **`@silicon-harness`**.
-3. **Dual-Host `SiliconNotch` Monitoring (Zero Contention):**
-   LM Studio writes to `~/.silicon-harness/live-hud.json` and Bionic's `--mcp` server writes to `~/.silicon-harness/live-hud-bionic.json` — so even with both apps open, they never overwrite each other or trigger resync jitter. Click the **`LMS ↔ BIONIC`** pill in the Notch header (or menu bar → **Switch Host**) to switch manually with zero-spawn `mtime`-gated idle polling.
+3. **Dual-Host `Colo` Monitoring (Zero Contention):**
+   LM Studio writes to `~/.silicon-harness/live-hud.json` and Bionic's `--mcp` server writes to `~/.silicon-harness/live-hud-bionic.json` — so even with both apps open, they never overwrite each other or trigger resync jitter. Click the **`LMS ↔ BIONIC`** pill in the Colo header (or menu bar → **Switch Host**) to switch manually with zero-spawn `mtime`-gated idle polling.
 
 ### Bionic Setup (2 Steps — Zero Duplicate Servers)
 1. **Install the companion skill & remove any legacy MCP folder:**
@@ -132,7 +132,7 @@ A lightweight native SwiftUI accessory app (`0` external dependencies) that live
 
 ## Sandboxed `/project` Coding Workspaces
 
-Bind a real project folder via **SiliconNotch → `Project` → `+ Add Project`** or `/project`:
+Bind a real project folder via **Colo → `Project` → `+ Add Project`** or `/project`:
 
 - **Overrides LM Studio's default temp dir:** When a project is bound, all native tools default to your project root instead of `~/.lmstudio/working-directories/<id>`.
 - **Write confinement:** `sh_edit` and `sh_fs` realpath-check every write against the project root (blocks `../` and symlink escapes).
@@ -156,7 +156,7 @@ Bind a real project folder via **SiliconNotch → `Project` → `+ Add Project`*
    - Records compact episode deltas asynchronously after each turn into `~/.silicon-harness/memory.sqlite`.
    - Distills `[FACT]`, `[DECISION]`, and `[DEAD-END]` items during idle (`≥ 10 min`, instant cancel on new user message) or on `/sleep`, with live file-`mtime` auto-invalidation.
 4. **Honest `/status` Context Breakdown:**
-   - Reports exact message tokens + estimated active tool JSON-schema overhead, and shows LM Studio's saved UI ring `%` (including stripped `<think>` tokens) alongside when they differ by `>= 3%` — without overwriting `SiliconNotch`'s full-context gauge.
+   - Reports exact message tokens + estimated active tool JSON-schema overhead, and shows LM Studio's saved UI ring `%` (including stripped `<think>` tokens) alongside when they differ by `>= 3%` — without overwriting `Colo`'s full-context gauge.
 
 ---
 
@@ -189,7 +189,7 @@ Enabled by default (`Native Rust Workspace Tools = true`). Runs over one warm pe
 | `/plan approve` / `/approve` | Unlock execution tools and pin the plan. |
 | `/plan show \| clear` | View or clear the current chat's plan. |
 | `/project [path \| new name \| init \| undo \| clear]` | Bind, scaffold (`AGENTS.md`, `.silicon/`, `.git/`), undo, or clear a sandboxed coding project. |
-| `/notch [open \| install \| quit \| status]` | Open, compile & install, stop, or inspect the macOS `SiliconNotch` companion HUD. |
+| `/colo [open \| install \| quit \| status]` | Open, compile & install, stop, or inspect the macOS `Colo` Dynamic Island HUD (`/notch` alias). |
 | `/explore <topic>` | Latent Synthesis: auto-applies `T=0.92 · Min-P 0.04 · XTC 0.35` (no preset switch). |
 | `/explore --deep <topic>` | 2-pass Diverge (`T=1.0 · XTC 0.50`) → Converge (`T=0.30 · XTC off`) on shared KV prefix. |
 | `/explore fuse 1+2` | Collide two prior winners into one concrete prototype spec ready for `/plan`. |
@@ -228,8 +228,8 @@ Import via **Model Parameters (`⚙️`) → Preset → Import Preset**. Normal 
   - `sh_edit` and `sh_fs` enforce realpath write sandboxing; `sh_exec` defaults `cwd` to your project root but is **not** an OS-level shell sandbox.
   - `/plan` read-only filtering is allowlist/name + argument guarded; external MCP tools with arbitrary side effects should be audited before allowlisting in `planAllowedMcpTools`.
   - Log-derived KV `f_keep` and `tok/s` values are approximate when multiple chats/models run concurrently.
-  - On **macOS**, `SiliconNotch` requires macOS 14+ and Xcode Command Line Tools (`swiftc`) for local `/notch install` compilation. On Windows/Linux, use the built-in **Bottom HUD Footer Card** (`showBottomHudCard = true`).
-  - **Uninstall:** Disable/remove the plugin in LM Studio, quit & remove `~/Applications/SiliconNotch.app`, remove `~/.lmstudio/apps/bionic/extensions/plugins/mcp/silicon-harness/` if installed, and optionally delete `~/.silicon-harness/`.
+  - On **macOS**, `Colo` requires macOS 14+ and Xcode Command Line Tools (`swiftc`) for local `/colo install` compilation. On Windows/Linux, use the built-in **Bottom HUD Footer Card** (`showBottomHudCard = true`).
+  - **Uninstall:** Disable/remove the plugin in LM Studio, quit & remove `~/Applications/Colo.app`, remove the custom MCP server in Bionic if configured, and optionally delete `~/.silicon-harness/`.
 
 ---
 
@@ -241,8 +241,8 @@ npm run typecheck
 npm test
 ```
 
-- **Local macOS Notch build:** `bash macos/SiliconNotch/build.sh` (add `--universal` for `arm64` + `x86_64`).
-- **CI:** Every push/PR to `main` builds the Rust daemon, runs `typecheck` + TS/daemon tests on `ubuntu-24.04` & `macos-15`, and verifies `SiliconNotch.app` compiles on `macos-15`.
-- **Releases:** Pushing a `v*` tag triggers `.github/workflows/release.yml` to build and attach universal `SiliconNotch-macOS.zip` + `SHA256SUMS.txt`.
+- **Local macOS Colo build:** `bash macos/Colo/build.sh` (add `--universal` for `arm64` + `x86_64`).
+- **CI:** Every push/PR to `main` builds the Rust daemon, runs `typecheck` + TS/daemon tests on `ubuntu-24.04` & `macos-15`, and verifies `Colo.app` compiles on `macos-15`.
+- **Releases:** Pushing a `v*` tag triggers `.github/workflows/release.yml` to build and attach universal `Colo-macOS.zip` + `SHA256SUMS.txt`.
 
 License: [MIT](LICENSE)

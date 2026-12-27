@@ -795,19 +795,23 @@ describe("/project sandboxed coding workspace, write confinement, project skills
     assert.ok(loopTip && loopTip.includes("/fast"));
   });
 
-  it("discovers SiliconNotch.app in priority order and matches /notch typos", () => {
-    const missing = path.join(TEST_HOME, "missing", "SiliconNotch.app");
-    const incomplete = path.join(TEST_HOME, "incomplete", "SiliconNotch.app");
-    const valid = path.join(TEST_HOME, "valid", "SiliconNotch.app");
+  it("discovers Colo.app in priority order and matches /colo typos", () => {
+    const missing = path.join(TEST_HOME, "missing", "Colo.app");
+    const incomplete = path.join(TEST_HOME, "incomplete", "Colo.app");
+    const valid = path.join(TEST_HOME, "valid", "Colo.app");
+    const legacy = path.join(TEST_HOME, "legacy", "SiliconNotch.app");
     fs.mkdirSync(incomplete, { recursive: true });
     fs.mkdirSync(path.join(valid, "Contents", "MacOS"), { recursive: true });
-    fs.writeFileSync(path.join(valid, "Contents", "MacOS", "SiliconNotch"), "", "utf8");
+    fs.writeFileSync(path.join(valid, "Contents", "MacOS", "Colo"), "", "utf8");
+    fs.mkdirSync(path.join(legacy, "Contents", "MacOS"), { recursive: true });
+    fs.writeFileSync(path.join(legacy, "Contents", "MacOS", "SiliconNotch"), "", "utf8");
 
-    assert.equal(findInstalledNotchApp([missing, incomplete, valid]), valid);
+    assert.equal(findInstalledNotchApp([missing, incomplete, valid, legacy]), valid);
+    assert.equal(findInstalledNotchApp([missing, incomplete, legacy]), legacy);
     assert.equal(findInstalledNotchApp([missing, incomplete]), undefined);
 
-    const typo = matchSlashTypo("/ntoch");
-    assert.ok(typo && typo.includes("/notch"));
+    const typo = matchSlashTypo("/cloo");
+    assert.ok(typo && typo.includes("/colo"));
   });
 
   it("avoids per-chunk watchdog token overcounting and gives code-authoring turns full thinking budget", () => {

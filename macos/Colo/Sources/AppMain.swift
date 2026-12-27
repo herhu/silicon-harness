@@ -25,7 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Single-instance guard so repeated launches never stack duplicate notches
         let myPid = ProcessInfo.processInfo.processIdentifier
-        let existing = NSRunningApplication.runningApplications(withBundleIdentifier: "ai.siliconharness.notch")
+        let existing = NSRunningApplication.runningApplications(withBundleIdentifier: "ai.siliconharness.colo")
             .filter { $0.processIdentifier != myPid }
         if !existing.isEmpty {
             NSApp.terminate(nil)
@@ -33,10 +33,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let defaults = UserDefaults.standard
-        if defaults.object(forKey: "siliconNotch.followLmStudio") == nil {
-            defaults.set(true, forKey: "siliconNotch.followLmStudio")
+        if defaults.object(forKey: "colo.followHosts") == nil {
+            let legacy = defaults.object(forKey: "siliconNotch.followLmStudio") as? Bool
+            defaults.set(legacy ?? true, forKey: "colo.followHosts")
         }
-        followLmStudio = defaults.bool(forKey: "siliconNotch.followLmStudio")
+        followLmStudio = defaults.bool(forKey: "colo.followHosts")
         if CommandLine.arguments.contains("--follow-lms") {
             followLmStudio = true
         }
@@ -112,13 +113,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupMenuBarItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: "Silicon Notch")
+            button.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: "Colo")
             button.image?.isTemplate = true
         }
         let menu = NSMenu()
-        menu.addItem(withTitle: "Toggle Notch Expand", action: #selector(toggleExpand), keyEquivalent: "")
+        menu.addItem(withTitle: "Toggle Colo Expand", action: #selector(toggleExpand), keyEquivalent: "")
         menu.addItem(withTitle: "Add Project Folder...", action: #selector(addProjectFromMenu), keyEquivalent: "")
-        menu.addItem(withTitle: "Detach / Dock Silicon Pet", action: #selector(toggleDetachPet), keyEquivalent: "")
+        menu.addItem(withTitle: "Detach / Dock Colo Pet", action: #selector(toggleDetachPet), keyEquivalent: "")
         autoSendMenuItem = NSMenuItem(title: "Auto-Send to LM Studio", action: #selector(toggleAutoSendMenu), keyEquivalent: "")
         autoSendMenuItem.state = model.autoSendEnabled ? .on : .off
         menu.addItem(autoSendMenuItem)
@@ -132,7 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         followLmStudioMenuItem.state = followLmStudio ? .on : .off
         menu.addItem(followLmStudioMenuItem)
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Silicon Notch", action: #selector(quitApp), keyEquivalent: "q")
+        menu.addItem(withTitle: "Quit Colo", action: #selector(quitApp), keyEquivalent: "q")
         statusItem.menu = menu
     }
 
@@ -309,7 +310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleFollowLmStudio() {
         followLmStudio.toggle()
-        UserDefaults.standard.set(followLmStudio, forKey: "siliconNotch.followLmStudio")
+        UserDefaults.standard.set(followLmStudio, forKey: "colo.followHosts")
         followLmStudioMenuItem?.state = followLmStudio ? .on : .off
     }
 
@@ -366,7 +367,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
-struct SiliconNotchAppMain {
+struct ColoAppMain {
     static func main() {
         let app = NSApplication.shared
         let delegate = AppDelegate()
