@@ -86,28 +86,37 @@ A lightweight native SwiftUI accessory app (`0` external dependencies) that live
 
 ## LM Studio Bionic Integration
 
-LM Studio Bionic runs its own prediction loop, so Silicon Harness integrates with Bionic through **three complementary layers** — sharing one memory store, one toolset, and one `SiliconNotch` HUD:
+> **Companion, not replacement:** Bionic always runs its own built-in agent loop, system prompt, context manager, and file/terminal tools (`predictionLoopHandler` plugins are LM Studio Desktop only). Use Silicon Harness with Bionic for the **zero-overlap wins** — and pass **`--memory-only`** so you don't expose duplicate shell/file tools or trigger duplicate MCP servers.
 
-1. **Shared Rust MCP Server (`silicon-harness --mcp`):**
-   Exposes **8 lean, 16 KB-capped Rust tools** over standard stdio JSON-RPC 2.0:
-   - **Shared Hippocampal Memory (`~/.silicon-harness/memory.sqlite`):** `sh_memory_recall`, `sh_memory_record`, `sh_memory_list` — decisions and dead-ends saved in LM Studio appear in Bionic (~1.4 ms FTS5 recall) and vice versa.
-   - **KV-Safe Workspace Tools:** `sh_exec` (20s auto-backgrounding + 12-pattern safety floor), `sh_job`, `sh_read`, `sh_grep`, `sh_edit` (9-stage FuzzyCascade).
-   - Emits live tool telemetry to `~/.silicon-harness/live-hud.json` so `SiliconNotch` animates during Bionic tool calls.
+| Capability | **LM Studio Desktop** (`silicon-harness` plugin) | **LM Studio Bionic** (`--mcp --memory-only` + Notch) |
+| :--- | :---: | :---: |
+| **Compaction (`15.3×` TTFT / `6.1×` total)** | Full control | Bionic manages its own context |
+| **Thinking-Loop Breaker (`4.4×` faster)** | Full control | Bionic owns the stream |
+| **Slash commands (`/plan`, `/explore`, `/rescue`, `/sleep`)** | Full control | Bionic owns slash UI |
+| **Shared SQLite FTS5 Memory (`0.83 ms` recall)** | Automatic + `/sleep` | Via `sh_memory_*` MCP |
+| **`SiliconNotch` Dynamic Island HUD & Pet** | Full telemetry | Live `BIONIC` mode + manual `LMS ↔ BIONIC` switch |
+| **`AGENTS.md` + `.agents/skills/`** | Shared | Shared (`@silicon-harness`) |
+
+1. **Shared Rust MCP Memory Server (`silicon-harness --mcp --memory-only`):**
+   - Exposes **only the 3 zero-overlap Hippocampal memory tools** (`sh_memory_recall`, `sh_memory_record`, `sh_memory_list`) over stdio JSON-RPC 2.0 (~300 tok schema, `p50 0.83 ms` recall). Decisions and dead-ends saved in LM Studio appear in Bionic and vice versa via `~/.silicon-harness/memory.sqlite` (SQLite WAL, `busy_timeout = 3000 ms`).
+   - *(Omit `--memory-only` only for bare MCP clients that don't have built-in shell/file tools — full `--mcp` exposes all 8 tools including `sh_exec`, `sh_job`, `sh_read`, `sh_grep`, and `sh_edit`.)*
+   - Emits live tool telemetry strictly to `~/.silicon-harness/live-hud-bionic.json` so `SiliconNotch` animates during Bionic tool calls without touching LM Studio's `live-hud.json`.
 2. **Universal Agent Skills (`.agents/skills/`):**
-   Silicon Harness discovers standard `<project>/.agents/skills/<slug>/SKILL.md` (and `<slug>.md`) alongside `.silicon/skills/*.md`, so skills are shared seamlessly across **LM Studio, Bionic, Claude Code, and Codex**.
+   Silicon Harness discovers standard `<project>/.agents/skills/<slug>/SKILL.md` (and `<slug>.md`) alongside `.silicon/skills/*.md`, so skills are shared seamlessly across **LM Studio, Bionic, Claude Code, and Codex**. Invoke explicitly in Bionic's composer with **`@silicon-harness`**.
 3. **Dual-Host `SiliconNotch` Monitoring (Zero Contention):**
    LM Studio writes to `~/.silicon-harness/live-hud.json` and Bionic's `--mcp` server writes to `~/.silicon-harness/live-hud-bionic.json` — so even with both apps open, they never overwrite each other or trigger resync jitter. Click the **`LMS ↔ BIONIC`** pill in the Notch header (or menu bar → **Switch Host**) to switch manually with zero-spawn `mtime`-gated idle polling.
 
-### 1-Command Bionic Setup
-After building `harness-compact` (`cargo build --release --bin silicon-harness`):
-
-```bash
-bash scripts/install-bionic-mcp.sh
-```
-
-What it writes (never touches Bionic's managed `.internal/` directory):
-- `~/.lmstudio/apps/bionic/extensions/plugins/mcp/silicon-harness/` (`manifest.json`, `mcp-bridge-config.json`, `install-state.json`)
-- `~/.agents/skills/silicon-harness/SKILL.md` and `~/.silicon-harness/skills/silicon-harness.md` (teaches Bionic to recall shared memory first, prefer 16 KB-capped tools, and record durable decisions/dead-ends)
+### Bionic Setup (2 Steps — Zero Duplicate Servers)
+1. **Install the companion skill & remove any legacy MCP folder:**
+   ```bash
+   bash scripts/install-bionic-mcp.sh
+   ```
+   Copies the skill to `~/.agents/skills/silicon-harness/SKILL.md` (never touches Bionic's managed `.internal/` directory) and removes any stale `~/.lmstudio/apps/bionic/extensions/plugins/mcp/silicon-harness/` folder.
+2. **Connect in Bionic's UI (`Settings → MCP → + Add custom MCP`):**
+   - **Name:** `silicon-harness`
+   - **Command:** `~/projects/harness-compact/target/release/silicon-harness` (use full path printed by `install-bionic-mcp.sh`)
+   - **Arguments:** `--mcp --memory-only`
+   *(Optional: under **Settings → Skills**, enable `~/.agents/skills` to trigger **`@silicon-harness`** anytime.)*
 
 ---
 
@@ -154,9 +163,11 @@ Enabled by default (`Native Rust Workspace Tools = true`). Runs over one warm pe
 | **`sh_edit`** | ✓ | ✓ | 9-stage **FuzzyCascade** code editor or atomic file write (sandboxed when `/project` is bound). |
 | **`sh_fs`** | ✓ | — | Safe `mkdir` / `move` / `copy` / `delete` with root protection (sandboxed when `/project` is bound). |
 | **`sh_skill`** | ✓ | — | On-demand bounded (16 KB) loader for `.silicon/skills/` and `.agents/skills/*/SKILL.md`. |
-| **`sh_memory_recall`** | auto | ✓ | Fast SQLite FTS5 cross-session recall (`p50 ~1.4 ms`). |
+| **`sh_memory_recall`** | auto | ✓ | Fast SQLite FTS5 cross-session recall (`p50 ~0.83 ms` over MCP). |
 | **`sh_memory_record`** | auto (`/sleep`) | ✓ | Saves a durable `fact` / `decision` / `dead_end` (with optional `file_path` for `mtime` invalidation). |
 | **`sh_memory_list`** | `/memory` | ✓ | Lists active consolidated memories for a scope/workspace. |
+
+*Note: For Bionic, pass `--mcp --memory-only` so only the 3 `sh_memory_*` tools are exposed (zero duplicate shell/file tools). Omit `--memory-only` only for bare MCP clients lacking workspace tools.*
 
 ---
 

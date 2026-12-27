@@ -28,35 +28,12 @@ if [[ -z "$BIN" ]]; then
   exit 1
 fi
 
-BIONIC_MCP_DIR="$HOME/.lmstudio/apps/bionic/extensions/plugins/mcp/silicon-harness"
-mkdir -p "$BIONIC_MCP_DIR"
-
-cat > "$BIONIC_MCP_DIR/manifest.json" <<'JSON'
-{
-  "type": "plugin",
-  "runner": "mcpBridge",
-  "owner": "mcp",
-  "name": "silicon-harness"
-}
-JSON
-
-NOW_MS="$(node -e 'console.log(Date.now())' 2>/dev/null || echo "$(date +%s)000")"
-cat > "$BIONIC_MCP_DIR/mcp-bridge-config.json" <<JSON
-{
-  "command": "$BIN",
-  "args": ["--mcp"],
-  "env": {
-    "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-  }
-}
-JSON
-
-cat > "$BIONIC_MCP_DIR/install-state.json" <<JSON
-{
-  "by": "silicon-harness-installer",
-  "at": $NOW_MS
-}
-JSON
+# Clean up any legacy migrated MCP plugin dir so Bionic never runs a duplicate server
+LEGACY_BIONIC_MCP_DIR="$HOME/.lmstudio/apps/bionic/extensions/plugins/mcp/silicon-harness"
+if [[ -d "$LEGACY_BIONIC_MCP_DIR" ]]; then
+  rm -rf "$LEGACY_BIONIC_MCP_DIR"
+  echo "Removed stale legacy folder: $LEGACY_BIONIC_MCP_DIR"
+fi
 
 # Install universal Agent Skill cleanly (never touch Bionic's .internal/skills folder)
 SKILL_SRC="$REPO_ROOT/skills/silicon-harness-bionic/SKILL.md"
@@ -65,8 +42,25 @@ if [[ -f "$SKILL_SRC" ]]; then
   cp "$SKILL_SRC" "$HOME/.agents/skills/silicon-harness/SKILL.md"
   mkdir -p "$HOME/.silicon-harness/skills"
   cp "$SKILL_SRC" "$HOME/.silicon-harness/skills/silicon-harness.md"
+  echo "Installed skill -> $HOME/.agents/skills/silicon-harness/SKILL.md"
 fi
 
-echo "Registered Bionic MCP server -> $BIONIC_MCP_DIR"
-echo "  Binary: $BIN --mcp"
-echo "  Skill:  $HOME/.agents/skills/silicon-harness/SKILL.md"
+cat <<EOF
+
+Connect Silicon Harness to LM Studio Bionic (zero duplicate tools):
+  1. Open Bionic -> Settings -> MCP -> "+ Add custom MCP"
+       Name:      silicon-harness
+       Command:   $BIN
+       Arguments: --mcp --memory-only
+
+     (Or paste this into any Bionic chat to add it via mcp-management:)
+       Install a local MCP server named "silicon-harness" using command $BIN with arg --mcp --arg --memory-only
+
+  2. Optional: Open Bionic -> Settings -> Skills -> enable ~/.agents/skills
+     (Then trigger anytime with @silicon-harness in Bionic's composer.)
+
+Note: --memory-only exposes only the 3 shared SQLite FTS5 memory tools
+      (sh_memory_recall, sh_memory_record, sh_memory_list) so Bionic uses its
+      own built-in file/shell tools with zero overlap or duplicate launches.
+      Omit --memory-only only for bare MCP clients that lack workspace tools.
+EOF
