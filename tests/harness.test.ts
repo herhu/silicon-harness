@@ -106,7 +106,20 @@ describe("Core harness: /plan read-only gating, /learn memory, and sub-ms scope"
 
     // Proactive command tips & slash typo matching
     assert.ok(matchSlashTypo("/plna inspect")?.includes("/plan"));
+    assert.ok(matchSlashTypo("/explre tizen")?.includes("/explore"));
     assert.equal(matchSlashTypo("/Users/hernan/project"), null);
+    assert.equal(selectAdaptivePhase("non u are really basic.", 3000).phase, "deep_reason");
+    assert.ok(
+      predictProactiveTip({
+        userText: "non u are really basic.",
+        isSlash: false,
+        hasActivePlan: false,
+        contextPct: 36,
+        compacted: false,
+        loopTripped: false,
+        ringDriftShown: false,
+      })?.includes("/explore"),
+    );
     assert.ok(
       predictProactiveTip({
         userText: "Never use grep -rn again, always use sh_grep",

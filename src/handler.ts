@@ -459,6 +459,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
   let isPlanCreationTurn = false;
   let planGoal = "";
+  let isExploreTurn = false;
+  let exploreTopic = "";
   let forcedPhase: ExecutionPhase | undefined;
   let effectiveUserText = lastText;
   let loadedSkillBody: { slug: string; body: string } | undefined;
@@ -472,6 +474,13 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     if (cmd === "/fast" || cmd === "/deep") {
       forcedPhase = cmd === "/fast" ? "fast_exec" : "deep_reason";
       effectiveUserText = lastText.replace(/^\/(?:fast|deep)\b/i, "").trim() || "continue";
+    }
+
+    if (cmd === "/explore" || cmd === "/diverge") {
+      forcedPhase = "deep_reason";
+      isExploreTurn = true;
+      exploreTopic = lastText.replace(/^\/(?:explore|diverge)\b/i, "").trim();
+      effectiveUserText = exploreTopic || "Go deeper with non-obvious, unconventional mechanisms.";
     }
 
     if (cmd === "/scope") {
@@ -544,6 +553,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           `• /plan <goal>           — Read-only planning mode (blocks mutating tools)\n` +
           `• /plan approve          — Unlock execution tools & pin plan\n` +
           `• /plan show | clear     — Inspect or clear this chat's plan\n` +
+          `• /explore <topic>       — Out-of-the-box mode (bans clichés + bridges domains)\n` +
           `• /scope [name|unpin]    — Inspect or pin scope ID for this workspace\n` +
           `• /learn <rule>          — Save scoped rule instantly (add --global for all chats)\n` +
           `• /learn                 — Auto-extract rules & skills for review (/learn save)\n` +
@@ -872,6 +882,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     if (
       cmd !== "/fast" &&
       cmd !== "/deep" &&
+      cmd !== "/explore" &&
+      cmd !== "/diverge" &&
       cmd !== "/plan"
     ) {
       const typoHint = matchSlashTypo(lastText);
@@ -995,7 +1007,26 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     ];
   } else {
     preparedWire = injectPinnedPlan(memResult.messages, activePlan);
-    if (loadedSkillBody && preparedWire.length > 0) {
+    if (isExploreTurn && preparedWire.length > 0) {
+      const lastIdx = preparedWire.length - 1;
+      const focusLine = exploreTopic
+        ? `Target problem: ${exploreTopic}`
+        : "Target problem: the current topic in our conversation above.";
+      preparedWire = [
+        ...preparedWire.slice(0, lastIdx),
+        {
+          role: "user",
+          content:
+            `[SILICON /EXPLORE — DIVERGENT TAIL-SAMPLING & CROSS-DOMAIN BRIDGING]\n` +
+            `${focusLine}\n\n` +
+            `Rules for this response:\n` +
+            `1. Briefly name and **BAN** the 3 most obvious/textbook approaches.\n` +
+            `2. Propose 4–5 orthogonal, non-obvious mechanisms from the <10% probability tail.\n` +
+            `3. Bridge at least 2 unrelated engineering domains (e.g., firmware/hardware internals, kernel/eBPF, compilers, protocols, side-channels, distributed systems).\n` +
+            `4. For each idea, give the exact concrete mechanism, main tradeoff, and one fast falsifiable test. Zero generic fluff.`,
+        },
+      ];
+    } else if (loadedSkillBody && preparedWire.length > 0) {
       const lastIdx = preparedWire.length - 1;
       preparedWire = [
         ...preparedWire.slice(0, lastIdx),

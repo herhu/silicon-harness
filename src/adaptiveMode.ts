@@ -9,6 +9,9 @@ export interface PhaseDecision {
 const DEEP_INTENT_RE =
   /\b(why|analyze|analyse|explain|architect|design|plan|compare|trade-?off|debug|root\s*cause|reverse|decompile|security|audit|strategy|investigate|prove|theorem|race\s*condition|how\s+does)\b/i;
 
+const EXPLORE_PUSHBACK_RE =
+  /\b(too\s+basic|really\s+basic|generic|obvious|boring|out\s+of\s+(?:the\s+)?box|deeper|brainstorm|creative|unconventional|novel|non-?obvious|blow\s*my\s*mind|more\s+ideas)\b/i;
+
 const FAST_EXEC_RE =
   /^(run\s+it|continue|go|next|retry|do\s+it|ok|yes|proceed|check\b|test\b|install\b|execute\b|show\b|list\b|find\b|grep\b|pull\b|push\b|commit\b|status\b)/i;
 
@@ -43,6 +46,9 @@ export function selectAdaptivePhase(
   }
   if (options.isRecovery) {
     return { phase: "fast_exec", reason: "loop-recovery", thinkingCap: fastCap };
+  }
+  if (EXPLORE_PUSHBACK_RE.test(trimmed)) {
+    return { phase: "deep_reason", reason: "explore-pushback", thinkingCap: fullCap };
   }
   if (
     FAST_EXEC_RE.test(trimmed) ||

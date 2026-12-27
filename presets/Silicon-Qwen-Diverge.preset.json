@@ -1,0 +1,90 @@
+{
+  "identifier": "@local:silicon-qwen-diverge",
+  "name": "Silicon-Qwen-Diverge",
+  "changed": false,
+  "operation": {
+    "fields": [
+      {
+        "key": "llm.prediction.temperature",
+        "value": 0.95
+      },
+      {
+        "key": "llm.prediction.topPSampling",
+        "value": {
+          "checked": true,
+          "value": 0.96
+        }
+      },
+      {
+        "key": "llm.prediction.minPSampling",
+        "value": {
+          "checked": true,
+          "value": 0.04
+        }
+      },
+      {
+        "key": "llm.prediction.topKSampling",
+        "value": 40
+      },
+      {
+        "key": "llm.prediction.repeatPenalty",
+        "value": {
+          "checked": true,
+          "value": 1.08
+        }
+      },
+      {
+        "key": "llm.prediction.llama.presencePenalty",
+        "value": {
+          "checked": true,
+          "value": 0.65
+        }
+      },
+      {
+        "key": "llm.prediction.reasoning.budgetTokens",
+        "value": {
+          "checked": true,
+          "value": 4096
+        }
+      },
+      {
+        "key": "ext.virtualModel.customField.qwen.qwen435bA3b.enableThinking",
+        "value": true
+      },
+      {
+        "key": "ext.virtualModel.customField.qwen.qwen3.59b.enableThinking",
+        "value": true
+      }
+    ]
+  },
+  "load": {
+    "fields": [
+      {
+        "key": "llm.load.contextLength",
+        "value": 65536
+      },
+      {
+        "key": "llm.load.offloadKVCacheToGpu",
+        "value": true
+      },
+      {
+        "key": "llm.load.llama.flashAttention",
+        "value": true
+      },
+      {
+        "key": "llm.load.llama.kCacheQuantizationType",
+        "value": {
+          "checked": true,
+          "value": "q8_0"
+        }
+      },
+      {
+        "key": "llm.load.llama.vCacheQuantizationType",
+        "value": {
+          "checked": true,
+          "value": "q8_0"
+        }
+      }
+    ]
+  }
+}

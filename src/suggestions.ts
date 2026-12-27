@@ -10,6 +10,7 @@ export interface ProactiveTipContext {
 
 const KNOWN_COMMANDS: Array<{ cmd: string; desc: string }> = [
   { cmd: "/plan", desc: "Read-only planning mode (/plan <goal>, /plan approve, /plan clear)" },
+  { cmd: "/explore", desc: "Out-of-the-box divergent mode (bans clichés + bridges domains)" },
   { cmd: "/approve", desc: "Unlock execution tools for the active draft plan" },
   { cmd: "/learn", desc: "Save a rule (/learn <rule>) or auto-extract (/learn -> /learn save)" },
   { cmd: "/skill", desc: "List or load a learned skill (/skill <name|list>)" },
@@ -24,6 +25,7 @@ const KNOWN_COMMANDS: Array<{ cmd: string; desc: string }> = [
 
 const KNOWN_SET = new Set([
   ...KNOWN_COMMANDS.map((c) => c.cmd),
+  "/diverge",
   "/compress",
   "/usage",
 ]);
@@ -80,6 +82,9 @@ const CORRECTION_RE =
 const COMPLEX_TASK_RE =
   /\b(?:refactor|migrate|redesign|architect|rewrite\s+(?:the|all)|entire\s+(?:repo|codebase|app)|security\s+audit)\b/i;
 
+const PUSHBACK_EXPLORE_RE =
+  /\b(?:too\s+basic|really\s+basic|generic|obvious|boring|out\s+of\s+(?:the\s+)?box|brainstorm|unconventional|non-?obvious|blow\s*my\s*mind)\b/i;
+
 /**
  * Predicts at most ONE high-signal, non-intrusive command tip (< 0.05 ms, 0 LLM calls)
  * based on what is happening right now in the conversation.
@@ -93,6 +98,9 @@ export function predictProactiveTip(ctx: ProactiveTipContext): string | null {
   }
   if (!ctx.isSlash) {
     const trimmed = ctx.userText.trim();
+    if (PUSHBACK_EXPLORE_RE.test(trimmed)) {
+      return "💡 Want non-obvious angles? Try `/explore <topic>` (bans clichés + bridges domains) or switch preset to `Silicon-Qwen-Diverge`.";
+    }
     if (trimmed.length > 10 && trimmed.length < 280 && CORRECTION_RE.test(trimmed)) {
       return "💡 Correction detected — tip: save it permanently with `/learn <rule>` (0 LLM calls).";
     }

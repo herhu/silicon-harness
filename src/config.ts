@@ -78,7 +78,7 @@ export const configSchematics = createConfigSchematics()
     {
       displayName: "Proactive command suggestions",
       subtitle:
-        "Suggests /plan, /learn, /compact, /rescue, or /fast automatically when needed. Commands: /plan, /approve, /learn, /skill, /compact, /rescue, /fast, /deep, /scope, /status, /help.",
+        "Suggests /plan, /explore, /learn, /compact, /rescue, or /fast automatically when needed. Commands: /plan, /explore, /approve, /learn, /skill, /compact, /rescue, /fast, /deep, /scope, /status, /help.",
     },
     true,
   )

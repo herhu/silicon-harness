@@ -76,6 +76,7 @@ To point to a custom binary path, set `SILICON_HARNESS_BIN=/path/to/silicon-harn
 | `/plan <goal>` | Start read-only planning mode (blocks mutating tools). |
 | `/plan approve` / `/approve` | Unlock execution tools and pin the plan in KV prefix. |
 | `/plan show \| clear` | View or clear the current chat's plan. |
+| `/explore <topic>` | Out-of-the-box divergent mode: bans the top 3 clichés and bridges unrelated domains. |
 | `/scope [name \| unpin]` | Inspect or pin an explicit scope ID across restarts. |
 | `/learn [--global] <rule>` | Save a rule immediately (0 LLM calls). |
 | `/learn` | Auto-extract rules & skills for review (`/learn save`). |
@@ -85,6 +86,23 @@ To point to a custom binary path, set `SILICON_HARNESS_BIN=/path/to/silicon-harn
 | `/rescue [--deep]` | Write a fresh low-context LM Studio session file. |
 | `/fast <prompt>` / `/deep <prompt>` | Force fast (384 tok) or deep reasoning ceiling for this turn. |
 | `/status` / `/help` | Show live engine/context status or command list. |
+
+---
+
+## LM Studio Model Presets (`presets/`)
+
+Silicon Harness ships 3 tuned LM Studio presets in [`presets/`](presets/) (64K context, Flash Attention, `q8_0` KV quantization):
+
+| Preset | When to Use | Key Sampling & Thinking Settings |
+| :--- | :--- | :--- |
+| **`Silicon-Qwen-FastNoThink`** | Fast execution, tool loops, quick commands (lowest TTFT) | `Temp 0.35`, `Min-P 0.05`, `Thinking OFF` |
+| **`Silicon-Qwen-AntiLoop`** | Everyday coding, `/plan`, debugging & reverse engineering | `Temp 0.60`, `Min-P 0.05`, `Presence 1.2`, `Thinking 1536 tok` |
+| **`Silicon-Qwen-Diverge`** | Brainstorming & `/explore` (out-of-the-box non-obvious ideas) | `Temp 0.95`, `Min-P 0.04`, `Presence 0.65`, `Thinking 4096 tok` |
+
+**How to import in LM Studio:**
+1. Open the right-hand **Model Parameters** tab (`⚙️` slider icon) → click the **Preset** dropdown → **Import Preset**.
+2. Select any `.preset.json` from `presets/` (e.g., `Silicon-Qwen-Diverge.preset.json`).
+3. **Best workflow (Diverge → Converge):** Use **`Silicon-Qwen-Diverge`** + `/explore <topic>` to surface hidden mechanisms, then switch to **`Silicon-Qwen-AntiLoop`** + `/plan` to engineer the best one cleanly.
 
 ---
 
