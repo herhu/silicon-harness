@@ -147,6 +147,7 @@ final class HudModel: ObservableObject {
     private var loadedContextLength: Int = 0
     private var lastModelPollMs: Double = 0
     private var cachedSessionHuds: [String: LiveHudSnapshot] = [:]
+    private var liveByConvPath: [String: LiveHudSnapshot] = [:]
     private var refreshTimer: Timer?
     private var toastClearWorkItem: DispatchWorkItem?
     private let decoder = JSONDecoder()
@@ -217,6 +218,9 @@ final class HudModel: ObservableObject {
             }
         }
         snapshot = next
+        if !lastLmsFilePath.isEmpty && (next.contextTokens > 0 || next.kvKeepPct != nil || next.tokensPerSec != nil) {
+            liveByConvPath[lastLmsFilePath] = next
+        }
         if let meta = latestLmsMeta {
             applyLmsMeta(meta)
         }
@@ -438,7 +442,8 @@ final class HudModel: ObservableObject {
 
             let estimatedActive = explicitTokSum + Int(ceil(Double(activeChars) / 4.8))
             let sidebarTok = meta.tokenCount ?? 0
-            let activeTok = (explicitParts > 0 || activeChars > 0) ? estimatedActive : sidebarTok
+            // Prefer LM Studio's persisted tokenCount (includes tool calls, results & schemas — matches the UI ring)
+            let activeTok = sidebarTok > 0 ? sidebarTok : estimatedActive
 
             let rawName = meta.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let chatName = rawName.isEmpty ? target.deletingPathExtension().lastPathComponent : rawName
@@ -508,8 +513,9 @@ final class HudModel: ObservableObject {
             next.modelId = meta.modelId
         }
 
-        // Restore exact llama.cpp telemetry (KV, TTFT, SPD, memories) from hud-sessions.json if available
-        if let matched = findMatchingCachedHud(for: meta), matched.updatedAtMs + 60_000 >= meta.updatedMs {
+        // Restore exact llama.cpp telemetry (KV, TTFT, SPD, memories) bound to this conversation or hud-sessions.json
+        let matched = liveByConvPath[meta.filePath] ?? findMatchingCachedHud(for: meta)
+        if let matched, matched.updatedAtMs + 5_000 >= meta.updatedMs {
             next.contextTokens = matched.contextTokens > 0 ? matched.contextTokens : meta.activeTokenCount
             next.kvKeepPct = matched.kvKeepPct
             next.ttftSec = matched.ttftSec
