@@ -43,13 +43,14 @@ import {
   filterReadOnlyTools,
   injectPinnedPlan,
   loadActivePlanAsync,
+  parseAllowedMcpList,
   saveActivePlanAsync,
 } from "./plan";
-import { callRustCompactAsync, getRustBridgeWarning, hasRustEngine } from "./rustBridge";
-import { computeChatScopeId, listScopedPlanIds } from "./scope";
+import { callRustCompactAsync, getRustBridgeWarning, hasRustEngineAsync } from "./rustBridge";
+import { listScopedPlanIds, resolveChatScope, sanitizeScopeId } from "./scope";
 
 async function compactMessages(payload: CompactBridgePayload): Promise<CompactBridgeResponse> {
-  if (hasRustEngine()) {
+  if (await hasRustEngineAsync()) {
     try {
       const parsed = await callRustCompactAsync<Omit<CompactBridgeResponse, "engine">>(
         payload as unknown as Record<string, unknown>,
@@ -60,6 +61,15 @@ async function compactMessages(payload: CompactBridgePayload): Promise<CompactBr
     }
   }
   return runTsFallbackCompact(payload);
+}
+
+function safeGetWorkingDirectory(ctl: PredictionLoopHandlerController): string | undefined {
+  try {
+    const dir = ctl.getWorkingDirectory();
+    return typeof dir === "string" && dir.trim() ? dir.trim() : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function toWireMessages(history: Chat): WireMessage[] {
@@ -154,17 +164,35 @@ interface LiveSlotTelemetry {
   tokPerSec?: number;
 }
 
-function readLiveSlotTelemetry(sinceOffset: number): LiveSlotTelemetry {
+function resolveLatestServerLogFile(): string | undefined {
   try {
     const now = new Date();
     const yyyy = now.getFullYear();
     const mm = String(now.getMonth() + 1).padStart(2, "0");
     const dd = String(now.getDate()).padStart(2, "0");
     const logDir = path.join(os.homedir(), ".lmstudio", "server-logs", `${yyyy}-${mm}`);
-    const logFile = path.join(logDir, `${yyyy}-${mm}-${dd}.1.log`);
-    if (!fs.existsSync(logFile)) return {};
+    if (!fs.existsSync(logDir)) return undefined;
+    const prefix = `${yyyy}-${mm}-${dd}.`;
+    const candidates = fs
+      .readdirSync(logDir)
+      .filter((f) => f.startsWith(prefix) && f.endsWith(".log"))
+      .map((f) => {
+        const full = path.join(logDir, f);
+        return { full, mtime: fs.statSync(full).mtimeMs };
+      })
+      .sort((a, b) => b.mtime - a.mtime);
+    return candidates[0]?.full;
+  } catch {
+    return undefined;
+  }
+}
+
+function readLiveSlotTelemetry(sinceOffset: number): LiveSlotTelemetry {
+  try {
+    const logFile = resolveLatestServerLogFile();
+    if (!logFile) return {};
     const stat = fs.statSync(logFile);
-    const start = Math.max(sinceOffset, stat.size - 8192);
+    const start = stat.size >= sinceOffset ? Math.max(sinceOffset, stat.size - 8192) : Math.max(0, stat.size - 8192);
     const len = Math.max(0, stat.size - start);
     if (len === 0) return {};
     const fd = fs.openSync(logFile, "r");
@@ -194,18 +222,8 @@ function readLiveSlotTelemetry(sinceOffset: number): LiveSlotTelemetry {
 
 function currentLogByteOffset(): number {
   try {
-    const now = new Date();
-    const yyyy = now.getFullYear();
-    const mm = String(now.getMonth() + 1).padStart(2, "0");
-    const dd = String(now.getDate()).padStart(2, "0");
-    const logFile = path.join(
-      os.homedir(),
-      ".lmstudio",
-      "server-logs",
-      `${yyyy}-${mm}`,
-      `${yyyy}-${mm}-${dd}.1.log`,
-    );
-    return fs.existsSync(logFile) ? fs.statSync(logFile).size : 0;
+    const logFile = resolveLatestServerLogFile();
+    return logFile ? fs.statSync(logFile).size : 0;
   } catch {
     return 0;
   }
@@ -255,6 +273,8 @@ async function runThinkingLoopRecovery(
   options: {
     tools: Tool[];
     isReadOnlyPlanMode: boolean;
+    workspaceRoot?: string;
+    extraAllowedNames?: string[];
     recordToolBlock?: (
       callId: number,
       block: ReturnType<typeof ctl.createContentBlock>,
@@ -303,6 +323,10 @@ async function runThinkingLoopRecovery(
               const verdict = evaluatePlanToolCallGuard(
                 req.name,
                 req.arguments as Record<string, unknown> | undefined,
+                {
+                  workspaceRoot: options.workspaceRoot,
+                  extraAllowedNames: options.extraAllowedNames,
+                },
               );
               if (verdict.allowed) {
                 controller.allow();
@@ -418,7 +442,10 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   const source = await ctl.tokenSource();
   const history = await ctl.pullHistory();
   const wireMessages = toWireMessages(history);
-  const scopeId = computeChatScopeId(wireMessages);
+  const workspaceRoot = safeGetWorkingDirectory(ctl);
+  const resolvedScope = resolveChatScope(wireMessages, workspaceRoot);
+  const scopeId = resolvedScope.scopeId;
+  const extraAllowedPlanTools = parseAllowedMcpList(cfg.get("planAllowedMcpTools"));
 
   let contextLength = 32768;
   let modelId = "";
@@ -453,24 +480,61 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       effectiveUserText = lastText.replace(/^\/(?:fast|deep)\b/i, "").trim() || "continue";
     }
 
+    if (cmd === "/scope") {
+      const targetScope = parts[1]?.trim();
+      const block = ctl.createContentBlock({
+        includeInContext: false,
+        style: { type: "customLabel", label: "silicon-scope" },
+      });
+      if (targetScope) {
+        const clean = sanitizeScopeId(targetScope);
+        block.appendText(
+          `✅ Explicit scope set to \`${clean}\` for this conversation.\n` +
+            `• Future \`/plan\`, \`/learn\`, and \`/skill\` turns in this chat will stay pinned to \`${clean}\` even if earlier messages are edited or compacted.\n` +
+            `• Active workspace root: ${workspaceRoot ?? "(none set in LM Studio)"}`,
+        );
+      } else {
+        const scopes = listScopedPlanIds();
+        const listText =
+          scopes.length > 0
+            ? scopes
+                .map(
+                  (s) =>
+                    `• ${s.scopeId}${s.scopeId === scopeId ? " (THIS CHAT)" : ""} [${s.status.toUpperCase()}] — ${s.goal}`,
+                )
+                .join("\n")
+            : "(no scoped plans on disk yet)";
+        block.appendText(
+          `Active Scope: \`${scopeId}\` (source: ${resolvedScope.source})\n` +
+            `• Workspace root: ${workspaceRoot ?? "(none set in LM Studio)"}\n` +
+            (resolvedScope.warning ? `• ⚠️ ${resolvedScope.warning}\n` : "") +
+            `• Run \`/scope <project-name>\` to pin an explicit scope ID for this chat.\n\n` +
+            `Saved Scoped Plans:\n${listText}`,
+        );
+      }
+      return;
+    }
+
     if (cmd === "/skill") {
       const skillName = parts.slice(1).join(" ").trim();
       if (!skillName || skillName === "list") {
-        const skills = listLearnedSkills();
+        const skills = listLearnedSkills(scopeId);
         const block = ctl.createContentBlock({
           includeInContext: false,
           style: { type: "customLabel", label: "silicon-skill" },
         });
         block.appendText(
           skills.length > 0
-            ? `Learned Skills (${skills.length}):\n` +
-                skills.map((s) => `• ${s.slug} — ${s.description || s.filePath}`).join("\n") +
-                `\n\nRun \`/skill <name>\` to load a skill body into this turn (or the model can call \`sh_skill\`).`
-            : `No learned skills yet in ${getSkillsDirPath()}. Run \`/learn\` to extract reusable skills.`,
+            ? `Learned Skills (${skills.length}, scope: ${scopeId}):\n` +
+                skills
+                  .map((s) => `• ${s.slug} [${s.scope}] — ${s.description || s.filePath}`)
+                  .join("\n") +
+                `\n\nRun \`/skill <name>\` to load a bounded skill body into this turn (or the model can call \`sh_skill\`).`
+            : `No learned skills yet in ${getSkillsDirPath(scopeId, false)} or ${getSkillsDirPath(undefined, true)}. Run \`/learn\` to extract reusable skills.`,
         );
         return;
       }
-      const res = await readLearnedSkillAsync(skillName);
+      const res = await readLearnedSkillAsync(skillName, scopeId);
       if (!res.ok) {
         const block = ctl.createContentBlock({
           includeInContext: false,
@@ -482,7 +546,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       loadedSkillBody = { slug: res.slug, body: res.body };
       ctl.createStatus({
         status: "done",
-        text: `📚 Loaded skill '${res.slug}' (~${Math.ceil(res.body.length / 4)} tok) for this turn`,
+        text: `📚 Loaded ${res.scope} skill '${res.slug}' (~${Math.ceil(res.body.length / 4)} tok) for this turn`,
       });
       effectiveUserText = `Apply the loaded skill '${res.slug}' to our current task.`;
     }
@@ -493,21 +557,22 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         style: { type: "customLabel", label: "silicon-harness" },
       });
       block.appendText(
-        `Silicon Harness v2.0 — Slash Command Palette (scope: ${scopeId}):\n` +
-          `• /plan <goal>           — Read-only blueprint (blocks mutating, network, sh_job kill, & secret paths)\n` +
+        `Silicon Harness v2.1.0 — Slash Command Palette (scope: ${scopeId} · ${resolvedScope.source}):\n` +
+          `• /scope [name]          — Inspect or pin an explicit scope ID for this chat\n` +
+          `• /plan <goal>           — Strict capability-isolated blueprint (workspace-confined, no network/secrets)\n` +
           `• /plan show | scope     — Show this chat's plan or list all chat scopes\n` +
           `• /plan approve          — Unlock execution tools for this chat (alias: /approve)\n` +
           `• /plan clear            — Clear this chat's plan\n` +
           `• /learn                 — Extract Rules & Skills proposal (scoped to this chat)\n` +
           `• /learn [--global] <r>  — Save a rule immediately (scoped by default, --global for all chats)\n` +
-          `• /learn save [--global] — Persist the pending proposal\n` +
+          `• /learn save [--global] — Persist pending rules & skills (scoped by default, --global opt-in)\n` +
           `• /learn list            — List global + scoped rules & skills\n` +
           `• /learn remove [--global] <N> | clear [--global]\n` +
-          `• /skill <name|list>     — Load full skill body on demand (also available via sh_skill tool)\n` +
+          `• /skill <name|list>     — Load bounded (16 KB) skill body on demand (also via sh_skill tool)\n` +
           `• /compact [--deep]      — Prune old tool bloat (or --deep native summary)\n` +
           `• /rescue [--deep]       — Reset a 100%-stuck UI context ring in a fresh session\n` +
           `• /fast | /deep <prompt> — Override thinking budget for this turn\n` +
-          `• /status                — Tokenizer count, scope, plan, memory & loop guard status`,
+          `• /status                — Tokenizer count, scope, workspace, plan, memory & loop guard status`,
       );
       return;
     }
@@ -599,7 +664,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       if (cleanSub === "list" || cleanSub === "show") {
         const globalRules = loadRules(undefined, true);
         const scopedRules = scopeId !== "default" ? loadRules(scopeId, false) : [];
-        const skills = listLearnedSkills();
+        const skills = listLearnedSkills(scopeId);
         const pending = loadPendingProposal(scopeId);
         const block = ctl.createContentBlock({
           includeInContext: false,
@@ -616,17 +681,17 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         const skillsText =
           skills.length > 0
             ? skills
-                .map((s) => `  • ${s.slug}${s.description ? ` — ${s.description}` : ""}`)
+                .map((s) => `  • ${s.slug} [${s.scope}]${s.description ? ` — ${s.description}` : ""}`)
                 .join("\n")
             : "  (none yet)";
         const pendingNote = pending
           ? `\n• Pending proposal (${scopeId}): ${pending.rules.length} rule(s), ${pending.skills.length} skill(s) — run \`/learn save\` (or \`/learn save --global\`).`
           : "";
         block.appendText(
-          `Silicon Learned Memory (scope: ${scopeId}):\n` +
+          `Silicon Learned Memory (scope: ${scopeId} · ${resolvedScope.source}):\n` +
             `• Project/Chat Rules (${scopedRules.length}) [${getRulesFilePath(scopeId, false)}]:\n${scopedText}\n` +
             `• Global Rules (${globalRules.length}) [${getRulesFilePath(undefined, true)}]:\n${globalText}\n` +
-            `• Skills (${skills.length}) [${getSkillsDirPath()}]:\n${skillsText}${pendingNote}`,
+            `• Skills (${skills.length}) [scoped: ${getSkillsDirPath(scopeId, false)} | global: ${getSkillsDirPath(undefined, true)}]:\n${skillsText}${pendingNote}`,
         );
         return;
       }
@@ -652,7 +717,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         }
         const savedSkills: string[] = [];
         for (const s of pending.skills) {
-          const saved = saveLearnedSkill(s.name, s.description, s.body);
+          const saved = saveLearnedSkill(s.name, s.description, s.body, scopeId, isGlobal);
           savedSkills.push(
             saved.backupPath ? `${saved.filePath} (backup: ${saved.backupPath})` : saved.filePath,
           );
@@ -801,7 +866,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const normPct = Math.round((normTok / contextLength) * 100);
       const engineLabel =
         resp.engine === "rust"
-          ? "Pure Rust Tokio kqueue daemon (v2.0)"
+          ? "Pure Rust Tokio daemon (v2.1.0, SHA-256 verified)"
           : "TypeScript built-in fallback";
       const planLine = activePlan
         ? `${activePlan.status.toUpperCase()} (${activePlan.status === "draft" ? "Read-Only" : "Execution"}) — ${activePlan.filePath}`
@@ -812,21 +877,23 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const driftLine =
         rawPct >= 80 && rawPct - normPct >= 10 ? `\n• ${buildRingDriftNote(rawPct, normPct)}` : "";
       const warnLine = bridgeWarn ? `\n• ⚠️ ${bridgeWarn}` : "";
+      const scopeWarnLine = resolvedScope.warning ? `\n• ⚠️ ${resolvedScope.warning}` : "";
 
       const block = ctl.createContentBlock({
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-harness" },
       });
       block.appendText(
-        `Silicon Harness v2.0 Status (scope: ${scopeId}):\n` +
+        `Silicon Harness v2.1.0 Status (scope: ${scopeId} · ${resolvedScope.source}):\n` +
           `• Model: ${modelId || "unknown"} (context: ${contextLength.toLocaleString()} tok)\n` +
+          `• Workspace root: ${workspaceRoot ?? "(none set in LM Studio)"}\n` +
           `• Engine: ${engineLabel}\n` +
           `• Active Plan (scoped): ${planLine}\n` +
           `• Learned Memory: ${mem.scopedCount} chat rule(s), ${mem.globalCount} global rule(s), ${mem.skillCount} skill(s)${mem.truncated ? " [TRUNCATED at 6K chars]" : ""}\n` +
           `• Loop Guard: ${loopCap > 0 ? `ON (cap ${loopCap.toLocaleString()} reasoning tok + phrase/dither/MCP timeout shield)` : "OFF (MCP timeout shield still ON)"}\n` +
           `• Visible transcript: ${formatTok(rawTok, exactRaw !== undefined)} tok (${rawPct}%)\n` +
           `• Prompt sent to model (excl. tool schemas): ${formatTok(normTok, isExact)} tok ${renderBar(normTok / contextLength)} ${normPct}%${isExact ? " (tokenizer counted)" : ""}\n` +
-          `• Knobs: auto=${cfg.get("autoCompact")} | trigger=${cfg.get("triggerPercent")}% | keep_recent=${cfg.get("keepRecentTokens")} tok${driftLine}${warnLine}\n` +
+          `• Knobs: auto=${cfg.get("autoCompact")} | trigger=${cfg.get("triggerPercent")}% | keep_recent=${cfg.get("keepRecentTokens")} tok${driftLine}${scopeWarnLine}${warnLine}\n` +
           `• Type /help for all slash commands.`,
       );
       return;
@@ -913,9 +980,13 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-harness" },
       });
+      const accountingParts: string[] = [];
+      if (resp.report?.pruned_messages) accountingParts.push(`pruned=${resp.report.pruned_messages}`);
+      if (resp.report?.summarized_messages) accountingParts.push(`summarized=${resp.report.summarized_messages}`);
+      if (resp.report?.dropped_messages) accountingParts.push(`dropped=${resp.report.dropped_messages}`);
       const droppedNote =
-        resp.report?.dropped_messages && resp.report.dropped_messages > 0
-          ? `\n• Emergency compaction omitted ${resp.report.dropped_messages} older middle message(s) while preserving original objective.`
+        accountingParts.length > 0
+          ? `\n• Message accounting: ${accountingParts.join(", ")}${resp.report?.used_emergency_rescue ? " (emergency cap active; original objective preserved)" : ""}.`
           : "";
       const planPreservedLine = activePlan
         ? `\n• Scoped plan (${activePlan.status.toUpperCase()}, ${scopeId}) preserved in Frozen KV Prefix.`
@@ -954,13 +1025,15 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     const isReadOnlyPlanMode = isPlanCreationTurn || activePlan?.status === "draft";
 
     const mcpTools = toolSession?.tools ?? [];
-    const nativeTools = cfg.get("nativeWorkspaceTools") ? buildNativeWorkspaceTools() : [];
+    const nativeTools = cfg.get("nativeWorkspaceTools")
+      ? buildNativeWorkspaceTools({ defaultCwd: workspaceRoot, scopeId })
+      : [];
     const rawTools = [...nativeTools, ...mcpTools];
     let effectiveTools = rawTools;
     let blockedToolNames: string[] = [];
 
     if (isReadOnlyPlanMode) {
-      const gated = filterReadOnlyTools(rawTools);
+      const gated = filterReadOnlyTools(rawTools, extraAllowedPlanTools);
       effectiveTools = gated.allowed;
       blockedToolNames = gated.blockedNames;
 
@@ -968,12 +1041,16 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         blockedToolNames.length > 0
           ? ` (${blockedToolNames.slice(0, 4).join(", ")}${blockedToolNames.length > 4 ? ", …" : ""})`
           : "";
+      const wsBadge = workspaceRoot ? ` · confined to ${path.basename(workspaceRoot)}` : "";
       ctl.createStatus({
         status: "done",
         text: isPlanCreationTurn
-          ? `🔒 PLAN MODE [${scopeId}] (Read-Only + Arg Guard): ${effectiveTools.length} local read-only tools · ${blockedToolNames.length} blocked${blockedPreview}`
-          : `🔒 PLAN MODE [${scopeId}] (Draft · Read-Only + Arg Guard): ${effectiveTools.length} tools · ${blockedToolNames.length} blocked (run /plan approve to unlock)`,
+          ? `🔒 PLAN MODE [${scopeId}${wsBadge}] (Strict Allowlist + Realpath Guard): ${effectiveTools.length} read-only tools · ${blockedToolNames.length} blocked${blockedPreview}`
+          : `🔒 PLAN MODE [${scopeId}${wsBadge}] (Draft · Strict Allowlist): ${effectiveTools.length} tools · ${blockedToolNames.length} blocked (run /plan approve to unlock)`,
       });
+    }
+    if (resolvedScope.warning && isPlanCreationTurn) {
+      ctl.createStatus({ status: "error", text: `⚠️ ${resolvedScope.warning}` });
     }
 
     const toolBlocks = new Map<
@@ -1355,6 +1432,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         const recovered = await runThinkingLoopRecovery(source, compactResp.messages, watchdog, ctl, {
           tools: [],
           isReadOnlyPlanMode,
+          workspaceRoot,
+          extraAllowedNames: extraAllowedPlanTools,
         });
         if (recovered) generatedOutput = recovered;
       }
@@ -1379,6 +1458,10 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
               const verdict = evaluatePlanToolCallGuard(
                 req.name,
                 req.arguments as Record<string, unknown> | undefined,
+                {
+                  workspaceRoot,
+                  extraAllowedNames: extraAllowedPlanTools,
+                },
               );
               if (verdict.allowed) {
                 controller.allow();
@@ -1486,6 +1569,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const recovered = await runThinkingLoopRecovery(source, compactResp.messages, watchdog, ctl, {
         tools: resilientTools,
         isReadOnlyPlanMode,
+        workspaceRoot,
+        extraAllowedNames: extraAllowedPlanTools,
         recordToolBlock,
       });
       if (recovered) generatedOutput = recovered;

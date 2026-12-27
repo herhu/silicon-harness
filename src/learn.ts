@@ -9,6 +9,7 @@ export interface LearnedSkillSummary {
   name: string;
   description: string;
   filePath: string;
+  scope: "chat" | "global";
 }
 
 export interface PendingLearnProposal {
@@ -33,13 +34,18 @@ export interface MemoryInjectionResult {
 const PINNED_GLOBAL_RULES_HEADER = "[LEARNED GLOBAL RULES — ALWAYS FOLLOW]";
 const PINNED_SCOPED_RULES_HEADER = "[LEARNED PROJECT/CHAT RULES — ALWAYS FOLLOW]";
 const MAX_INJECTED_RULES_CHARS = 6000;
+export const MAX_SKILL_BYTES = 16_384;
+const MAX_STATE_BYTES = 262_144;
 
 function getMemoryDir(): string {
   return path.join(getStateRoot(), "memory");
 }
 
-export function getSkillsDirPath(): string {
-  return path.join(getMemoryDir(), "skills");
+export function getSkillsDirPath(scopeId?: string, global = false): string {
+  if (global) return path.join(getMemoryDir(), "skills");
+  const sid = sanitizeScopeId(scopeId);
+  if (sid === "default") return path.join(getMemoryDir(), "skills");
+  return path.join(getStateRoot(), "scopes", sid, "skills");
 }
 
 export function getRulesFilePath(scopeId?: string, global = false): string {
@@ -64,17 +70,50 @@ function slugify(text: string): string {
   return s || "skill";
 }
 
+/**
+ * Resolves symlinks via `realpathSync` so a symlink inside `skills/` pointing outside is rejected.
+ */
 function isConfinedToDir(targetPath: string, baseDir: string): boolean {
-  const resolvedBase = path.resolve(baseDir) + path.sep;
-  const resolvedTarget = path.resolve(targetPath);
-  return resolvedTarget.startsWith(resolvedBase);
+  try {
+    const canonBase = fs.realpathSync(baseDir);
+    const canonTarget = fs.realpathSync(targetPath);
+    return canonTarget.startsWith(canonBase + path.sep);
+  } catch {
+    return false;
+  }
+}
+
+function readFileBoundedSync(
+  filePath: string,
+  maxBytes: number,
+): { text: string; truncated: boolean } {
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes + 1);
+    const bytesRead = fs.readSync(fd, buf, 0, maxBytes + 1, 0);
+    const truncated = bytesRead > maxBytes;
+    const slice = buf.subarray(0, truncated ? maxBytes : bytesRead);
+    const cleaned = slice.toString("utf8").replace(/\0/g, "");
+    return {
+      text: truncated ? `${cleaned}\n...[truncated at ${maxBytes.toLocaleString()}-byte budget]` : cleaned,
+      truncated,
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function boundExternalBody(raw: string): string {
+  const cleaned = raw.replace(/\0/g, "");
+  if (Buffer.byteLength(cleaned, "utf8") <= MAX_SKILL_BYTES) return cleaned;
+  return `${cleaned.slice(0, MAX_SKILL_BYTES)}\n...[truncated at ${MAX_SKILL_BYTES.toLocaleString()}-byte budget]`;
 }
 
 export function loadRules(scopeId?: string, global = false): string[] {
   const rulesFile = getRulesFilePath(scopeId, global);
   try {
     if (!fs.existsSync(rulesFile)) return [];
-    const raw = fs.readFileSync(rulesFile, "utf8");
+    const { text: raw } = readFileBoundedSync(rulesFile, MAX_STATE_BYTES);
     return raw
       .split(/\r?\n/)
       .map((l) => l.trim())
@@ -96,7 +135,7 @@ export function saveRules(rules: string[], scopeId?: string, global = false): vo
   const headerLines: string[] = [];
   if (fs.existsSync(rulesFile)) {
     try {
-      const existing = fs.readFileSync(rulesFile, "utf8");
+      const { text: existing } = readFileBoundedSync(rulesFile, MAX_STATE_BYTES);
       for (const line of existing.split(/\r?\n/)) {
         if (!line.trimStart().startsWith("- ")) {
           headerLines.push(line);
@@ -217,15 +256,17 @@ export async function clearAllRulesAsync(scopeId?: string, global = false): Prom
 }
 
 /**
- * Persists a learned skill into `memory/skills/<slug>.md`, creating a timestamped `.bak.md`
- * backup if a skill with that slug already exists.
+ * Persists a learned skill into scoped `scopes/<scopeId>/skills/<slug>.md` by default
+ * (or `memory/skills/<slug>.md` when `global === true`), creating a `.bak.md` backup on overwrite.
  */
 export function saveLearnedSkill(
   name: string,
   description: string,
   body: string,
+  scopeId?: string,
+  global = false,
 ): { filePath: string; backupPath?: string } {
-  const skillsDir = getSkillsDirPath();
+  const skillsDir = getSkillsDirPath(scopeId, global);
   fs.mkdirSync(skillsDir, { recursive: true });
   const slug = slugify(name);
   const filePath = path.join(skillsDir, `${slug}.md`);
@@ -240,8 +281,7 @@ export function saveLearnedSkill(
   return { filePath, backupPath };
 }
 
-export function listLearnedSkills(): LearnedSkillSummary[] {
-  const skillsDir = getSkillsDirPath();
+function scanSkillsDir(skillsDir: string, scope: "chat" | "global"): LearnedSkillSummary[] {
   try {
     if (!fs.existsSync(skillsDir)) return [];
     const files = fs
@@ -251,7 +291,8 @@ export function listLearnedSkills(): LearnedSkillSummary[] {
     const out: LearnedSkillSummary[] = [];
     for (const f of files) {
       const full = path.join(skillsDir, f);
-      const raw = fs.readFileSync(full, "utf8");
+      if (!isConfinedToDir(full, skillsDir)) continue;
+      const { text: raw } = readFileBoundedSync(full, 4_096);
       const nameMatch = raw.match(/^name:\s*(.+)$/m);
       const descMatch = raw.match(/^description:\s*(.+)$/m);
       out.push({
@@ -259,6 +300,7 @@ export function listLearnedSkills(): LearnedSkillSummary[] {
         name: nameMatch ? nameMatch[1].trim() : f.replace(/\.md$/, ""),
         description: descMatch ? descMatch[1].trim() : "",
         filePath: full,
+        scope,
       });
     }
     return out;
@@ -267,30 +309,76 @@ export function listLearnedSkills(): LearnedSkillSummary[] {
   }
 }
 
-/**
- * Loads the full Markdown body of a learned skill (strictly confined inside `memory/skills/`).
- */
-export function readLearnedSkill(name: string): { ok: true; slug: string; body: string } | { ok: false; error: string } {
-  const skillsDir = getSkillsDirPath();
-  const slug = slugify(name);
-  const target = path.join(skillsDir, `${slug}.md`);
-  if (!isConfinedToDir(target, skillsDir) || !fs.existsSync(target)) {
-    return { ok: false, error: `Skill '${name}' not found in ${skillsDir}` };
+export function listLearnedSkills(scopeId?: string): LearnedSkillSummary[] {
+  const seen = new Set<string>();
+  const out: LearnedSkillSummary[] = [];
+  const sid = sanitizeScopeId(scopeId);
+  if (sid !== "default") {
+    for (const s of scanSkillsDir(getSkillsDirPath(sid, false), "chat")) {
+      if (!seen.has(s.slug)) {
+        seen.add(s.slug);
+        out.push(s);
+      }
+    }
   }
-  return { ok: true, slug, body: fs.readFileSync(target, "utf8") };
+  for (const s of scanSkillsDir(getSkillsDirPath(undefined, true), "global")) {
+    if (!seen.has(s.slug)) {
+      seen.add(s.slug);
+      out.push(s);
+    }
+  }
+  return out;
+}
+
+/**
+ * Loads the full Markdown body of a learned skill:
+ * - Resolves scoped chat skill first, then global skill fallback
+ * - Enforces `realpathSync` symlink confinement inside the skills directory
+ * - Enforces a strict `MAX_SKILL_BYTES` (16 KB) read budget
+ */
+export function readLearnedSkill(
+  name: string,
+  scopeId?: string,
+): { ok: true; slug: string; body: string; scope: "chat" | "global" } | { ok: false; error: string } {
+  const slug = slugify(name);
+  const dirs: Array<{ dir: string; scope: "chat" | "global" }> = [];
+  const sid = sanitizeScopeId(scopeId);
+  if (sid !== "default") {
+    dirs.push({ dir: getSkillsDirPath(sid, false), scope: "chat" });
+  }
+  dirs.push({ dir: getSkillsDirPath(undefined, true), scope: "global" });
+
+  for (const { dir, scope } of dirs) {
+    const target = path.join(dir, `${slug}.md`);
+    if (fs.existsSync(target) && isConfinedToDir(target, dir)) {
+      const { text } = readFileBoundedSync(target, MAX_SKILL_BYTES);
+      return { ok: true, slug, body: text, scope };
+    }
+  }
+  return { ok: false, error: `Skill '${name}' not found (or blocked by symlink confinement).` };
 }
 
 export async function readLearnedSkillAsync(
   name: string,
-): Promise<{ ok: true; slug: string; body: string } | { ok: false; error: string }> {
+  scopeId?: string,
+): Promise<
+  { ok: true; slug: string; body: string; scope: "chat" | "global" } | { ok: false; error: string }
+> {
+  const sid = sanitizeScopeId(scopeId);
   const rustRes = await callRustDaemon<{ name?: string; body?: string }>({
     op: "skill_read",
     name,
+    scope_id: sid,
   });
   if (rustRes?.body) {
-    return { ok: true, slug: slugify(name), body: rustRes.body };
+    return {
+      ok: true,
+      slug: slugify(name),
+      body: boundExternalBody(rustRes.body),
+      scope: sid !== "default" ? "chat" : "global",
+    };
   }
-  return readLearnedSkill(name);
+  return readLearnedSkill(name, scopeId);
 }
 
 export function savePendingProposal(proposal: PendingLearnProposal, scopeId?: string): void {
@@ -301,7 +389,8 @@ export function loadPendingProposal(scopeId?: string): PendingLearnProposal | un
   const file = getPendingFilePath(scopeId);
   try {
     if (!fs.existsSync(file)) return undefined;
-    return JSON.parse(fs.readFileSync(file, "utf8")) as PendingLearnProposal;
+    const { text } = readFileBoundedSync(file, MAX_STATE_BYTES);
+    return JSON.parse(text) as PendingLearnProposal;
   } catch {
     return undefined;
   }
@@ -362,7 +451,7 @@ export function injectLearnedMemory(
   const sid = sanitizeScopeId(scopeId);
   const globalRules = loadRules(undefined, true);
   const scopedRules = sid !== "default" ? loadRules(sid, false) : [];
-  const skills = listLearnedSkills();
+  const skills = listLearnedSkills(sid);
 
   if (globalRules.length === 0 && scopedRules.length === 0 && skills.length === 0) {
     return { messages, truncated: false, globalCount: 0, scopedCount: 0, skillCount: 0 };
@@ -378,7 +467,7 @@ export function injectLearnedMemory(
   if (skills.length > 0) {
     parts.push(
       `[AVAILABLE LEARNED SKILLS — call sh_skill(action="read", name="...") to load full procedure]\n` +
-        skills.map((s) => `- ${s.name}: ${s.description || s.filePath}`).join("\n"),
+        skills.map((s) => `- ${s.name} [${s.scope}]: ${s.description || s.filePath}`).join("\n"),
     );
   }
 

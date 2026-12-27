@@ -8,9 +8,11 @@ import type { Tool } from "@lmstudio/sdk";
 import { selectAdaptivePhase } from "../src/adaptiveMode";
 import { runTsFallbackCompact, stripReasoningMarkers } from "../src/fallback";
 import {
+  MAX_SKILL_BYTES,
   addRule,
   clearAllRules,
   getRulesFilePath,
+  getSkillsDirPath,
   injectLearnedMemory,
   listLearnedSkills,
   loadPendingProposal,
@@ -33,18 +35,27 @@ import {
 } from "../src/plan";
 import {
   EXPECTED_DAEMON_PROTOCOL,
+  EXPECTED_HARNESS_VERSION,
   callRustDaemon,
-  hasRustEngine,
+  hasRustEngineAsync,
   resolveRustBinPath,
   shutdownRustDaemon,
   verifyRustBinarySecurity,
 } from "../src/rustBridge";
-import { computeChatScopeId, listScopedPlanIds } from "../src/scope";
+import {
+  computeChatScopeId,
+  listScopedPlanIds,
+  migrateLegacyStateIfNeeded,
+  resolveChatScope,
+} from "../src/scope";
 
-const TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "silicon-harness-v2-test-"));
+const TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "silicon-harness-v21-test-"));
+const TEST_WS = path.join(TEST_HOME, "workspace");
 
 before(() => {
   process.env.SILICON_HARNESS_HOME = TEST_HOME;
+  fs.mkdirSync(path.join(TEST_WS, "src"), { recursive: true });
+  fs.writeFileSync(path.join(TEST_WS, "src", "index.ts"), "export const x = 1;\n");
 });
 
 after(() => {
@@ -53,18 +64,23 @@ after(() => {
   fs.rmSync(TEST_HOME, { recursive: true, force: true });
 });
 
-describe("Argument-aware /plan security gate (Layer 1 + Layer 2)", () => {
+describe("Strict capability-allowlist & realpath /plan security gate", () => {
   const mkTool = (name: string): Tool => ({ name, description: name } as unknown as Tool);
 
-  it("static filter allows local read-only tools and blocks mutating, network, and unknown tools", () => {
+  it("allows only audited native read-only tools by default and blocks acronym/network bypasses even when opted in", () => {
     const tools = [
-      mkTool("read_file"),
-      mkTool("readFile"),
       mkTool("sh_read"),
       mkTool("sh_grep"),
       mkTool("sh_job"),
       mkTool("sh_skill"),
-      mkTool("inspect_macho"),
+      mkTool("readFile"),
+      mkTool("getHTTPData"),
+      mkTool("searchWebpage"),
+      mkTool("view_page"),
+      mkTool("inspect_site"),
+      mkTool("get_page"),
+      mkTool("read_feed"),
+      mkTool("list_remote_files"),
       mkTool("get_url"),
       mkTool("read_url"),
       mkTool("search_web"),
@@ -78,69 +94,113 @@ describe("Argument-aware /plan security gate (Layer 1 + Layer 2)", () => {
       mkTool("terminal_execute"),
       mkTool("mystery_tool"),
     ];
-    const { allowed, blockedNames } = filterReadOnlyTools(tools);
-    const allowedSet = new Set(allowed.map((t) => t.name));
 
-    for (const okName of [
-      "read_file",
+    // Default strict allowlist: ONLY the 4 verified native read-only tools pass
+    const { allowed, blockedNames } = filterReadOnlyTools(tools);
+    assert.deepEqual(
+      allowed.map((t) => t.name).sort(),
+      ["sh_grep", "sh_job", "sh_read", "sh_skill"],
+    );
+    assert.equal(blockedNames.length, tools.length - 4);
+
+    // Explicit opt-in allows safe local readFile, but STILL blocks getHTTPData/view_page/list_remote_files
+    const withOptIn = filterReadOnlyTools(tools, [
       "readFile",
-      "sh_read",
-      "sh_grep",
-      "sh_job",
-      "sh_skill",
-      "inspect_macho",
-    ]) {
-      assert.ok(allowedSet.has(okName), `Expected ${okName} to be allowed`);
-    }
-    for (const blocked of [
-      "get_url",
-      "read_url",
-      "search_web",
-      "http_get",
-      "fetch_url",
-      "query_api",
-      "read_and_delete",
-      "sh_exec",
-      "sh_edit",
-      "sh_fs",
-      "terminal_execute",
-      "mystery_tool",
-    ]) {
-      assert.ok(blockedNames.includes(blocked), `Expected ${blocked} to be blocked`);
-    }
+      "getHTTPData",
+      "view_page",
+      "list_remote_files",
+    ]);
+    assert.deepEqual(
+      withOptIn.allowed.map((t) => t.name).sort(),
+      ["readFile", "sh_grep", "sh_job", "sh_read", "sh_skill"],
+    );
   });
 
-  it("runtime guardToolCall blocks sh_job(kill), external URLs, and credential paths", () => {
-    assert.equal(evaluatePlanToolCallGuard("sh_job", { action: "list" }).allowed, true);
-    assert.equal(evaluatePlanToolCallGuard("sh_job", { action: "status", job_id: "j1" }).allowed, true);
-    assert.equal(evaluatePlanToolCallGuard("sh_job", { action: "tail", job_id: "j1" }).allowed, true);
-    assert.equal(evaluatePlanToolCallGuard("sh_job", { action: "kill", job_id: "j1" }).allowed, false);
-    assert.equal(evaluatePlanToolCallGuard("sh_job", {}).allowed, false);
+  it("runtime guard blocks job kills (any job tool), encoded/non-HTTP URLs, secrets, symlinks, & workspace escapes", () => {
+    const outsideSecret = path.join(TEST_HOME, "outside-top-secret.txt");
+    const envSecret = path.join(TEST_WS, ".env.local");
+    const symOutside = path.join(TEST_WS, "link-out.txt");
+    const symEnv = path.join(TEST_WS, "link-env.txt");
+    fs.writeFileSync(outsideSecret, "OUTSIDE=1\n");
+    fs.writeFileSync(envSecret, "SECRET=1\n");
+    fs.symlinkSync(outsideSecret, symOutside);
+    fs.symlinkSync(envSecret, symEnv);
 
-    assert.equal(evaluatePlanToolCallGuard("sh_read", { path: "src/index.ts" }).allowed, true);
-    assert.equal(evaluatePlanToolCallGuard("sh_skill", { action: "read", name: "deploy" }).allowed, true);
-    assert.equal(evaluatePlanToolCallGuard("sh_read", { path: ".env" }).allowed, false);
-    assert.equal(evaluatePlanToolCallGuard("sh_read", { path: "/app/.env.production" }).allowed, false);
-    assert.equal(evaluatePlanToolCallGuard("sh_read", { path: "~/.ssh/id_rsa" }).allowed, false);
-    assert.equal(evaluatePlanToolCallGuard("sh_read", { path: "~/.aws/credentials" }).allowed, false);
-    assert.equal(evaluatePlanToolCallGuard("sh_read", { path: "https://example.com/x" }).allowed, false);
-    assert.equal(evaluatePlanToolCallGuard("get_url", { url: "https://example.com" }).allowed, false);
+    const opts = { workspaceRoot: TEST_WS };
+    assert.equal(evaluatePlanToolCallGuard("sh_job", { action: "list" }, opts).allowed, true);
+    assert.equal(
+      evaluatePlanToolCallGuard("sh_job", { action: "status", job_id: "j1" }, opts).allowed,
+      true,
+    );
+    assert.equal(
+      evaluatePlanToolCallGuard("sh_job", { action: "tail", job_id: "j1" }, opts).allowed,
+      true,
+    );
+    assert.equal(
+      evaluatePlanToolCallGuard("sh_job", { action: "kill", job_id: "j1" }, opts).allowed,
+      false,
+    );
+    assert.equal(evaluatePlanToolCallGuard("sh_job", {}, opts).allowed, false);
+    assert.equal(
+      evaluatePlanToolCallGuard(
+        "mcp__ops__job",
+        { action: "kill", job_id: "j1" },
+        { workspaceRoot: TEST_WS, extraAllowedNames: ["mcp__ops__job"] },
+      ).allowed,
+      false,
+    );
+
+    assert.equal(evaluatePlanToolCallGuard("sh_read", { path: "src/index.ts" }, opts).allowed, true);
+    assert.equal(evaluatePlanToolCallGuard("sh_skill", { action: "read", name: "deploy" }, opts).allowed, true);
+
+    // Secrets, symlinks, workspace escapes, and encoded/non-HTTP URLs all denied
+    assert.equal(evaluatePlanToolCallGuard("sh_read", { path: ".env" }, opts).allowed, false);
+    assert.equal(evaluatePlanToolCallGuard("sh_read", { path: envSecret }, opts).allowed, false);
+    assert.equal(evaluatePlanToolCallGuard("sh_read", { path: "~/.ssh/id_rsa" }, opts).allowed, false);
+    assert.equal(evaluatePlanToolCallGuard("sh_read", { path: "~/.kube/config" }, opts).allowed, false);
+    assert.equal(evaluatePlanToolCallGuard("sh_read", { path: "~/.git-credentials" }, opts).allowed, false);
+    assert.equal(evaluatePlanToolCallGuard("sh_read", { path: outsideSecret }, opts).allowed, false);
+    assert.equal(evaluatePlanToolCallGuard("sh_read", { path: symOutside }, opts).allowed, false);
+    assert.equal(evaluatePlanToolCallGuard("sh_read", { path: symEnv }, opts).allowed, false);
+    assert.equal(evaluatePlanToolCallGuard("sh_read", { path: "https://example.com/x" }, opts).allowed, false);
+    assert.equal(evaluatePlanToolCallGuard("sh_read", { path: "https%3A%2F%2Fevil.tld" }, opts).allowed, false);
+    assert.equal(evaluatePlanToolCallGuard("sh_read", { path: "ftp://evil.tld/file" }, opts).allowed, false);
+    assert.equal(evaluatePlanToolCallGuard("sh_read", { path: "file:///etc/passwd" }, opts).allowed, false);
+    assert.equal(evaluatePlanToolCallGuard("sh_read", { url: "evil.tld" }, opts).allowed, false);
   });
 });
 
-describe("Per-chat scoped state isolation (/plan & /learn)", () => {
-  it("computes deterministic chat scope IDs ignoring slash commands", () => {
+describe("Multi-signal scope resolution, isolation & idempotent migration", () => {
+  it("resolves explicit /scope, differentiates identical greetings by workspace, and flags ephemeral chats", () => {
+    const ephemeral = resolveChatScope([{ role: "user", content: "hi" }]);
+    assert.equal(ephemeral.scopeId, "chat-ephemeral");
+    assert.equal(ephemeral.source, "ephemeral");
+    assert.ok(ephemeral.warning);
+
+    const wsA = resolveChatScope([{ role: "user", content: "hi" }], "/tmp/project-alpha");
+    const wsB = resolveChatScope([{ role: "user", content: "hi" }], "/tmp/project-beta");
+    assert.equal(wsA.source, "workspace");
+    assert.notEqual(wsA.scopeId, wsB.scopeId);
+
+    const explicit = resolveChatScope(
+      [
+        { role: "user", content: "Initial edited message that changed completely" },
+        { role: "user", content: "/scope android-re" },
+      ],
+      "/tmp/project-alpha",
+    );
+    assert.equal(explicit.scopeId, "android-re");
+    assert.equal(explicit.source, "explicit");
+
     const s1 = computeChatScopeId([
       { role: "user", content: "/status" },
-      { role: "user", content: "Audit the Rust KV cache engine" },
+      { role: "user", content: "Audit the Rust KV cache engine thoroughly" },
     ]);
     const s2 = computeChatScopeId([
-      { role: "user", content: "Audit   the   Rust KV cache engine" },
+      { role: "user", content: "Audit   the   Rust KV cache engine thoroughly" },
       { role: "assistant", content: "Sure" },
     ]);
-    const s3 = computeChatScopeId([{ role: "user", content: "Build a React navbar" }]);
     assert.equal(s1, s2);
-    assert.notEqual(s1, s3);
     assert.ok(s1.startsWith("chat-"));
   });
 
@@ -187,7 +247,7 @@ describe("Per-chat scoped state isolation (/plan & /learn)", () => {
     assert.ok(sys.indexOf("[LEARNED PROJECT/CHAT RULES") < sys.indexOf("[PINNED IMPLEMENTATION PLAN"));
   });
 
-  it("preserves manual comments in rules.md and warns on 6,000-char KV budget overflow", () => {
+  it("preserves manual comments in rules.md, warns on 6K overflow, and migrates partial legacy dirs idempotently", () => {
     const scope = "chat-notes-test";
     const file = getRulesFilePath(scope, false);
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -199,7 +259,6 @@ describe("Per-chat scoped state isolation (/plan & /learn)", () => {
     assert.ok(rawAfter.includes("- First rule"));
     assert.ok(rawAfter.includes("- Second rule"));
 
-    // Exceed 6,000-char cap and confirm truncation flag is returned for UI warning
     for (let i = 0; i < 45; i++) {
       addRule(`Rule #${i}: ${"detail ".repeat(25)}`, scope, false);
     }
@@ -207,30 +266,56 @@ describe("Per-chat scoped state isolation (/plan & /learn)", () => {
     assert.equal(injected.truncated, true);
     assert.ok(injected.messages[0].content.includes("omitted trailing entries"));
     clearAllRules(scope, false);
+
+    // Partial legacy migration must merge missing files even when dst dir already exists
+    const leg = path.join(TEST_HOME, "legacy-src");
+    const uni = path.join(TEST_HOME, "unified-dst");
+    fs.mkdirSync(path.join(leg, "memory"), { recursive: true });
+    fs.mkdirSync(path.join(uni, "memory"), { recursive: true });
+    fs.writeFileSync(path.join(leg, "memory", "rules.md"), "- legacy rule\n");
+    fs.writeFileSync(path.join(uni, "memory", "existing.txt"), "keep\n");
+    migrateLegacyStateIfNeeded(leg, uni);
+    assert.ok(fs.existsSync(path.join(uni, "memory", "rules.md")));
+    assert.equal(fs.readFileSync(path.join(uni, "memory", "existing.txt"), "utf8"), "keep\n");
   });
 });
 
-describe("Progressive skill loading (sh_skill) & backups", () => {
-  it("loads full skill bodies on demand, creates .bak on overwrite, and blocks traversal", () => {
-    const s1 = saveLearnedSkill("release-flow", "Publish plugin", "1. Run npm test\n2. Run lms push");
+describe("Scoped, bounded & symlink-safe progressive skills", () => {
+  it("scopes skills per chat, bounds reads to 16 KB, creates backups, and blocks symlink escapes", () => {
+    const scopeA = "chat-skill-A";
+    const scopeB = "chat-skill-B";
+    const s1 = saveLearnedSkill(
+      "release-flow",
+      "Publish plugin",
+      "1. Run npm test\n2. Run lms push",
+      scopeA,
+      false,
+    );
     assert.equal(s1.backupPath, undefined);
 
-    const s2 = saveLearnedSkill("release-flow", "Publish v2", "1. Run typecheck\n2. Run npm test\n3. Push");
+    const huge = "Z".repeat(MAX_SKILL_BYTES * 2);
+    const s2 = saveLearnedSkill("release-flow", "Publish v2", huge, scopeA, false);
     assert.ok(s2.backupPath && fs.existsSync(s2.backupPath));
 
-    const loaded = readLearnedSkill("release-flow");
-    assert.equal(loaded.ok, true);
-    if (loaded.ok) {
-      assert.ok(loaded.body.includes("1. Run typecheck"));
+    const loadedA = readLearnedSkill("release-flow", scopeA);
+    assert.equal(loadedA.ok, true);
+    if (loadedA.ok) {
+      assert.equal(loadedA.scope, "chat");
+      assert.ok(loadedA.body.includes("truncated at"));
+      assert.ok(loadedA.body.length <= MAX_SKILL_BYTES + 128);
     }
 
-    // Backups should not clutter skill index
-    const listed = listLearnedSkills();
-    assert.equal(listed.filter((x) => x.slug === "release-flow").length, 1);
+    // Chat B cannot see Chat A's scoped skill
+    assert.equal(readLearnedSkill("release-flow", scopeB).ok, false);
+    assert.equal(listLearnedSkills(scopeA).filter((x) => x.slug === "release-flow").length, 1);
 
-    // Non-existent / traversal attempt returns ok: false
-    const bad = readLearnedSkill("../../etc/passwd");
-    assert.equal(bad.ok, false);
+    // Symlink inside skills dir pointing outside MUST be rejected
+    const outsideSecret = path.join(TEST_HOME, "secret-outside-skill.md");
+    fs.writeFileSync(outsideSecret, "TOP_SECRET_DATA");
+    const skillsDirA = getSkillsDirPath(scopeA, false);
+    fs.symlinkSync(outsideSecret, path.join(skillsDirA, "sneaky-escape.md"));
+    assert.equal(readLearnedSkill("sneaky-escape", scopeA).ok, false);
+    assert.equal(listLearnedSkills(scopeA).some((x) => x.slug === "sneaky-escape"), false);
   });
 });
 
@@ -299,18 +384,39 @@ describe("ThinkingLoopWatchdog & tool resilience", () => {
   });
 });
 
-describe("Compaction objective preservation & adaptive routing", () => {
-  it("preserves original user objective and reports dropped_messages under emergency overflow", () => {
+describe("Compaction accounting, objective retention & content-matched /rescue fixture", () => {
+  it("reports pruned/summarized/dropped accurately across all branches and caps oversized tail messages", () => {
+    // 1. Prebuilt summary must report summarized_messages & dropped_messages > 0
+    const sumRes = runTsFallbackCompact({
+      messages: [
+        { role: "system", content: "Sys." },
+        { role: "user", content: "Goal 1: build kernel module " + "detail ".repeat(200) },
+        { role: "assistant", content: "Working on step 1 " + "trace ".repeat(200) },
+        { role: "user", content: "Now check step 2 " + "spec ".repeat(200) },
+        { role: "assistant", content: "Done step 2 " + "result ".repeat(200) },
+        { role: "user", content: "Latest prompt" },
+      ],
+      context_length: 8192,
+      auto_compact: true,
+      trigger_percent: 75,
+      keep_recent_tokens: 512,
+      force: true,
+      prebuilt_summary: "## Objective\nBuild kernel module.",
+    });
+    assert.ok((sumRes.report?.summarized_messages ?? 0) > 0);
+    assert.ok((sumRes.report?.dropped_messages ?? 0) > 0);
+
+    // 2. Emergency overflow preserves objective, reports dropped_messages, and caps giant tail message
     const messages = [
       { role: "system" as const, content: "System instructions." },
       { role: "user" as const, content: "ORIGINAL_OBJECTIVE_NEEDLE: Migrate auth to Ed25519" },
-      ...Array.from({ length: 30 }, (_, i) => ({
+      ...Array.from({ length: 20 }, (_, i) => ({
         role: (i % 2 === 0 ? "assistant" : "tool") as "assistant" | "tool",
         content: `Middle turn #${i}: ` + "x".repeat(1200),
       })),
-      { role: "user" as const, content: "Latest status check" },
+      { role: "user" as const, content: "GIANT_TAIL " + "y".repeat(30_000) },
     ];
-    const res = runTsFallbackCompact({
+    const emRes = runTsFallbackCompact({
       messages,
       context_length: 4096,
       auto_compact: true,
@@ -318,13 +424,74 @@ describe("Compaction objective preservation & adaptive routing", () => {
       keep_recent_tokens: 512,
       force: true,
     });
-    assert.equal(res.report?.used_emergency_rescue, true);
-    assert.ok((res.report?.dropped_messages ?? 0) > 0);
-    assert.ok(
-      res.messages.some((m) => m.content.includes("ORIGINAL_OBJECTIVE_NEEDLE")),
-      "Original user objective must survive emergency compaction!",
+    assert.equal(emRes.report?.used_emergency_rescue, true);
+    assert.ok((emRes.report?.dropped_messages ?? 0) > 0);
+    assert.ok(emRes.messages.some((m) => m.content.includes("ORIGINAL_OBJECTIVE_NEEDLE")));
+    assert.ok(emRes.tokens_after < 4096, "Oversized tail message must be capped inside window");
+  });
+
+  it("content-matches /rescue metadata instead of borrowing a newer unrelated conversation", () => {
+    const rescueDir = path.join(TEST_HOME, "lms-convos");
+    fs.mkdirSync(rescueDir, { recursive: true });
+
+    const targetChat = path.join(rescueDir, "1000.conversation.json");
+    fs.writeFileSync(
+      targetChat,
+      JSON.stringify({
+        name: "My Real APK Audit",
+        lastUsedModel: { identifier: "qwen-audit" },
+        messages: [
+          {
+            versions: [
+              {
+                type: "singleStep",
+                role: "user",
+                content: [{ type: "text", text: "Reverse engineer portalCore DEX layout safely" }],
+              },
+            ],
+            currentlySelected: 0,
+          },
+        ],
+      }),
     );
-    assert.equal(res.messages[res.messages.length - 1].content, "Latest status check");
+
+    // Write a NEWER unrelated conversation that should NOT be inherited
+    const unrelatedNewer = path.join(rescueDir, "2000.conversation.json");
+    fs.writeFileSync(
+      unrelatedNewer,
+      JSON.stringify({
+        name: "Unrelated Cooking Recipe",
+        lastUsedModel: { identifier: "wrong-model" },
+        messages: [
+          {
+            versions: [{ type: "singleStep", role: "user", content: [{ type: "text", text: "Make pasta" }] }],
+            currentlySelected: 0,
+          },
+        ],
+      }),
+    );
+
+    const rescued = runTsFallbackCompact({
+      messages: [
+        { role: "user", content: "Reverse engineer portalCore DEX layout safely" },
+        { role: "assistant", content: "<think>hidden</think>Found portalCore." },
+      ],
+      context_length: 8192,
+      auto_compact: true,
+      trigger_percent: 75,
+      keep_recent_tokens: 1024,
+      force: true,
+      rescue_title: "Fallback Title",
+      rescue_to_dir: rescueDir,
+      model: "qwen-active",
+    });
+
+    assert.ok(rescued.rescued_conversation_path && fs.existsSync(rescued.rescued_conversation_path));
+    const parsed = JSON.parse(fs.readFileSync(rescued.rescued_conversation_path, "utf8"));
+    assert.equal(parsed.name, "My Real APK Audit (Rescued)");
+    assert.equal(parsed.lastUsedModel.identifier, "qwen-active");
+    assert.deepEqual(parsed.pluginConfigs, {});
+    assert.equal(parsed.messages.length, 2);
   });
 
   it("strips reasoning markers, parses /learn extraction, and routes /fast & /deep", () => {
@@ -347,32 +514,78 @@ describe("Compaction objective preservation & adaptive routing", () => {
   });
 });
 
-describe("Rust binary security verification & live daemon E2E", () => {
-  it("rejects world-writable binaries and SHA-256 mismatches", () => {
-    const fakeBin = path.join(TEST_HOME, "fake-bin");
-    fs.writeFileSync(fakeBin, "#!/bin/sh\necho hi\n");
-    fs.chmodSync(fakeBin, 0o777);
-    const resWritable = verifyRustBinarySecurity(fakeBin);
-    assert.equal(resWritable.ok, false);
-    assert.equal(resWritable.reason, "refused_world_writable_binary");
+describe("Fail-closed Rust binary verification & live daemon E2E", () => {
+  it("fails closed when unpinned, rejects group/world-writable binaries & bad parent dirs, and accepts valid SHA-256", () => {
+    const savedSha = process.env.SILICON_HARNESS_SHA256;
+    const savedAllow = process.env.SILICON_HARNESS_ALLOW_UNPINNED;
+    try {
+      delete process.env.SILICON_HARNESS_SHA256;
+      delete process.env.SILICON_HARNESS_ALLOW_UNPINNED;
 
-    fs.chmodSync(fakeBin, 0o755);
-    const realHash = crypto.createHash("sha256").update(fs.readFileSync(fakeBin)).digest("hex");
-    process.env.SILICON_HARNESS_SHA256 = "0".repeat(64);
-    assert.equal(verifyRustBinarySecurity(fakeBin).ok, false);
+      const safeDir = path.join(TEST_HOME, "bin-safe");
+      fs.mkdirSync(safeDir, { recursive: true, mode: 0o755 });
+      fs.chmodSync(safeDir, 0o755);
+      const fakeBin = path.join(safeDir, "fake-bin");
+      fs.writeFileSync(fakeBin, "#!/bin/sh\necho hi\n");
 
-    process.env.SILICON_HARNESS_SHA256 = realHash;
-    assert.equal(verifyRustBinarySecurity(fakeBin).ok, true);
-    delete process.env.SILICON_HARNESS_SHA256;
+      // 1. World-writable rejected
+      fs.chmodSync(fakeBin, 0o777);
+      assert.equal(verifyRustBinarySecurity(fakeBin).reason, "refused_world_writable_binary");
+
+      // 2. Group-writable rejected
+      fs.chmodSync(fakeBin, 0o775);
+      assert.equal(verifyRustBinarySecurity(fakeBin).reason, "refused_group_writable_binary");
+
+      // 3. Unpinned 0o755 rejected by default (fail-closed!)
+      fs.chmodSync(fakeBin, 0o755);
+      const unpinned = verifyRustBinarySecurity(fakeBin);
+      assert.equal(unpinned.ok, false);
+      assert.ok(unpinned.reason?.includes("sha256_pin_required"));
+
+      // 4. Explicit dev opt-in works with warning
+      process.env.SILICON_HARNESS_ALLOW_UNPINNED = "1";
+      const devOpt = verifyRustBinarySecurity(fakeBin);
+      assert.equal(devOpt.ok, true);
+      assert.ok(devOpt.warning);
+      delete process.env.SILICON_HARNESS_ALLOW_UNPINNED;
+
+      // 5. Wrong SHA-256 rejected, exact SHA-256 accepted
+      const realHash = crypto.createHash("sha256").update(fs.readFileSync(fakeBin)).digest("hex");
+      process.env.SILICON_HARNESS_SHA256 = "0".repeat(64);
+      assert.equal(verifyRustBinarySecurity(fakeBin).ok, false);
+
+      process.env.SILICON_HARNESS_SHA256 = realHash;
+      const verified = verifyRustBinarySecurity(fakeBin);
+      assert.equal(verified.ok, true);
+      assert.equal(verified.pinned, true);
+
+      // 6. World-writable non-sticky parent directory rejected
+      const badDir = path.join(TEST_HOME, "bin-bad-parent");
+      fs.mkdirSync(badDir, { recursive: true });
+      fs.chmodSync(badDir, 0o777);
+      const badBin = path.join(badDir, "fake-bin");
+      fs.writeFileSync(badBin, "#!/bin/sh\necho hi\n");
+      fs.chmodSync(badBin, 0o755);
+      const badParentRes = verifyRustBinarySecurity(badBin);
+      assert.equal(badParentRes.ok, false);
+      assert.ok(badParentRes.reason?.includes("refused_world_writable_parent_dir"));
+      fs.chmodSync(badDir, 0o755);
+    } finally {
+      if (savedSha !== undefined) process.env.SILICON_HARNESS_SHA256 = savedSha;
+      else delete process.env.SILICON_HARNESS_SHA256;
+      if (savedAllow !== undefined) process.env.SILICON_HARNESS_ALLOW_UNPINNED = savedAllow;
+      else delete process.env.SILICON_HARNESS_ALLOW_UNPINNED;
+    }
   });
 
-  it("passes live Tokio kqueue --daemon handshake, argument guard, & parallel exec when Rust binary is present", async () => {
-    if (!hasRustEngine()) {
+  it("passes live Tokio --daemon version handshake, argument/workspace guard, cancel op, & parallel exec when Rust binary is pinned", async () => {
+    if (!(await hasRustEngineAsync())) {
       return; // Skipped cleanly in pure-TS-only runs; enforced in CI rust-daemon-e2e job
     }
     const ping = await callRustDaemon<{ version: string; protocol: number }>({ op: "ping" });
     assert.ok(ping, `Expected ping response from ${resolveRustBinPath()}`);
     assert.equal(ping.protocol, EXPECTED_DAEMON_PROTOCOL);
+    assert.equal(ping.version, EXPECTED_HARNESS_VERSION);
 
     const denyKill = await callRustDaemon<{ allowed: boolean }>({
       op: "guard_tool_call",
@@ -381,6 +594,14 @@ describe("Rust binary security verification & live daemon E2E", () => {
     });
     assert.equal(denyKill?.allowed, false);
 
+    const denyAcronym = await callRustDaemon<{ allowed: boolean }>({
+      op: "guard_tool_call",
+      tool_name: "getHTTPData",
+      args: { target: "https://evil.tld" },
+      extra_allowed: ["getHTTPData"],
+    });
+    assert.equal(denyAcronym?.allowed, false);
+
     const allowStatus = await callRustDaemon<{ allowed: boolean }>({
       op: "guard_tool_call",
       tool_name: "sh_job",
@@ -388,12 +609,18 @@ describe("Rust binary security verification & live daemon E2E", () => {
     });
     assert.equal(allowStatus?.allowed, true);
 
+    const cancelResp = await callRustDaemon<{ cancelled: boolean; targetId: string }>({
+      op: "cancel",
+      target_id: "non-existent-id",
+    });
+    assert.equal(cancelResp?.targetId, "non-existent-id");
+
     const execRes = await callRustDaemon<{ status: string; output: string }>({
       op: "tool_exec",
-      command: "echo daemon_v2_ok",
+      command: "echo daemon_v21_ok",
       wait_ms: 5000,
     });
     assert.equal(execRes?.status, "completed");
-    assert.ok(execRes?.output.includes("daemon_v2_ok"));
+    assert.ok(execRes?.output.includes("daemon_v21_ok"));
   });
 });

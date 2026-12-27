@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { Tool } from "@lmstudio/sdk";
 import type { WireMessage } from "./fallback";
@@ -23,27 +24,63 @@ export interface PlanGuardVerdict {
   reason?: string;
 }
 
+export interface PlanGuardOptions {
+  workspaceRoot?: string;
+  extraAllowedNames?: string[];
+}
+
 const PINNED_PLAN_HEADER_DRAFT = "[PINNED IMPLEMENTATION PLAN — DRAFT / READ-ONLY MODE]";
 const PINNED_PLAN_HEADER_APPROVED = "[PINNED IMPLEMENTATION PLAN — APPROVED]";
+const MAX_STATE_BYTES = 262_144;
 
 /**
- * Denylist covering mutating, shell, and network-egress tool verbs.
+ * Audited native read-only tools permitted by default in `/plan` mode.
+ * External MCP tools are denied unless explicitly listed in `extraAllowedNames`
+ * AND cleared by the acronym-aware denylist + runtime argument/realpath guard.
  */
+export const PLAN_NATIVE_ALLOWLIST = new Set(["sh_read", "sh_grep", "sh_skill", "sh_job"]);
+
 const MUTATING_TOOL_RE =
-  /(?:^|[_.\-/])(exec|execute|bash|shell|terminal|run|cmd|command|write|edit|patch|delete|remove|rm|create|update|insert|drop|push|commit|deploy|install|uninstall|kill|stop|start|send|post|put|mutate|modify|apply|move|rename|mkdir|chmod|chown|set|add|trash|archive|upload|reset|format|eval|eval_js|click|type|submit|reboot|power|url|web|http|https|curl|wget|net|socket|dns|webhook|api|request|browser|navigate|download|fetch|query|lookup)(?:$|[_.\-/])/i;
+  /(?:^|[_.\-/])(exec|execute|bash|shell|terminal|run|cmd|command|write|edit|patch|delete|remove|rm|create|update|insert|drop|push|commit|deploy|install|uninstall|kill|stop|start|send|post|put|mutate|modify|apply|move|rename|mkdir|chmod|chown|set|add|trash|archive|upload|reset|format|eval|eval_js|click|type|submit|reboot|power|url|uri|web|webpage|page|site|feed|remote|http|https|curl|wget|net|network|socket|dns|webhook|api|endpoint|proxy|request|browser|navigate|download|fetch|query|lookup|scrape|crawl|graphql|rest|rpc|sql|db|database|mail|email|slack|cloud|bucket|s3)(?:$|[_.\-/])/i;
 
-/**
- * Strictly local read-only inspection/analysis verbs allowed in `/plan` mode.
- */
 const READONLY_TOOL_RE =
   /(?:^|[_.\-/])(read|get|list|ls|find|search|grep|glob|job|skill|inspect|view|show|cat|stat|info|status|describe|analyze|disassemble|decompile|xref|xrefs|strings|symbols|functions|sections|headers|check|verify|diff|log|logs|decode|count|tree|outline|schema|version|help|dump|peek|ps)(?:$|[_.\-/])/i;
 
-const EXTERNAL_URL_RE = /\bhttps?:\/\//i;
+const EXTERNAL_URL_RE =
+  /(?:\b(?:https?|ftps?|wss?|ssh|file|gopher):\/\/|\bdata:[^,\s]{0,64},|%3a%2f%2f)/i;
+
 const SENSITIVE_PATH_RE =
-  /(?:^|[/\\])(\.env(?:\.[^/\\]+)?|\.ssh[/\\]?|id_rsa|id_ed25519|\.aws[/\\]credentials|\.lmstudio[/\\]credentials|\.npmrc|\.netrc|\.pypirc|secrets?\.ya?ml|credentials\.json)(?:$|[/\\])/i;
+  /(?:^|[/\\])(\.env(?:\.[^/\\]+)?|\.ssh(?:[/\\]|$)|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|\.aws(?:[/\\]|$)|\.kube[/\\]config|\.config[/\\]gcloud|\.docker[/\\]config\.json|\.lmstudio[/\\]credentials|\.git-credentials|\.pgpass|\.npmrc|\.netrc|\.pypirc|secrets?\.ya?ml|credentials\.json|keychain|[^/\\]+\.(?:pem|key|p12|pfx)|etc[/\\](?:shadow|passwd))(?:$|[/\\])/i;
+
+const MUTATING_ACTION_RE =
+  /^(?:kill|terminate|stop|cancel|delete|remove|rm|write|edit|patch|create|update|set|put|post|send|upload|exec|execute|run|move|rename|copy|mkdir|chmod|chown|apply|mutate|drop|reset|clear|purge)$/i;
+
+const NETWORK_ARG_KEYS = new Set(["url", "uri", "endpoint", "webhook", "host", "proxy"]);
+const ACTION_ARG_KEYS = new Set(["action", "op", "operation", "method", "mode"]);
+const PATH_ARG_KEYS = new Set([
+  "path",
+  "cwd",
+  "file",
+  "filepath",
+  "file_path",
+  "dir",
+  "directory",
+  "root",
+  "target",
+  "source",
+]);
 
 function normalizeToolNameTokens(name: string): string {
-  return name.replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2");
+}
+
+function isToolAllowedInPlan(rawName: string, extraAllowedNames: string[] = []): boolean {
+  if (PLAN_NATIVE_ALLOWLIST.has(rawName)) return true;
+  if (!extraAllowedNames.includes(rawName)) return false;
+  const normalized = normalizeToolNameTokens(rawName);
+  return READONLY_TOOL_RE.test(normalized) && !MUTATING_TOOL_RE.test(normalized);
 }
 
 function getPlansDir(scopeId?: string): string {
@@ -54,17 +91,72 @@ function getPlansDir(scopeId?: string): string {
   return path.join(getStateRoot(), "scopes", sid, "plans");
 }
 
+function readBoundedSync(filePath: string, maxBytes: number): string {
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytesRead = fs.readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, bytesRead).toString("utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function canonicalizeBestEffort(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    const suffix: string[] = [];
+    let cur = path.resolve(p);
+    for (let i = 0; i < 32; i++) {
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      suffix.push(path.basename(cur));
+      cur = parent;
+      try {
+        const base = fs.realpathSync(cur);
+        return path.join(base, ...suffix.reverse());
+      } catch {
+        // Walk up
+      }
+    }
+    return path.resolve(p);
+  }
+}
+
+function expandTildePath(raw: string, baseCwd: string): string {
+  if (raw === "~") return os.homedir();
+  if (raw.startsWith("~/")) return path.join(os.homedir(), raw.slice(2));
+  return path.isAbsolute(raw) ? raw : path.resolve(baseCwd, raw);
+}
+
 function isConfinedToDir(targetPath: string, baseDir: string): boolean {
-  const resolvedBase = path.resolve(baseDir) + path.sep;
-  const resolvedTarget = path.resolve(targetPath);
-  return resolvedTarget.startsWith(resolvedBase);
+  try {
+    const canonBase = fs.realpathSync(baseDir);
+    const canonTarget = fs.realpathSync(targetPath);
+    return canonTarget === canonBase || canonTarget.startsWith(canonBase + path.sep);
+  } catch {
+    return false;
+  }
+}
+
+export function parseAllowedMcpList(raw?: string): string[] {
+  if (!raw) return [];
+  return raw
+    .split(/[,\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 /**
- * Layer 1 (Static): Fail-closed read-only tool filter for `/plan` mode.
- * Blocks mutating, shell, network-egress (`get_url`, `read_url`, `search_web`, `http_*`), and unknown tools.
+ * Layer 1 (Static): Strict capability allowlist for `/plan` mode.
+ * Allows ONLY verified native read-only tools (`sh_read`, `sh_grep`, `sh_skill`, `sh_job`)
+ * plus explicitly opted-in `extraAllowedNames` that also pass the acronym-aware denylist.
  */
-export function filterReadOnlyTools(tools: Tool[]): {
+export function filterReadOnlyTools(
+  tools: Tool[],
+  extraAllowedNames: string[] = [],
+): {
   allowed: Tool[];
   blockedNames: string[];
 } {
@@ -73,10 +165,7 @@ export function filterReadOnlyTools(tools: Tool[]): {
 
   for (const t of tools) {
     const rawName = t.name ?? "";
-    const normalized = normalizeToolNameTokens(rawName);
-    const isMutating = MUTATING_TOOL_RE.test(normalized);
-    const isReadOnly = READONLY_TOOL_RE.test(normalized);
-    if (isReadOnly && !isMutating) {
+    if (isToolAllowedInPlan(rawName, extraAllowedNames)) {
       allowed.push(t);
     } else {
       blockedNames.push(rawName || "unnamed_tool");
@@ -85,65 +174,122 @@ export function filterReadOnlyTools(tools: Tool[]): {
   return { allowed, blockedNames };
 }
 
-function collectStringArgs(val: unknown, out: string[]): void {
+function collectKeyStringPairs(
+  val: unknown,
+  parentKey: string,
+  out: Array<[string, string]>,
+): void {
   if (typeof val === "string") {
-    out.push(val);
+    out.push([parentKey, val]);
     return;
   }
   if (Array.isArray(val)) {
-    for (const item of val) collectStringArgs(item, out);
+    for (const item of val) collectKeyStringPairs(item, parentKey, out);
     return;
   }
   if (val && typeof val === "object") {
-    for (const v of Object.values(val as Record<string, unknown>)) {
-      collectStringArgs(v, out);
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      collectKeyStringPairs(v, k, out);
     }
   }
 }
 
 /**
- * Layer 2 (Runtime Argument-Aware): Enforced via `source.act(..., { guardToolCall })` in `/plan` mode.
- * - Re-verifies static read-only allowlist/denylist
- * - Blocks `sh_job` unless `action` is strictly `list`, `status`, or `tail` (blocks `kill`)
- * - Blocks external `http://` / `https://` URLs in arguments (no network egress)
- * - Blocks reading sensitive credential/secret file paths (`.env`, `.ssh/`, `id_rsa`, `.aws/credentials`, etc.)
+ * Layer 2 (Runtime Argument + Realpath Isolation): Enforced via `source.act(..., { guardToolCall })`.
+ * - Re-verifies strict capability allowlist
+ * - Blocks non-read-only actions on ANY `*job*` tool AND mutating `action`/`op`/`method` on any tool
+ * - Blocks all URL schemes (`http(s)`, `ftp(s)`, `ws(s)`, `ssh`, `file`, `data`, `gopher`), percent-encoded URLs, & network keys
+ * - Resolves symlinks (`realpathSync`) and blocks sensitive credential paths AND paths escaping `workspaceRoot`
  */
 export function evaluatePlanToolCallGuard(
   toolName: string,
   args: Record<string, unknown> | undefined,
+  options?: PlanGuardOptions,
 ): PlanGuardVerdict {
-  const normalized = normalizeToolNameTokens(toolName);
-  if (!READONLY_TOOL_RE.test(normalized) || MUTATING_TOOL_RE.test(normalized)) {
+  const extraAllowed = options?.extraAllowedNames ?? [];
+  if (!isToolAllowedInPlan(toolName, extraAllowed)) {
     return {
       allowed: false,
-      reason: `PLAN MODE: tool '${toolName}' is blocked (not a verified local read-only tool).`,
+      reason: `PLAN MODE: tool '${toolName}' is blocked (strict read-only capability allowlist).`,
     };
   }
 
-  if (toolName === "sh_job") {
-    const action = typeof args?.action === "string" ? args.action.toLowerCase() : "";
+  const normalizedTokens = normalizeToolNameTokens(toolName)
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  const isJobTool =
+    toolName === "sh_job" || normalizedTokens.includes("job") || normalizedTokens.includes("jobs");
+
+  if (isJobTool) {
+    const actionRaw = args?.action ?? args?.op;
+    const action = typeof actionRaw === "string" ? actionRaw.trim().toLowerCase() : "";
     if (action !== "list" && action !== "status" && action !== "tail") {
       return {
         allowed: false,
-        reason: `PLAN MODE: sh_job(action='${action}') is blocked. Only list/status/tail are allowed.`,
+        reason: `PLAN MODE: ${toolName}(action='${action}') is blocked. Only list/status/tail are allowed.`,
       };
     }
   }
 
-  const stringValues: string[] = [];
-  collectStringArgs(args ?? {}, stringValues);
-  for (const s of stringValues) {
-    if (EXTERNAL_URL_RE.test(s)) {
+  const pairs: Array<[string, string]> = [];
+  collectKeyStringPairs(args ?? {}, "", pairs);
+
+  const canonWs = options?.workspaceRoot ? canonicalizeBestEffort(options.workspaceRoot) : undefined;
+  const argCwd = typeof args?.cwd === "string" && args.cwd.trim() ? args.cwd.trim() : undefined;
+  const baseCwd = argCwd ?? options?.workspaceRoot ?? process.cwd();
+
+  for (const [key, val] of pairs) {
+    const lk = key.toLowerCase();
+    const trimmed = val.trim();
+
+    if (ACTION_ARG_KEYS.has(lk) && MUTATING_ACTION_RE.test(trimmed)) {
       return {
         allowed: false,
-        reason: "PLAN MODE: external URL argument blocked to prevent network egress.",
+        reason: `PLAN MODE: mutating parameter ${key}='${trimmed}' is blocked in read-only mode.`,
       };
     }
-    if (SENSITIVE_PATH_RE.test(s)) {
+
+    if (NETWORK_ARG_KEYS.has(lk) && trimmed.length > 0) {
       return {
         allowed: false,
-        reason: `PLAN MODE: accessing sensitive credential/secret path '${s}' is blocked.`,
+        reason: `PLAN MODE: network parameter '${key}' is blocked to prevent egress.`,
       };
+    }
+
+    if (EXTERNAL_URL_RE.test(val)) {
+      return {
+        allowed: false,
+        reason: "PLAN MODE: external/encoded URL argument blocked to prevent network egress.",
+      };
+    }
+
+    if (SENSITIVE_PATH_RE.test(val)) {
+      return {
+        allowed: false,
+        reason: `PLAN MODE: accessing sensitive credential/secret path '${val}' is blocked.`,
+      };
+    }
+
+    if (PATH_ARG_KEYS.has(lk) && trimmed.length > 0) {
+      const expanded = expandTildePath(trimmed, baseCwd);
+      const resolved = canonicalizeBestEffort(expanded);
+      if (SENSITIVE_PATH_RE.test(resolved)) {
+        return {
+          allowed: false,
+          reason: `PLAN MODE: symlink/resolved path '${trimmed}' targets sensitive path '${resolved}'.`,
+        };
+      }
+      if (
+        canonWs &&
+        resolved !== canonWs &&
+        !resolved.startsWith(canonWs + path.sep)
+      ) {
+        return {
+          allowed: false,
+          reason: `PLAN MODE: path '${trimmed}' resolves outside active workspace (${canonWs}).`,
+        };
+      }
     }
   }
 
@@ -164,10 +310,10 @@ export function loadActivePlan(scopeId?: string): PlanRecord | undefined {
   const activeFile = path.join(plansDir, "active-plan.json");
   try {
     if (!fs.existsSync(activeFile)) return undefined;
-    const rec = JSON.parse(fs.readFileSync(activeFile, "utf8")) as PlanRecord;
+    const rec = JSON.parse(readBoundedSync(activeFile, MAX_STATE_BYTES)) as PlanRecord;
     if (!rec || typeof rec.markdown !== "string") return undefined;
     if (rec.filePath && isConfinedToDir(rec.filePath, plansDir) && fs.existsSync(rec.filePath)) {
-      const diskMd = fs.readFileSync(rec.filePath, "utf8").trim();
+      const diskMd = readBoundedSync(rec.filePath, MAX_STATE_BYTES).trim();
       if (diskMd) rec.markdown = diskMd;
     }
     return rec;
@@ -340,7 +486,7 @@ export function injectPinnedPlan(
 export function buildPlanGenerationInstruction(goal: string, allowedToolNames: string[]): string {
   const toolNote =
     allowedToolNames.length > 0
-      ? `Local read-only inspection tools available if needed: ${allowedToolNames.slice(0, 12).join(", ")}${allowedToolNames.length > 12 ? ` (+${allowedToolNames.length - 12} more)` : ""}. All mutating, shell, network-egress, and credential-reading calls are blocked.`
+      ? `Workspace-confined local read-only tools available: ${allowedToolNames.slice(0, 12).join(", ")}${allowedToolNames.length > 12 ? ` (+${allowedToolNames.length - 12} more)` : ""}. All mutating, shell, network-egress, secret-path, and outside-workspace calls are blocked.`
       : "No mutating tools are available in Plan Mode. Produce the blueprint directly from conversation context.";
 
   const goalLine = goal.trim()

@@ -27,9 +27,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: silicon-harness
+      - name: Read pinned Rust engine commit from rust-engine.lock.json
+        id: lock
+        working-directory: silicon-harness
+        run: |
+          COMMIT="$(node -e 'console.log(JSON.parse(require("fs").readFileSync("rust-engine.lock.json","utf8")).commit)')"
+          echo "Pinned Rust commit: $COMMIT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: herhu/harness-compact
+          ref: ${{ steps.lock.outputs.commit }}
           path: harness-compact
       - uses: actions/setup-node@v4
         with:
@@ -37,9 +45,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - name: Build & test Rust engine
+      - name: Verify cross-repo version & protocol lock
+        working-directory: silicon-harness
+        run: HARNESS_COMPACT_DIR="${{ github.workspace }}/harness-compact" npm run verify-versions
+      - name: Build & test pinned Rust engine
         working-directory: harness-compact
         run: |
+          test "$(git rev-parse HEAD)" = "${{ steps.lock.outputs.commit }}"
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
           cargo build --release --workspace

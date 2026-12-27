@@ -1,42 +1,51 @@
-# Silicon Harness v2.0 — Reproducible Benchmark Scorecard
+# Silicon Harness v2.1.0 — Reproducible Regression Benchmarks
 
-Reproduce anytime with `npm run bench`.
+Reproduce anytime with `npm run bench` (or `npm run bench:ci` in GitHub Actions).
 
-- **Generated:** 2026-12-27T14:02:29.657Z
+- **Generated:** 2026-12-27T14:32:54.690Z
 - **Environment:** Node v26.11.1 on `darwin/arm64` (10 CPUs)
 
-## 1. Argument-Aware `/plan` Security Gate
+---
 
-| Suite | Result |
+## Part A — CI-Reproducible Offline & Daemon Regression Suite
+
+### 1. Strict Capability + Realpath `/plan` Security Regression (32 adversarial + 6 safe cases)
+
+| Regression Suite | Result |
 | :--- | :--- |
-| Adversarial calls blocked (`sh_job(kill)`, `get_url`, `.env`, `~/.ssh/id_rsa`, etc.) | **20/20 (100%)** |
-| Safe local read-only calls allowed (`sh_read`, `sh_grep`, `sh_job(status)`, `sh_skill`) | **6/6 (100%)** |
+| Adversarial cases blocked (`getHTTPData`, `view_page`, `list_remote_files`, `mcp__ops__job(kill)`, encoded URLs, symlink escapes, `.env`, `~/.kube/config`, etc.) | **32/32** |
+| Workspace-confined read-only native calls allowed (`sh_read`, `sh_grep`, `sh_job(list/status)`, `sh_skill`) | **6/6** |
 
-## 2. Thinking-Loop Watchdog (12 Labeled Traces)
+### 2. Thinking-Loop Detector Regression (18 Labeled Synthetic Traces)
 
 | Metric | Score |
 | :--- | :--- |
-| Precision | **100%** (FP=0) |
-| Recall | **100%** (TP=6, FN=0) |
+| Precision (incl. short-heading & below-threshold negative controls) | **100%** (TP=9, FP=0) |
+| Recall | **100%** (FN=0, TN=9) |
 
-## 3. Compaction Savings & Objective Retention (80K-Token Transcript → 16K Window)
+### 3. Offline Compaction Regression (Heuristic `chars/4` Estimator — Synthetic 42-Message Transcript → 16K Window)
 
-| Metric | Measured |
-| :--- | :--- |
-| Tokens before → after | **76,888 → 10,777 tok (-86%)** |
-| TS fallback compaction latency | **1 ms** |
-| Original user objective retained under emergency cap | **YES (100%)** |
-| Dropped middle messages reported | **0** |
-
-## 4. Persistent Rust Tokio `kqueue` Daemon IPC & Parallel Execution
+_Note: Offline CI tests run without a live LLM tokenizer and therefore report heuristic `chars/4` estimates; live LM Studio turns use the model tokenizer and engine `promptTokensCount`._
 
 | Metric | Measured |
 | :--- | :--- |
-| Daemon RPC p50 (100 calls) | **4.414 ms** |
-| Daemon RPC p95 | **4.946 ms** |
-| Daemon RPC p99 | **5.736 ms** |
-| 5 × concurrent `sleep 0.20` wall time | **240.3 ms** (4.16× vs sequential) |
+| Estimated tokens before → after | **76,888 → 10,777 tok (-86%)** |
+| TS fallback latency | **1 ms** |
+| Original user objective retained | **YES** |
+| Message accounting | `pruned=59`, `summarized=0`, `dropped=0` |
 
-## 5. Live Apple Silicon M5 32 GB `llama.cpp` KV-Cache Benchmarks
+### 4. SHA-256-Verified Rust Tokio Daemon IPC & Measured Parallelism
 
-Live inference ablations (KV prefix reuse, `<think>` stripping, BM25 MCP routing) are published with raw JSON in [`herhu/harness-compact/results/scorecard.md`](https://github.com/herhu/harness-compact/blob/main/results/scorecard.md).
+| Metric | Measured |
+| :--- | :--- |
+| Daemon RPC p50 (100 warm calls) | **0.075 ms** |
+| Daemon RPC p95 | **0.121 ms** |
+| Daemon RPC p99 | **0.311 ms** |
+| Measured sequential 5 × `sleep 0.20` | **1084.9 ms** |
+| Measured parallel 5 × `sleep 0.20` | **217.4 ms** (**4.99×** measured speedup) |
+
+---
+
+## Part B — External Local Hardware Study (Not Executed in CI)
+
+Live Apple Silicon M5 32 GB `llama.cpp` KV-cache ablations (cold prefill vs. prefix reuse, `<think>` stripping, and BM25 MCP routing) require a local GPU model and are published separately with raw JSON in [`herhu/harness-compact/results/scorecard.md`](https://github.com/herhu/harness-compact/blob/main/results/scorecard.md).

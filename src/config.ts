@@ -58,8 +58,18 @@ export const configSchematics = createConfigSchematics()
     {
       displayName: "Native Rust Workspace Tools (replaces mcp/terminal)",
       subtitle:
-        "Provides sh_exec (auto-backgrounding past 20s), sh_job, sh_read, sh_grep, sh_edit, and sh_fs backed by Pure Rust.",
+        "Provides sh_exec (auto-backgrounding past 20s), sh_job, sh_read, sh_grep, sh_edit, sh_fs, and sh_skill backed by Pure Rust.",
     },
     true,
+  )
+  .field(
+    "planAllowedMcpTools",
+    "string",
+    {
+      displayName: "Extra read-only MCP tools allowed in /plan mode (optional)",
+      subtitle:
+        "Comma-separated external MCP tool names explicitly opted into /plan alongside sh_read, sh_grep, sh_skill, and sh_job (still guarded against network/mutating/secret args).",
+    },
+    "",
   )
   .build();

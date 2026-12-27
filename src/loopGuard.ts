@@ -290,16 +290,18 @@ export function wrapToolsForResilience(
           return blockedJson;
         }
 
-        // Layer 2 & 3: Execute with live timer HUD + crash-proof MCP shield + interactive device-reconnect pause
+        // Layer 2 & 3: Execute with live timer HUD + MCP timeout shield + interactive device-reconnect pause
+        const isNativeTool = toolName.startsWith("sh_");
+        const limitLabel = isNativeTool ? "auto-backgrounds at 20s" : "60s MCP limit";
         const runOnce = async (overrideParams: Record<string, unknown>) => {
           const toolStart = Date.now();
           let timerHandle: ReturnType<typeof setInterval> | undefined;
           if (hooks.onToolStatus) {
-            hooks.onToolStatus(`⏳ Running '${toolName}' (0s / 60s MCP limit)...`);
+            hooks.onToolStatus(`⏳ Running '${toolName}' (0s · ${limitLabel})...`);
             timerHandle = setInterval(() => {
               if (ctl.abortSignal.aborted) return;
               const sec = Math.round((Date.now() - toolStart) / 1000);
-              hooks.onToolStatus?.(`⏳ Running '${toolName}' (${sec}s / 60s MCP limit)...`);
+              hooks.onToolStatus?.(`⏳ Running '${toolName}' (${sec}s · ${limitLabel})...`);
             }, 3000);
           }
           try {

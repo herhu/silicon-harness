@@ -1,15 +1,72 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
+import * as readline from "node:readline";
 import { type Tool, tool } from "@lmstudio/sdk";
 import { z } from "zod";
 import { listLearnedSkills, readLearnedSkillAsync } from "./learn";
-import { callRustDaemon, hasRustEngine } from "./rustBridge";
+import { callRustDaemon, hasRustEngineAsync } from "./rustBridge";
+
+export interface NativeToolsOptions {
+  defaultCwd?: string;
+  scopeId?: string;
+}
+
+const MAX_FALLBACK_READ_CHARS = 16_000;
+
+function expandPath(raw: string, baseCwd: string): string {
+  if (raw === "~") return os.homedir();
+  if (raw.startsWith("~/")) return path.join(os.homedir(), raw.slice(2));
+  return path.isAbsolute(raw) ? raw : path.resolve(baseCwd, raw);
+}
+
+async function streamReadFileLinesFallback(
+  filePath: string,
+  offset: number,
+  limit: number,
+): Promise<string> {
+  const maxLines = Math.max(1, Math.min(800, limit));
+  const startLine = Math.max(0, offset);
+  const stream = fs.createReadStream(filePath, { encoding: "utf8" });
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  const collected: string[] = [];
+  let charCount = 0;
+  let lineIdx = 0;
+  let truncated = false;
+
+  try {
+    for await (const line of rl) {
+      if (lineIdx < startLine) {
+        lineIdx++;
+        continue;
+      }
+      if (collected.length >= maxLines) break;
+      const formatted = `${String(lineIdx + 1).padStart(4)}: ${line}`;
+      if (charCount + formatted.length > MAX_FALLBACK_READ_CHARS) {
+        collected.push(formatted.slice(0, Math.max(0, MAX_FALLBACK_READ_CHARS - charCount)));
+        truncated = true;
+        break;
+      }
+      collected.push(formatted);
+      charCount += formatted.length + 1;
+      lineIdx++;
+    }
+  } finally {
+    rl.close();
+    stream.destroy();
+  }
+
+  const out = collected.join("\n");
+  return truncated
+    ? `${out}\n...[output truncated at ${MAX_FALLBACK_READ_CHARS} chars to protect local KV cache]`
+    : out;
+}
 
 async function requireRustOrFallback<T>(
   rpcPayload: Record<string, unknown>,
-  fallbackFn: () => T,
+  fallbackFn: () => Promise<T> | T,
 ): Promise<T> {
-  if (hasRustEngine()) {
+  if (await hasRustEngineAsync()) {
     const res = await callRustDaemon<T>(rpcPayload);
     if (res !== null) return res;
   }
@@ -17,15 +74,19 @@ async function requireRustOrFallback<T>(
 }
 
 /**
- * 6 lean, Pure-Rust-backed native harness tools running over the persistent Tokio `kqueue` daemon:
- * - `sh_exec`: Process-group isolated zsh execution with auto-backgrounding past 20s (never hits -32001)
+ * 7 lean, Pure-Rust-backed native harness tools running over the persistent Tokio daemon:
+ * - `sh_exec`: Process-group isolated shell execution with auto-backgrounding past 20s
  * - `sh_job`: Status, tail, list, or kill background jobs by PGID
- * - `sh_read`: Streaming line-range file reader + directory listing (safe on multi-GB files)
+ * - `sh_read`: Streaming line-range file reader + directory listing (safe on multi-GB files in both Rust & TS)
  * - `sh_grep`: Parallel `.gitignore`-aware regex content search
  * - `sh_edit`: FuzzyCascade 9-stage code editor or atomic file write
  * - `sh_fs`: Safe mkdir / move / copy / delete with root hardline protection
+ * - `sh_skill`: On-demand scoped + global learned skill body loader (16 KB bounded, symlink-confined)
  */
-export function buildNativeWorkspaceTools(): Tool[] {
+export function buildNativeWorkspaceTools(options: NativeToolsOptions = {}): Tool[] {
+  const defaultCwd = options.defaultCwd?.trim() || undefined;
+  const scopeId = options.scopeId;
+
   const shExec = tool({
     name: "sh_exec",
     description:
@@ -50,14 +111,14 @@ export function buildNativeWorkspaceTools(): Tool[] {
       const res = await callRustDaemon<Record<string, unknown>>({
         op: "tool_exec",
         command,
-        cwd,
+        cwd: cwd ?? defaultCwd,
         wait_ms,
         login_shell: Boolean(login_shell),
       });
       if (res) return res;
       return {
         error:
-          "Pure Rust silicon-harness binary not found at ~/projects/harness-compact/target/release/silicon-harness.",
+          "Verified Rust silicon-harness daemon unavailable. Build harness-compact and run `npm run trust-rust` (or set SILICON_HARNESS_SHA256).",
       };
     },
   });
@@ -84,7 +145,7 @@ export function buildNativeWorkspaceTools(): Tool[] {
         job_id,
         tail_chars,
       });
-      return res ?? { error: "Pure Rust silicon-harness binary not found." };
+      return res ?? { error: "Verified Rust silicon-harness daemon unavailable." };
     },
   });
 
@@ -101,34 +162,27 @@ export function buildNativeWorkspaceTools(): Tool[] {
       show_hidden: z.boolean().optional().describe("Include dot-files when listing a directory"),
     },
     implementation: async ({ path: targetPath, cwd, offset, limit, list_dir, show_hidden }) => {
+      const effectiveCwd = cwd ?? defaultCwd;
       return requireRustOrFallback(
         {
           op: "tool_read",
           path: targetPath,
-          cwd,
+          cwd: effectiveCwd,
           offset,
           limit,
           list_dir: Boolean(list_dir),
           show_hidden: Boolean(show_hidden),
         },
-        () => {
-          const resolved = path.resolve(cwd ?? process.cwd(), targetPath);
+        async () => {
+          const resolved = expandPath(targetPath, effectiveCwd ?? process.cwd());
           if (list_dir || fs.statSync(resolved).isDirectory()) {
             return {
               path: resolved,
               entries: fs.readdirSync(resolved).filter((n) => show_hidden || !n.startsWith(".")),
             };
           }
-          const lines = fs.readFileSync(resolved, "utf8").split(/\r?\n/);
-          const start = offset ?? 0;
-          const end = start + (limit ?? 200);
-          return {
-            path: resolved,
-            content: lines
-              .slice(start, end)
-              .map((l, i) => `${String(start + i + 1).padStart(4)}: ${l}`)
-              .join("\n"),
-          };
+          const content = await streamReadFileLinesFallback(resolved, offset ?? 0, limit ?? 200);
+          return { path: resolved, content };
         },
       );
     },
@@ -155,10 +209,10 @@ export function buildNativeWorkspaceTools(): Tool[] {
         op: "tool_grep",
         pattern,
         path: searchPath,
-        cwd,
+        cwd: cwd ?? defaultCwd,
         max_results,
       });
-      return res ?? { error: "Pure Rust silicon-harness binary not found." };
+      return res ?? { error: "Verified Rust silicon-harness daemon unavailable." };
     },
   });
 
@@ -180,12 +234,12 @@ export function buildNativeWorkspaceTools(): Tool[] {
       const res = await callRustDaemon<Record<string, unknown>>({
         op: "tool_edit",
         path: targetPath,
-        cwd,
+        cwd: cwd ?? defaultCwd,
         old_string,
         new_string,
         write_content,
       });
-      return res ?? { error: "Pure Rust silicon-harness binary not found." };
+      return res ?? { error: "Verified Rust silicon-harness daemon unavailable." };
     },
   });
 
@@ -206,30 +260,30 @@ export function buildNativeWorkspaceTools(): Tool[] {
         action,
         source,
         destination,
-        cwd,
+        cwd: cwd ?? defaultCwd,
         overwrite: Boolean(overwrite),
         recursive: recursive ?? true,
       });
-      return res ?? { error: "Pure Rust silicon-harness binary not found." };
+      return res ?? { error: "Verified Rust silicon-harness daemon unavailable." };
     },
   });
 
   const shSkill = tool({
     name: "sh_skill",
     description:
-      "List available learned skills or load the full Markdown procedure body of a learned skill on demand (read-only safe, permitted in /plan mode).",
+      "List available learned skills (scoped + global) or load the bounded Markdown procedure body of a learned skill on demand (read-only safe, permitted in /plan mode).",
     parameters: {
-      action: z.enum(["list", "read"]).describe("List all learned skills or read a skill body"),
+      action: z.enum(["list", "read"]).describe("List learned skills or read a skill body"),
       name: z.string().optional().describe("Skill name/slug to load (required when action='read')"),
     },
     implementation: async ({ action, name }) => {
       if (action === "list") {
-        return { skills: listLearnedSkills() };
+        return { skills: listLearnedSkills(scopeId) };
       }
       if (!name?.trim()) {
         return { ok: false, error: "Skill 'name' is required when action='read'." };
       }
-      return readLearnedSkillAsync(name.trim());
+      return readLearnedSkillAsync(name.trim(), scopeId);
     },
   });
 

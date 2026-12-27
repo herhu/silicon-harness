@@ -35,6 +35,8 @@ export interface CompactBridgeResponse {
     latency_ms: number;
     llm_calls: number;
     used_emergency_rescue: boolean;
+    pruned_messages?: number;
+    summarized_messages?: number;
     dropped_messages?: number;
   };
   rescued_conversation_path?: string;
@@ -42,7 +44,8 @@ export interface CompactBridgeResponse {
 
 const THINK_BLOCK_RE = /<think>[\s\S]*?<\/think>/gi;
 const SYNTHETIC_REASONING_RE = /__LM_STUDIO_INTERNAL_LSEP_SYNTHETIC_REASONING_END_[0-9a-fA-F]+__/g;
-const SLASH_CMD_RE = /^\/(?:status|usage|compact|compress|rescue|plan|approve|learn|help|fast|deep|skill)\b/i;
+const SLASH_CMD_RE =
+  /^\/(?:status|usage|compact|compress|rescue|plan|approve|learn|help|fast|deep|skill|scope)\b/i;
 
 export function stripReasoningMarkers(text: string): string {
   let cleaned = text.replace(THINK_BLOCK_RE, "");
@@ -90,6 +93,27 @@ function findProtectedTailStart(messages: WireMessage[], keepRecentTokens: numbe
   return start;
 }
 
+function extractFirstUserSnippet(messages: WireMessage[]): string | undefined {
+  for (const m of messages) {
+    if (m.role !== "user") continue;
+    const t = m.content.trim();
+    if (!t || SLASH_CMD_RE.test(t)) continue;
+    return t.replace(/\s+/g, " ").slice(0, 120);
+  }
+  return undefined;
+}
+
+function conversationJsonMatchesSnippet(rawObj: Record<string, unknown>, snippet: string): boolean {
+  const msgs = rawObj.messages;
+  if (!Array.isArray(msgs)) return false;
+  const target = snippet.toLowerCase();
+  for (const entry of msgs.slice(0, 8)) {
+    const serialized = JSON.stringify(entry ?? "").replace(/\s+/g, " ").toLowerCase();
+    if (serialized.includes(target)) return true;
+  }
+  return false;
+}
+
 function writeRescuedLmsConversation(
   messages: WireMessage[],
   rescueDir: string,
@@ -101,30 +125,43 @@ function writeRescuedLmsConversation(
 
     let inheritedTitle = fallbackTitle;
     let lastUsedModel: unknown = modelId ? { identifier: modelId } : undefined;
+    const firstUserSnippet = extractFirstUserSnippet(messages);
 
-    try {
-      const files = fs
-        .readdirSync(rescueDir)
-        .filter((f) => f.endsWith(".conversation.json"))
-        .map((f) => {
-          const full = path.join(rescueDir, f);
-          return { full, mtime: fs.statSync(full).mtimeMs };
-        })
-        .sort((a, b) => b.mtime - a.mtime);
+    // Content-match the active chat before inheriting title/model (never borrow an unrelated chat's metadata)
+    if (firstUserSnippet && firstUserSnippet.length >= 12) {
+      try {
+        const files = fs
+          .readdirSync(rescueDir)
+          .filter((f) => f.endsWith(".conversation.json"))
+          .map((f) => {
+            const full = path.join(rescueDir, f);
+            return { full, mtime: fs.statSync(full).mtimeMs };
+          })
+          .sort((a, b) => b.mtime - a.mtime)
+          .slice(0, 15);
 
-      if (files.length > 0) {
-        const latest = JSON.parse(fs.readFileSync(files[0].full, "utf8")) as Record<
-          string,
-          unknown
-        >;
-        if (typeof latest.name === "string" && latest.name.trim()) {
-          const cleanName = latest.name.replace(/\s*\(Rescued[^)]*\)\s*$/i, "").trim();
-          inheritedTitle = `${cleanName} (Rescued)`;
+        for (const candidate of files) {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(candidate.full, "utf8")) as Record<
+              string,
+              unknown
+            >;
+            if (!conversationJsonMatchesSnippet(parsed, firstUserSnippet)) continue;
+            if (typeof parsed.name === "string" && parsed.name.trim()) {
+              const cleanName = parsed.name.replace(/\s*\(Rescued[^)]*\)\s*$/i, "").trim();
+              inheritedTitle = `${cleanName} (Rescued)`;
+            }
+            if (!lastUsedModel && parsed.lastUsedModel) {
+              lastUsedModel = parsed.lastUsedModel;
+            }
+            break;
+          } catch {
+            // Skip unreadable candidate
+          }
         }
-        if (latest.lastUsedModel) lastUsedModel = latest.lastUsedModel;
+      } catch {
+        // Proceed cleanly with fallback metadata
       }
-    } catch {
-      // Proceed cleanly with minimal metadata
     }
 
     const nowMs = Date.now();
@@ -209,21 +246,33 @@ export function runTsFallbackCompact(payload: CompactBridgePayload): CompactBrid
   const triggerRatio = Math.max(0.4, Math.min(0.95, (payload.trigger_percent || 75) / 100));
 
   const tokensBefore = estimateTokens(payload.messages);
+  let prunedMessages = 0;
+  let summarizedMessages = 0;
+  let droppedMessages = 0;
 
-  const normalized: WireMessage[] = payload.messages
-    .map((m) => {
-      if (m.role === "assistant") {
-        return { ...m, content: stripReasoningMarkers(m.content) };
+  const normalized: WireMessage[] = [];
+  for (const m of payload.messages) {
+    if (m.role === "assistant") {
+      const stripped = stripReasoningMarkers(m.content);
+      if (stripped.length === 0) {
+        droppedMessages++;
+        continue;
       }
-      return { ...m };
-    })
-    .filter((m) => m.content.trim().length > 0);
+      if (stripped.length < m.content.length) {
+        prunedMessages++;
+      }
+      normalized.push({ ...m, content: stripped });
+    } else if (m.content.trim().length > 0) {
+      normalized.push({ ...m });
+    } else {
+      droppedMessages++;
+    }
+  }
 
   let working = normalized;
-  let compacted = false;
+  let compacted = droppedMessages > 0 || prunedMessages > 0;
   let strategy = "ts_hybrid_three_tier";
   let usedEmergency = false;
-  let droppedMessages = 0;
 
   const afterStripTokens = estimateTokens(working);
   const shouldCompact =
@@ -234,7 +283,12 @@ export function runTsFallbackCompact(payload: CompactBridgePayload): CompactBrid
   if (payload.prebuilt_summary && payload.prebuilt_summary.trim()) {
     const tailStart = findProtectedTailStart(working, keepRecent);
     const systems = working.filter((m) => m.role === "system");
+    const middleReplaced = working
+      .slice(0, tailStart)
+      .filter((m) => m.role !== "system");
     const tail = working.slice(tailStart).filter((m) => m.role !== "system");
+    summarizedMessages = middleReplaced.length;
+    droppedMessages += middleReplaced.length;
     working = [
       ...systems,
       {
@@ -254,10 +308,12 @@ export function runTsFallbackCompact(payload: CompactBridgePayload): CompactBrid
       if (idx >= tailStart || m.role === "system") return m;
       if (m.role === "tool" && m.content.length > maxOldToolChars) {
         compacted = true;
+        prunedMessages++;
         return { ...m, content: pruneToolContent(m.content, maxOldToolChars) };
       }
       if (m.role === "assistant" && m.content.length > maxOldAssistantChars) {
         compacted = true;
+        prunedMessages++;
         return { ...m, content: pruneToolContent(m.content, maxOldAssistantChars) };
       }
       return m;
@@ -287,9 +343,15 @@ export function runTsFallbackCompact(payload: CompactBridgePayload): CompactBrid
 
       const kept: WireMessage[] = [];
       let budget = Math.max(1024, hardCap - estimateTokens(systems) - objectiveCost - 32);
+      const singleTailMaxChars = Math.max(1024, Math.min(keepRecent, budget) * 3);
+
       for (let i = rest.length - 1; i >= 0; i--) {
         if (i === objectiveIdx) continue;
-        const msg = rest[i];
+        let msg = rest[i];
+        if (msg.content.length > singleTailMaxChars) {
+          msg = { ...msg, content: pruneToolContent(msg.content, singleTailMaxChars) };
+          prunedMessages++;
+        }
         const cost = Math.ceil(msg.content.length / 4) + 4;
         if (cost <= budget) {
           kept.unshift(msg);
@@ -299,19 +361,21 @@ export function runTsFallbackCompact(payload: CompactBridgePayload): CompactBrid
             ...msg,
             content: pruneToolContent(msg.content, Math.max(512, budget * 3)),
           });
+          prunedMessages++;
           break;
         } else {
           break;
         }
       }
       const keptCount = kept.length + (pinnedObjective ? 1 : 0);
-      droppedMessages = Math.max(0, rest.length - keptCount);
+      const emergencyDropped = Math.max(0, rest.length - keptCount);
+      droppedMessages += emergencyDropped;
       const marker: WireMessage[] =
-        droppedMessages > 0
+        emergencyDropped > 0
           ? [
               {
                 role: "assistant",
-                content: `[EMERGENCY COMPACTION: ${droppedMessages} older middle message(s) omitted to stay within context budget; original user objective preserved above.]`,
+                content: `[EMERGENCY COMPACTION: ${emergencyDropped} older middle message(s) omitted to stay within context budget; original user objective preserved above.]`,
               },
             ]
           : [];
@@ -341,6 +405,8 @@ export function runTsFallbackCompact(payload: CompactBridgePayload): CompactBrid
       latency_ms: Math.max(1, Date.now() - t0),
       llm_calls: 0,
       used_emergency_rescue: usedEmergency,
+      pruned_messages: prunedMessages,
+      summarized_messages: summarizedMessages,
       dropped_messages: droppedMessages,
     },
     rescued_conversation_path: rescuedPath,

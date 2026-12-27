@@ -1,4 +1,4 @@
-import { type ChildProcessWithoutNullStreams, execFileSync, spawn } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { getStateRoot } from "./scope";
 
 export const EXPECTED_DAEMON_PROTOCOL = 2;
-export const EXPECTED_HARNESS_VERSION = "2.0.0";
+export const EXPECTED_HARNESS_VERSION = "2.1.0";
 
 export function resolveRustBinPath(): string {
   return (
@@ -25,67 +25,252 @@ export function resolveRustBinPath(): string {
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 const EXEC_RPC_TIMEOUT_MS = 50_000;
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+const MAX_CONSECUTIVE_TIMEOUTS = 2;
 
 export interface BinaryVerificationResult {
   ok: boolean;
   binPath: string;
+  realPath?: string;
   sha256?: string;
+  pinned: boolean;
+  warning?: string;
   reason?: string;
 }
 
-/**
- * Verifies the optional Rust engine binary before spawning:
- * 1. Exists and is a regular executable file.
- * 2. Not world-writable (`(mode & 0o002) === 0`).
- * 3. If `SILICON_HARNESS_SHA256` or `<stateRoot>/trusted-binary.sha256` is configured,
- *    verifies exact SHA-256 digest match (fails closed on mismatch!).
- */
-export function verifyRustBinarySecurity(binPath = resolveRustBinPath()): BinaryVerificationResult {
+interface CachedDigest {
+  cacheKey: string;
+  sha256: string;
+}
+
+let cachedBinaryDigest: CachedDigest | null = null;
+
+function isPosix(): boolean {
+  return process.platform !== "win32";
+}
+
+function checkParentDirectorySecurity(realBinPath: string): string | null {
+  if (!isPosix()) return null;
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  const homeDir = path.resolve(os.homedir());
+  let dir = path.dirname(realBinPath);
+
+  for (let depth = 0; depth < 12; depth++) {
+    try {
+      const st = fs.statSync(dir);
+      const isSticky = (st.mode & 0o1000) !== 0;
+      if ((st.mode & 0o002) !== 0 && !isSticky) {
+        return `refused_world_writable_parent_dir (${dir})`;
+      }
+      if ((st.mode & 0o020) !== 0 && st.uid !== 0 && (uid === undefined || st.uid !== uid)) {
+        return `refused_group_writable_parent_dir (${dir})`;
+      }
+      if (uid !== undefined && st.uid !== uid && st.uid !== 0) {
+        return `refused_untrusted_parent_owner (${dir}, uid=${st.uid})`;
+      }
+    } catch {
+      return `unreadable_parent_dir (${dir})`;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir || dir === homeDir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+function loadExpectedSha256(): string | undefined {
+  const envHash = process.env.SILICON_HARNESS_SHA256?.trim().toLowerCase();
+  if (envHash) return envHash;
+  const lockFile = path.join(getStateRoot(), "trusted-binary.sha256");
+  if (fs.existsSync(lockFile)) {
+    try {
+      const raw = fs.readFileSync(lockFile, "utf8").trim();
+      const first = raw.split(/\s+/)[0]?.toLowerCase();
+      if (first && /^[0-9a-f]{64}$/.test(first)) return first;
+    } catch {
+      // Ignore unreadable lockfile
+    }
+  }
+  return undefined;
+}
+
+function checkBinaryMetadata(binPath: string):
+  | { ok: true; realPath: string; stat: fs.Stats; cacheKey: string }
+  | { ok: false; reason: string } {
   if (!fs.existsSync(binPath)) {
-    return { ok: false, binPath, reason: "binary_not_found" };
+    return { ok: false, reason: "binary_not_found" };
   }
   try {
-    const stat = fs.statSync(binPath);
+    const realPath = fs.realpathSync(binPath);
+    const stat = fs.statSync(realPath);
     if (!stat.isFile()) {
-      return { ok: false, binPath, reason: "not_a_regular_file" };
+      return { ok: false, reason: "not_a_regular_file" };
     }
-    if ((stat.mode & 0o002) !== 0) {
-      return { ok: false, binPath, reason: "refused_world_writable_binary" };
-    }
-
-    let expectedHash = process.env.SILICON_HARNESS_SHA256?.trim().toLowerCase();
-    if (!expectedHash) {
-      const lockFile = path.join(getStateRoot(), "trusted-binary.sha256");
-      if (fs.existsSync(lockFile)) {
-        expectedHash = fs.readFileSync(lockFile, "utf8").trim().split(/\s+/)[0]?.toLowerCase();
+    if (isPosix()) {
+      if ((stat.mode & 0o111) === 0) {
+        return { ok: false, reason: "binary_not_executable" };
+      }
+      if ((stat.mode & 0o002) !== 0) {
+        return { ok: false, reason: "refused_world_writable_binary" };
+      }
+      if ((stat.mode & 0o020) !== 0) {
+        return { ok: false, reason: "refused_group_writable_binary" };
+      }
+      if (typeof process.getuid === "function" && stat.uid !== process.getuid() && stat.uid !== 0) {
+        return { ok: false, reason: `refused_untrusted_binary_owner (uid=${stat.uid})` };
+      }
+      const parentErr = checkParentDirectorySecurity(realPath);
+      if (parentErr) {
+        return { ok: false, reason: parentErr };
       }
     }
+    const cacheKey = `${realPath}:${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+    return { ok: true, realPath, stat, cacheKey };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+}
 
-    if (expectedHash) {
-      const actualHash = crypto
-        .createHash("sha256")
-        .update(fs.readFileSync(binPath))
-        .digest("hex")
-        .toLowerCase();
-      if (actualHash !== expectedHash) {
-        return {
-          ok: false,
-          binPath,
-          sha256: actualHash,
-          reason: `sha256_mismatch (expected ${expectedHash.slice(0, 12)}…, got ${actualHash.slice(0, 12)}…)`,
-        };
-      }
-      return { ok: true, binPath, sha256: actualHash };
+async function computeSha256Async(realPath: string, cacheKey: string): Promise<string> {
+  if (cachedBinaryDigest && cachedBinaryDigest.cacheKey === cacheKey) {
+    return cachedBinaryDigest.sha256;
+  }
+  const sha = await new Promise<string>((resolve, reject) => {
+    const hash = crypto.createHash("sha256");
+    const stream = fs.createReadStream(realPath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex").toLowerCase()));
+  });
+  cachedBinaryDigest = { cacheKey, sha256: sha };
+  return sha;
+}
+
+function computeSha256Sync(realPath: string, cacheKey: string): string {
+  if (cachedBinaryDigest && cachedBinaryDigest.cacheKey === cacheKey) {
+    return cachedBinaryDigest.sha256;
+  }
+  const sha = crypto
+    .createHash("sha256")
+    .update(fs.readFileSync(realPath))
+    .digest("hex")
+    .toLowerCase();
+  cachedBinaryDigest = { cacheKey, sha256: sha };
+  return sha;
+}
+
+/**
+ * Fail-closed binary security verification (async streaming SHA-256 with inode/mtime cache):
+ * 1. Resolves canonical realpath (no symlink tricks) and checks regular executable file.
+ * 2. Enforces POSIX owner UID (`self` or `root`), rejects group/world-writable (`0o022`),
+ *    and validates parent directory permissions up to `$HOME`/`/`.
+ * 3. Requires an explicit SHA-256 pin (`SILICON_HARNESS_SHA256` or `<stateRoot>/trusted-binary.sha256`),
+ *    failing closed unless `SILICON_HARNESS_ALLOW_UNPINNED=1` is explicitly set for local dev.
+ */
+export async function verifyRustBinarySecurityAsync(
+  binPath = resolveRustBinPath(),
+): Promise<BinaryVerificationResult> {
+  const meta = checkBinaryMetadata(binPath);
+  if (!meta.ok) {
+    return { ok: false, binPath, pinned: false, reason: meta.reason };
+  }
+
+  const expectedHash = loadExpectedSha256();
+  if (!expectedHash) {
+    if (process.env.SILICON_HARNESS_ALLOW_UNPINNED === "1") {
+      return {
+        ok: true,
+        binPath,
+        realPath: meta.realPath,
+        pinned: false,
+        warning: "Rust binary running unpinned (SILICON_HARNESS_ALLOW_UNPINNED=1); run `npm run trust-rust` to pin SHA-256.",
+      };
     }
+    return {
+      ok: false,
+      binPath,
+      realPath: meta.realPath,
+      pinned: false,
+      reason: "sha256_pin_required (run `npm run trust-rust` or set SILICON_HARNESS_SHA256)",
+    };
+  }
 
-    return { ok: true, binPath };
+  try {
+    const actualHash = await computeSha256Async(meta.realPath, meta.cacheKey);
+    if (actualHash !== expectedHash) {
+      return {
+        ok: false,
+        binPath,
+        realPath: meta.realPath,
+        sha256: actualHash,
+        pinned: true,
+        reason: `sha256_mismatch (expected ${expectedHash.slice(0, 12)}…, got ${actualHash.slice(0, 12)}…)`,
+      };
+    }
+    return { ok: true, binPath, realPath: meta.realPath, sha256: actualHash, pinned: true };
   } catch (err) {
     return {
       ok: false,
       binPath,
+      realPath: meta.realPath,
+      pinned: true,
       reason: err instanceof Error ? err.message : String(err),
     };
   }
+}
+
+/**
+ * Synchronous wrapper retained for deterministic unit tests and one-shot checks.
+ */
+export function verifyRustBinarySecurity(binPath = resolveRustBinPath()): BinaryVerificationResult {
+  const meta = checkBinaryMetadata(binPath);
+  if (!meta.ok) {
+    return { ok: false, binPath, pinned: false, reason: meta.reason };
+  }
+  const expectedHash = loadExpectedSha256();
+  if (!expectedHash) {
+    if (process.env.SILICON_HARNESS_ALLOW_UNPINNED === "1") {
+      return {
+        ok: true,
+        binPath,
+        realPath: meta.realPath,
+        pinned: false,
+        warning: "Rust binary running unpinned (SILICON_HARNESS_ALLOW_UNPINNED=1).",
+      };
+    }
+    return {
+      ok: false,
+      binPath,
+      realPath: meta.realPath,
+      pinned: false,
+      reason: "sha256_pin_required (run `npm run trust-rust` or set SILICON_HARNESS_SHA256)",
+    };
+  }
+  try {
+    const actualHash = computeSha256Sync(meta.realPath, meta.cacheKey);
+    if (actualHash !== expectedHash) {
+      return {
+        ok: false,
+        binPath,
+        realPath: meta.realPath,
+        sha256: actualHash,
+        pinned: true,
+        reason: `sha256_mismatch (expected ${expectedHash.slice(0, 12)}…, got ${actualHash.slice(0, 12)}…)`,
+      };
+    }
+    return { ok: true, binPath, realPath: meta.realPath, sha256: actualHash, pinned: true };
+  } catch (err) {
+    return {
+      ok: false,
+      binPath,
+      realPath: meta.realPath,
+      pinned: true,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function hasRustEngineAsync(): Promise<boolean> {
+  return (await verifyRustBinarySecurityAsync()).ok;
 }
 
 export function hasRustEngine(): boolean {
@@ -99,8 +284,10 @@ interface PendingDaemonCall {
 }
 
 /**
- * Persistent singleton client for `silicon-harness --daemon` (Tokio multi-threaded `kqueue` event loop).
- * Performs binary security check + one-time `ping` protocol v2 handshake on boot.
+ * Persistent singleton client for `silicon-harness --daemon` (Tokio multi-threaded `kqueue`/`epoll` event loop).
+ * - Async streaming SHA-256 verification on boot (fail-closed)
+ * - Strict protocol v2 + version handshake (`EXPECTED_HARNESS_VERSION`)
+ * - Sends `op: "cancel"` on request timeout and auto-recycles daemon on framing overflow or repeated timeouts
  */
 class RustDaemonClient {
   private proc: ChildProcessWithoutNullStreams | null = null;
@@ -111,26 +298,28 @@ class RustDaemonClient {
   private handshakePromise: Promise<boolean> | null = null;
   private protocolVerified = false;
   private lastWarning: string | null = null;
+  private consecutiveTimeouts = 0;
 
   get warning(): string | null {
     return this.lastWarning;
   }
 
-  private ensureStarted(): ChildProcessWithoutNullStreams | null {
-    const check = verifyRustBinarySecurity();
+  private async ensureStarted(): Promise<ChildProcessWithoutNullStreams | null> {
+    const check = await verifyRustBinarySecurityAsync();
     if (!check.ok) {
       if (check.reason && check.reason !== "binary_not_found") {
         this.lastWarning = `Rust engine rejected (${check.reason}); using TypeScript fallback.`;
       }
       return null;
     }
-    this.lastWarning = null;
+    this.lastWarning = check.warning ?? null;
+    const launchPath = check.realPath ?? check.binPath;
 
     if (
       this.proc &&
       !this.proc.killed &&
       this.proc.exitCode === null &&
-      this.procBinPath === check.binPath
+      this.procBinPath === launchPath
     ) {
       return this.proc;
     }
@@ -139,28 +328,11 @@ class RustDaemonClient {
       this.shutdown();
     }
 
-    const child = spawn(check.binPath, ["--daemon"], {
+    const child = spawn(launchPath, ["--daemon"], {
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env, SILICON_HARNESS_HOME: getStateRoot() },
     });
     child.unref();
-
-    child.stdout.on("data", (chunk: Buffer) => {
-      this.lineBuf += chunk.toString("utf8");
-      if (this.lineBuf.length > MAX_OUTPUT_BYTES) {
-        this.lineBuf = "";
-        return;
-      }
-      let nlIdx = this.lineBuf.indexOf("\n");
-      while (nlIdx !== -1) {
-        const line = this.lineBuf.slice(0, nlIdx).trim();
-        this.lineBuf = this.lineBuf.slice(nlIdx + 1);
-        if (line) {
-          this.handleLine(line);
-        }
-        nlIdx = this.lineBuf.indexOf("\n");
-      }
-    });
 
     const failAll = (reason: string) => {
       for (const [id, entry] of this.pending.entries()) {
@@ -177,12 +349,32 @@ class RustDaemonClient {
       }
     };
 
+    child.stdout.on("data", (chunk: Buffer) => {
+      this.lineBuf += chunk.toString("utf8");
+      if (this.lineBuf.length > MAX_OUTPUT_BYTES) {
+        this.lastWarning = "Rust daemon stdout exceeded 8 MiB framing limit — recycling daemon.";
+        failAll("daemon framing overflow");
+        this.shutdown();
+        return;
+      }
+      let nlIdx = this.lineBuf.indexOf("\n");
+      while (nlIdx !== -1) {
+        const line = this.lineBuf.slice(0, nlIdx).trim();
+        this.lineBuf = this.lineBuf.slice(nlIdx + 1);
+        if (line) {
+          this.handleLine(line);
+        }
+        nlIdx = this.lineBuf.indexOf("\n");
+      }
+    });
+
     child.on("error", (err) => failAll(`daemon error: ${err.message}`));
     child.on("close", (code) => failAll(`daemon exited (${code ?? "signal"})`));
     this.proc = child;
-    this.procBinPath = check.binPath;
+    this.procBinPath = launchPath;
     this.protocolVerified = false;
     this.handshakePromise = null;
+    this.consecutiveTimeouts = 0;
     return child;
   }
 
@@ -199,6 +391,7 @@ class RustDaemonClient {
       if (!entry) return;
       this.pending.delete(msg.id);
       clearTimeout(entry.timer);
+      this.consecutiveTimeouts = 0;
       if (msg.ok) {
         entry.resolve(msg.result);
       } else {
@@ -206,6 +399,15 @@ class RustDaemonClient {
       }
     } catch {
       // Ignore malformed line
+    }
+  }
+
+  private sendCancel(child: ChildProcessWithoutNullStreams, targetId: string): void {
+    try {
+      const cancelId = `cancel-${this.nextId++}`;
+      child.stdin.write(`${JSON.stringify({ id: cancelId, op: "cancel", target_id: targetId })}\n`);
+    } catch {
+      // Ignore write errors on dying pipe
     }
   }
 
@@ -218,6 +420,12 @@ class RustDaemonClient {
     return new Promise<T | null>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        this.consecutiveTimeouts++;
+        this.sendCancel(child, id);
+        if (this.consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS) {
+          this.lastWarning = "Rust daemon timed out repeatedly — recycling daemon cleanly.";
+          this.shutdown();
+        }
         resolve(null);
       }, timeoutMs);
 
@@ -246,11 +454,15 @@ class RustDaemonClient {
           { op: "ping" },
           5_000,
         );
-        if (res && res.protocol === EXPECTED_DAEMON_PROTOCOL) {
+        if (
+          res &&
+          res.protocol === EXPECTED_DAEMON_PROTOCOL &&
+          res.version === EXPECTED_HARNESS_VERSION
+        ) {
           this.protocolVerified = true;
           return true;
         }
-        this.lastWarning = `Rust daemon protocol mismatch (expected v${EXPECTED_DAEMON_PROTOCOL}, got ${res?.protocol ?? "none"}); falling back to TS.`;
+        this.lastWarning = `Rust daemon mismatch (expected v${EXPECTED_HARNESS_VERSION} proto ${EXPECTED_DAEMON_PROTOCOL}, got v${res?.version ?? "none"} proto ${res?.protocol ?? "none"}); falling back to TS.`;
         this.shutdown();
         return false;
       })();
@@ -262,7 +474,7 @@ class RustDaemonClient {
     payload: Record<string, unknown>,
     timeoutMs?: number,
   ): Promise<T | null> {
-    const child = this.ensureStarted();
+    const child = await this.ensureStarted();
     if (!child) return null;
 
     if (payload.op !== "ping") {
@@ -277,16 +489,23 @@ class RustDaemonClient {
 
   shutdown(): void {
     if (this.proc) {
+      const p = this.proc;
+      this.proc = null;
+      this.procBinPath = "";
+      this.lineBuf = "";
+      this.protocolVerified = false;
+      this.handshakePromise = null;
+      for (const [id, entry] of this.pending.entries()) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error("daemon shutdown"));
+        this.pending.delete(id);
+      }
       try {
-        this.proc.stdin.end();
-        this.proc.kill("SIGTERM");
+        p.stdin.end();
+        p.kill("SIGTERM");
       } catch {
         // Ignore
       }
-      this.proc = null;
-      this.procBinPath = "";
-      this.protocolVerified = false;
-      this.handshakePromise = null;
     }
   }
 }
@@ -308,38 +527,17 @@ export function shutdownRustDaemon(): void {
   daemonSingleton.shutdown();
 }
 
-export function callRustRpcSync<T = Record<string, unknown>>(
-  payload: Record<string, unknown>,
-  timeoutMs?: number,
-): T | null {
-  const check = verifyRustBinarySecurity();
-  if (!check.ok) return null;
-  const effectiveTimeout =
-    timeoutMs ?? (payload.op === "tool_exec" ? EXEC_RPC_TIMEOUT_MS : DEFAULT_RPC_TIMEOUT_MS);
-  try {
-    const out = execFileSync(check.binPath, ["--harness-rpc"], {
-      input: JSON.stringify(payload),
-      encoding: "utf8",
-      env: { ...process.env, SILICON_HARNESS_HOME: getStateRoot() },
-      timeout: effectiveTimeout,
-      maxBuffer: MAX_OUTPUT_BYTES,
-    });
-    return JSON.parse(out.trim()) as T;
-  } catch {
-    return null;
-  }
-}
-
-export function callRustCompactAsync<T>(
+export async function callRustCompactAsync<T>(
   payload: Record<string, unknown>,
   timeoutMs = 30_000,
 ): Promise<T> {
-  const check = verifyRustBinarySecurity();
+  const check = await verifyRustBinarySecurityAsync();
   if (!check.ok) {
-    return Promise.reject(new Error(`Rust binary check failed: ${check.reason ?? "unavailable"}`));
+    throw new Error(`Rust binary check failed: ${check.reason ?? "unavailable"}`);
   }
+  const launchPath = check.realPath ?? check.binPath;
   return new Promise((resolve, reject) => {
-    const child = spawn(check.binPath, ["--compact-stdin"], {
+    const child = spawn(launchPath, ["--compact-stdin"], {
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env, SILICON_HARNESS_HOME: getStateRoot() },
     });
@@ -393,7 +591,7 @@ export function callRustCompactAsync<T>(
 }
 
 /**
- * Crash-safe atomic write with `fsyncSync` + rename so concurrent chats never see partial files.
+ * Crash-safe atomic write with `fsyncSync` + rename + best-effort parent directory fsync.
  */
 export function writeFileAtomic(targetPath: string, content: string): void {
   const dir = path.dirname(targetPath);
@@ -410,4 +608,16 @@ export function writeFileAtomic(targetPath: string, content: string): void {
     fs.closeSync(fd);
   }
   fs.renameSync(tmpPath, targetPath);
+  if (isPosix()) {
+    try {
+      const dirFd = fs.openSync(dir, "r");
+      try {
+        fs.fsyncSync(dirFd);
+      } finally {
+        fs.closeSync(dirFd);
+      }
+    } catch {
+      // Best-effort directory sync
+    }
+  }
 }
