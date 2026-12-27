@@ -67,6 +67,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSWorkspace.didLaunchApplicationNotification,
             object: nil
         )
+        wsCenter.addObserver(
+            self,
+            selector: #selector(handleWorkspaceAppActivated(_:)),
+            name: NSWorkspace.didActivateApplicationNotification,
+            object: nil
+        )
+
+        // Sync initial active host app (Bionic vs LM Studio)
+        if let front = NSWorkspace.shared.frontmostApplication,
+           let host = hostKind(for: front) {
+            model.setActiveHostApp(host)
+        } else if isHostRunning("ai.elementlabs.bionic") && !isHostRunning("ai.elementlabs.lmstudio") {
+            model.setActiveHostApp(.bionic)
+        }
 
         model.$isPetDetached
             .receive(on: DispatchQueue.main)
@@ -117,7 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(autoSendMenuItem)
         menu.addItem(withTitle: "Reset Position", action: #selector(resetPositions), keyEquivalent: "")
         followLmStudioMenuItem = NSMenuItem(
-            title: "Follow LM Studio (Auto-Quit)",
+            title: "Follow LM Studio & Bionic (Auto-Quit)",
             action: #selector(toggleFollowLmStudio),
             keyEquivalent: ""
         )
@@ -301,23 +315,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         followLmStudioMenuItem?.state = followLmStudio ? .on : .off
     }
 
-    private func isLmStudioApp(_ app: NSRunningApplication?) -> Bool {
-        guard let app else { return false }
-        if app.bundleIdentifier == "ai.elementlabs.lmstudio" { return true }
-        return app.localizedName == "LM Studio"
+    private func hostKind(for app: NSRunningApplication?) -> HostApp? {
+        guard let app else { return nil }
+        if app.bundleIdentifier == "ai.elementlabs.bionic" || app.localizedName == "Bionic" {
+            return .bionic
+        }
+        if app.bundleIdentifier == "ai.elementlabs.lmstudio" || app.localizedName == "LM Studio" {
+            return .lmstudio
+        }
+        return nil
+    }
+
+    private func isHostRunning(_ bundleId: String) -> Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).isEmpty
     }
 
     @objc private func handleWorkspaceAppTerminated(_ note: Notification) {
         let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-        guard followLmStudio, isLmStudioApp(app) else { return }
-        NSApp.terminate(nil)
+        guard followLmStudio, hostKind(for: app) != nil else { return }
+        // Only auto-quit when NEITHER LM Studio NOR Bionic remains running
+        let lmsAlive = isHostRunning("ai.elementlabs.lmstudio")
+        let bionicAlive = isHostRunning("ai.elementlabs.bionic")
+        if !lmsAlive && !bionicAlive {
+            NSApp.terminate(nil)
+        } else if bionicAlive {
+            model.setActiveHostApp(.bionic)
+        } else if lmsAlive {
+            model.setActiveHostApp(.lmstudio)
+        }
     }
 
     @objc private func handleWorkspaceAppLaunched(_ note: Notification) {
         let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-        guard isLmStudioApp(app) else { return }
+        guard let host = hostKind(for: app) else { return }
+        model.setActiveHostApp(host)
         model.refreshLoadedModelContext(force: true)
-        model.refreshActiveLmsConversation(force: true, preferSelectedConfig: true)
+        if host == .lmstudio {
+            model.refreshActiveLmsConversation(force: true, preferSelectedConfig: true)
+        } else {
+            model.refreshBionicTelemetry()
+        }
+    }
+
+    @objc private func handleWorkspaceAppActivated(_ note: Notification) {
+        let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        guard let host = hostKind(for: app) else { return }
+        model.setActiveHostApp(host)
     }
 
     @objc private func quitApp() {

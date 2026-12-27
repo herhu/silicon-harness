@@ -247,6 +247,22 @@ struct NotchIslandView: View {
                             .padding(.vertical, 2)
                             .background(model.modeAccentColor.opacity(0.16))
                             .clipShape(Capsule())
+
+                        Text(model.activeHost.rawValue)
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundColor(
+                                model.activeHost == .bionic
+                                    ? Color(red: 0.35, green: 0.86, blue: 0.96)
+                                    : .white.opacity(0.62)
+                            )
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(
+                                model.activeHost == .bionic
+                                    ? Color(red: 0.35, green: 0.86, blue: 0.96).opacity(0.15)
+                                    : Color.white.opacity(0.08)
+                            )
+                            .clipShape(Capsule())
                     }
                     Text(model.displaySubtitle)
                         .font(.system(size: 10.5))

@@ -116,9 +116,15 @@ private struct ParsedLmsChatMeta: Sendable {
     let userPrompts: Int
 }
 
+enum HostApp: String {
+    case lmstudio = "LMS"
+    case bionic = "BIONIC"
+}
+
 @MainActor
 final class HudModel: ObservableObject {
     @Published var snapshot: LiveHudSnapshot = LiveHudSnapshot()
+    @Published var activeHost: HostApp = .lmstudio
     @Published var isExpanded: Bool = false
     @Published var isPetDetached: Bool = false
     @Published var toastMessage: String? = nil
@@ -148,6 +154,9 @@ final class HudModel: ObservableObject {
     private let lmsConvDirURL: URL
     private let lmsInternalDirURL: URL
     private let lmsConvConfigURL: URL
+    private let bionicDirURL: URL
+    private let bionicServerLogsURL: URL
+    private let bionicSessionsDbURL: URL
     private var dirFd: Int32 = -1
     private var dirSource: DispatchSourceFileSystemObject?
     private var lmsDirFd: Int32 = -1
@@ -183,6 +192,10 @@ final class HudModel: ObservableObject {
         lmsInternalDirURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".lmstudio/.internal", isDirectory: true)
         lmsConvConfigURL = lmsInternalDirURL.appendingPathComponent("conversation-config.json")
+        bionicDirURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".lmstudio/apps/bionic", isDirectory: true)
+        bionicServerLogsURL = bionicDirURL.appendingPathComponent("server-logs", isDirectory: true)
+        bionicSessionsDbURL = bionicDirURL.appendingPathComponent(".internal/ng-sessions.sqlite")
 
         try? FileManager.default.createDirectory(at: stateDirURL, withIntermediateDirectories: true)
         loadSessionCacheFromDisk()
@@ -652,11 +665,179 @@ final class HudModel: ObservableObject {
                     self.snapshot = decayed
                 }
                 self.refreshLoadedModelContext(force: false)
-                self.refreshActiveLmsConversation(force: false, preferSelectedConfig: false)
+                if self.activeHost == .bionic {
+                    self.refreshBionicTelemetry()
+                } else {
+                    self.refreshActiveLmsConversation(force: false, preferSelectedConfig: false)
+                }
                 self.syncVerb(force: false)
                 self.updateElapsedLabel()
             }
         }
+    }
+
+    func setActiveHostApp(_ host: HostApp) {
+        guard activeHost != host else { return }
+        activeHost = host
+        if host == .bionic {
+            refreshBionicTelemetry()
+        } else {
+            refreshActiveLmsConversation(force: true, preferSelectedConfig: true)
+        }
+    }
+
+    func refreshBionicTelemetry() {
+        let logsRoot = bionicServerLogsURL
+        let dbURL = bionicSessionsDbURL
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let fm = FileManager.default
+            var sessionName = "Bionic Session"
+            var sessionUpdatedMs: Double = 0
+
+            // 1. Read-only metadata query on Bionic's ng-sessions.sqlite (1s safety via sqlite3 CLI)
+            if fm.fileExists(atPath: dbURL.path) {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+                proc.arguments = [
+                    "-readonly",
+                    "-separator", "\t",
+                    dbURL.path,
+                    "SELECT COALESCE(NULLIF(session_name, ''), 'Bionic Session'), updated_timestamp FROM sessions WHERE is_transient = 0 ORDER BY updated_timestamp DESC LIMIT 1;",
+                ]
+                let pipe = Pipe()
+                proc.standardOutput = pipe
+                proc.standardError = FileHandle.nullDevice
+                if (try? proc.run()) != nil {
+                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                    proc.waitUntilExit()
+                    if proc.terminationStatus == 0,
+                       let line = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !line.isEmpty {
+                        let parts = line.split(separator: "\t", maxSplits: 1)
+                        if let first = parts.first, !first.isEmpty {
+                            sessionName = String(first)
+                        }
+                        if parts.count == 2, let ts = Double(parts[1]) {
+                            sessionUpdatedMs = ts > 1_000_000_000_000 ? ts : ts * 1000.0
+                        }
+                    }
+                }
+            }
+
+            // 2. Parse tail (last 16 KB) of today's newest Bionic llama.cpp server log
+            let fmt = DateFormatter()
+            fmt.dateFormat = "yyyy-MM"
+            let dayFmt = DateFormatter()
+            dayFmt.dateFormat = "yyyy-MM-dd"
+            let now = Date()
+            let monthDir = logsRoot.appendingPathComponent(fmt.string(from: now), isDirectory: true)
+            let prefix = "\(dayFmt.string(from: now))."
+            var latestLog: URL?
+            var latestMtime = Date.distantPast
+            if let urls = try? fm.contentsOfDirectory(
+                at: monthDir,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                for url in urls where url.lastPathComponent.hasPrefix(prefix) && url.pathExtension == "log" {
+                    let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    if mtime > latestMtime {
+                        latestMtime = mtime
+                        latestLog = url
+                    }
+                }
+            }
+
+            var parsedState: String?
+            var parsedProgress: Double?
+            var parsedKvPct: Double?
+            var parsedTps: Double?
+            var parsedTokens: Int?
+            let logAgeSec = Date().timeIntervalSince(latestMtime)
+
+            if let logURL = latestLog,
+               let handle = try? FileHandle(forReadingFrom: logURL) {
+                defer { try? handle.close() }
+                let size = (try? handle.seekToEnd()) ?? 0
+                let readLen = min(size, 16_384)
+                if readLen > 0 {
+                    try? handle.seek(toOffset: size - readLen)
+                    if let tailData = try? handle.read(upToCount: Int(readLen)),
+                       let tail = String(data: tailData, encoding: .utf8) {
+                        if let m = Self.lastMatch(#"f_keep\s*=\s*([0-9.]+)"#, in: tail), let v = Double(m) {
+                            parsedKvPct = min(100.0, max(0.0, v * 100.0))
+                        }
+                        if let m = Self.lastMatch(#"tg\s*=\s*([0-9.]+)\s*t/s"#, in: tail), let v = Double(m) {
+                            parsedTps = v
+                        }
+                        if let m = Self.lastMatch(#"stop processing:\s*n_tokens\s*=\s*(\d+)"#, in: tail), let n = Int(m) {
+                            parsedTokens = n
+                        }
+                        if logAgeSec <= 4.0 {
+                            let lines = tail.split(separator: "\n")
+                            for l in lines.reversed() {
+                                if l.contains("prompt processing"), l.contains("progress =") {
+                                    if let pStr = Self.lastMatch(#"progress\s*=\s*([0-9.]+)"#, in: String(l)),
+                                       let p = Double(pStr), p < 1.0 {
+                                        parsedState = "prefilling"
+                                        parsedProgress = p
+                                    }
+                                    break
+                                } else if l.contains("n_gen =") {
+                                    parsedState = "generating"
+                                    break
+                                } else if l.contains("stop processing:") {
+                                    parsedState = "idle"
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Task { @MainActor in
+                guard let self, self.activeHost == .bionic else { return }
+                let nowMs = Date().timeIntervalSince1970 * 1000.0
+                let hudAgeSec = self.snapshot.updatedAtMs > 0 ? (nowMs - self.snapshot.updatedAtMs) / 1000.0 : .infinity
+                let hudToolActive = self.snapshot.state == "tool" && hudAgeSec < 20.0
+                var next = self.snapshot
+                next.workspaceName = sessionName
+                if sessionUpdatedMs > 0 {
+                    next.sessionStartedAtMs = sessionUpdatedMs
+                }
+                if let kv = parsedKvPct { next.kvKeepPct = kv }
+                if let tps = parsedTps { next.tokensPerSec = tps }
+                if let tok = parsedTokens, tok > 0 {
+                    next.contextTokens = tok
+                    let ctxLen = self.loadedContextLength > 0 ? self.loadedContextLength : max(1, next.contextLength)
+                    next.contextLength = ctxLen
+                    next.contextPct = min(100.0, (Double(tok) / Double(ctxLen)) * 100.0)
+                }
+                if !hudToolActive, let st = parsedState {
+                    next.state = st
+                    next.prefillProgress = parsedProgress
+                    next.statusLine = st == "prefilling"
+                        ? "Bionic · Prefilling \(Int(round((parsedProgress ?? 0) * 100)))%"
+                        : st == "generating"
+                            ? "Bionic · Generating"
+                            : "Bionic · Ready"
+                } else if !hudToolActive && hudAgeSec > 10.0 {
+                    next.statusLine = "Bionic · Ready"
+                }
+                self.snapshot = next
+            }
+        }
+    }
+
+    nonisolated private static func lastMatch(_ pattern: String, in text: String) -> String? {
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = re.matches(in: text, range: range).last,
+              match.numberOfRanges >= 2,
+              let r = Range(match.range(at: 1), in: text)
+        else { return nil }
+        return String(text[r])
     }
 
     private func updateElapsedLabel() {
@@ -803,12 +984,14 @@ final class HudModel: ObservableObject {
             return
         }
 
-        let lmApp = NSRunningApplication
-            .runningApplications(withBundleIdentifier: "ai.elementlabs.lmstudio")
-            .first ?? NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == "LM Studio" })
+        let targetBundle = activeHost == .bionic ? "ai.elementlabs.bionic" : "ai.elementlabs.lmstudio"
+        let targetName = activeHost == .bionic ? "Bionic" : "LM Studio"
+        let targetApp = NSRunningApplication
+            .runningApplications(withBundleIdentifier: targetBundle)
+            .first ?? NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == targetName })
 
-        guard let app = lmApp else {
-            showToast("Copied \(command) (open LM Studio)")
+        guard let app = targetApp else {
+            showToast("Copied \(command) (open \(targetName))")
             return
         }
 
@@ -821,7 +1004,7 @@ final class HudModel: ObservableObject {
                 }
             }
         }
-        showToast(autoSubmit ? "Sent \(command) → LM Studio" : "Pasted \(command) → LM Studio")
+        showToast(autoSubmit ? "Sent \(command) → \(targetName)" : "Pasted \(command) → \(targetName)")
     }
 
     private static func postKey(virtualKey: CGKeyCode, flags: CGEventFlags) {

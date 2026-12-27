@@ -234,31 +234,65 @@ function getProjectSkillsDir(projectRoot: string): string {
   return path.join(path.resolve(projectRoot), ".silicon", "skills");
 }
 
+function parseSkillSummary(fullPath: string, slug: string): ProjectSkillSummary {
+  const raw = readBounded(fullPath, 2_048);
+  const nameMatch = raw.match(/^name:\s*(.+)$/m);
+  const descMatch = raw.match(/^description:\s*(.+)$/m);
+  return {
+    slug,
+    name: nameMatch ? nameMatch[1].trim() : slug,
+    description: descMatch ? descMatch[1].trim() : "",
+    filePath: fullPath,
+  };
+}
+
 export function listProjectSkills(projectRoot?: string): ProjectSkillSummary[] {
   if (!projectRoot?.trim()) return [];
-  const skillsDir = getProjectSkillsDir(projectRoot);
+  const resolvedRoot = path.resolve(projectRoot);
+  const out: ProjectSkillSummary[] = [];
+  const seenSlugs = new Set<string>();
+
+  // 1. Native Silicon Harness skills: .silicon/skills/<slug>.md
+  const siliconDir = getProjectSkillsDir(resolvedRoot);
   try {
-    if (!fs.existsSync(skillsDir)) return [];
-    return fs
-      .readdirSync(skillsDir)
-      .filter((f) => f.endsWith(".md") && !f.includes(".bak."))
-      .sort()
-      .map((f) => {
-        const full = path.join(skillsDir, f);
-        const raw = readBounded(full, 2_048);
-        const nameMatch = raw.match(/^name:\s*(.+)$/m);
-        const descMatch = raw.match(/^description:\s*(.+)$/m);
+    if (fs.existsSync(siliconDir)) {
+      for (const f of fs.readdirSync(siliconDir).sort()) {
+        if (!f.endsWith(".md") || f.includes(".bak.")) continue;
         const slug = f.replace(/\.md$/, "");
-        return {
-          slug,
-          name: nameMatch ? nameMatch[1].trim() : slug,
-          description: descMatch ? descMatch[1].trim() : "",
-          filePath: full,
-        };
-      });
+        if (seenSlugs.has(slug)) continue;
+        seenSlugs.add(slug);
+        out.push(parseSkillSummary(path.join(siliconDir, f), slug));
+      }
+    }
   } catch {
-    return [];
+    // Ignore unreadable dir
   }
+
+  // 2. Universal Agent Skills (Bionic / Claude Code / Codex): .agents/skills/<slug>/SKILL.md or <slug>.md
+  const agentsDir = path.join(resolvedRoot, ".agents", "skills");
+  try {
+    if (fs.existsSync(agentsDir)) {
+      for (const entry of fs.readdirSync(agentsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (entry.isDirectory()) {
+          const skillMd = path.join(agentsDir, entry.name, "SKILL.md");
+          if (!fs.existsSync(skillMd)) continue;
+          const slug = entry.name;
+          if (seenSlugs.has(slug)) continue;
+          seenSlugs.add(slug);
+          out.push(parseSkillSummary(skillMd, slug));
+        } else if (entry.isFile() && entry.name.endsWith(".md") && !entry.name.includes(".bak.")) {
+          const slug = entry.name.replace(/\.md$/, "");
+          if (seenSlugs.has(slug)) continue;
+          seenSlugs.add(slug);
+          out.push(parseSkillSummary(path.join(agentsDir, entry.name), slug));
+        }
+      }
+    }
+  } catch {
+    // Ignore unreadable dir
+  }
+
+  return out;
 }
 
 export function readProjectSkill(
@@ -269,17 +303,24 @@ export function readProjectSkill(
     return { ok: false, error: "No project root bound." };
   }
   const slug = slugifyName(name);
-  const target = path.join(getProjectSkillsDir(projectRoot), `${slug}.md`);
-  const check = assertPathInSandbox(target, projectRoot);
-  if (!check.ok || !fs.existsSync(check.resolved)) {
-    return { ok: false, error: `Project skill '${name}' not found.` };
+  const resolvedRoot = path.resolve(projectRoot);
+  const candidates = [
+    path.join(getProjectSkillsDir(resolvedRoot), `${slug}.md`),
+    path.join(resolvedRoot, ".agents", "skills", slug, "SKILL.md"),
+    path.join(resolvedRoot, ".agents", "skills", `${slug}.md`),
+  ];
+  for (const target of candidates) {
+    const check = assertPathInSandbox(target, resolvedRoot);
+    if (check.ok && fs.existsSync(check.resolved)) {
+      return {
+        ok: true,
+        slug,
+        body: readBounded(check.resolved, MAX_SKILL_BYTES),
+        scope: "project",
+      };
+    }
   }
-  return {
-    ok: true,
-    slug,
-    body: readBounded(check.resolved, MAX_SKILL_BYTES),
-    scope: "project",
-  };
+  return { ok: false, error: `Project skill '${name}' not found.` };
 }
 
 export function findProjectAgentsFile(projectRoot?: string): string | undefined {

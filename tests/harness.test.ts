@@ -48,8 +48,10 @@ import {
   bindProject,
   clearBoundProject,
   injectProjectContext,
+  listProjectSkills,
   listRegisteredProjects,
   loadBoundProject,
+  readProjectSkill,
 } from "../src/project";
 import { redactSecrets } from "../src/redact";
 import {
@@ -836,5 +838,27 @@ describe("/project sandboxed coding workspace, write confinement, project skills
     );
     assert.equal(forcedFast.phase, "fast_exec");
     assert.equal(forcedFast.thinkingCap, 384);
+  });
+
+  it("discovers universal Bionic/Agent Skills in .agents/skills/<name>/SKILL.md", () => {
+    const projRoot = path.join(TEST_HOME, "bionic-skills-demo");
+    const skillDir = path.join(projRoot, ".agents", "skills", "silicon-helper");
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, "SKILL.md"),
+      "---\nname: silicon-helper\ndescription: Shared Bionic agent skill\n---\n\nUse sh_memory_recall first.\n",
+      "utf8",
+    );
+
+    const skills = listProjectSkills(projRoot);
+    assert.equal(skills.length, 1);
+    assert.equal(skills[0].slug, "silicon-helper");
+    assert.equal(skills[0].description, "Shared Bionic agent skill");
+
+    const loaded = readProjectSkill("silicon-helper", projRoot);
+    assert.equal(loaded.ok, true);
+    if (loaded.ok) {
+      assert.ok(loaded.body.includes("sh_memory_recall"));
+    }
   });
 });
