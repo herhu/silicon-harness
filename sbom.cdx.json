@@ -1,14 +1,14 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:baee55a7-06a8-4440-84e9-80c2b4556bd3",
+  "serialNumber": "urn:uuid:b5bdefe3-e32d-41bb-951b-ac5576f9f27c",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-27T16:19:29.850Z",
+    "timestamp": "2026-12-27T16:43:32.517Z",
     "component": {
       "type": "application",
       "name": "lms-plugin-silicon-harness",
-      "version": "3.0.1",
+      "version": "3.1.0",
       "licenses": [
         {
           "license": {
@@ -226,8 +226,8 @@
     {
       "type": "application",
       "name": "herhu/harness-compact",
-      "version": "3.0.0",
-      "purl": "pkg:github/herhu/harness-compact@b54cc932f9d81befbbdefb0880a74c5670863e0c",
+      "version": "3.1.0",
+      "purl": "pkg:github/herhu/harness-compact@3095f7b4b403a8eaf6fb1f1e1ff61abe6d9160e4",
       "properties": [
         {
           "name": "protocolVersion",
@@ -235,7 +235,7 @@
         },
         {
           "name": "pinnedCommit",
-          "value": "b54cc932f9d81befbbdefb0880a74c5670863e0c"
+          "value": "3095f7b4b403a8eaf6fb1f1e1ff61abe6d9160e4"
         }
       ]
     }

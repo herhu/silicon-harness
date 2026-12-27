@@ -5,6 +5,7 @@ import type { Tool } from "@lmstudio/sdk";
 import {
   type SchemaPinnedEntry,
   classifyToolCapabilities,
+  isNativeAuditedTool,
   matchesSchemaPin,
   parseSchemaPinnedAllowlist,
 } from "./capabilities";
@@ -53,11 +54,33 @@ const READONLY_TOOL_RE =
   /(?:^|[_.\-/])(read|get|list|ls|find|search|grep|glob|job|skill|inspect|view|show|cat|stat|info|status|describe|analyze|disassemble|decompile|xref|xrefs|strings|symbols|functions|sections|headers|check|verify|diff|log|logs|decode|count|tree|outline|schema|version|help|dump|peek|ps)(?:$|[_.\-/])/i;
 
 /**
- * Blocks BOTH dotless protocol-relative (`//localhost/admin`) AND any-scheme URLs with or without `//`
- * (`urn:x`, `custom:payload`, `http://...`) under ANY argument key after fixpoint decoding.
+ * Blocks ANY-length RFC 3986 URI scheme (1..infinity chars, with or without `//`,
+ * including embedded after `=`, `,`, `;`, quotes, brackets, whitespace, or start)
+ * AND protocol-relative hosts including dotless (`//localhost`, `x=//localhost`).
  */
 const EXTERNAL_URL_RE =
-  /(?:(?:^|[\s'"(\[<])\/\/[^\s/]+|(?:\b[a-z][a-z0-9+.-]{1,15}:\/\/)|(?:(?:^|[\s'"(\[<])[a-z][a-z0-9+.-]{1,15}:[^\s]+))/i;
+  /(?:(?:^|[\s'"(\[{=,;:])\/\/[^\s/]+|(?:^|[\s'"(\[{=,;])[a-z][a-z0-9+.-]*:(?:\/\/|[^\s'"<>\\]+))/i;
+
+const URL_EVASION_CHARS_RE =
+  /[\x00-\x1F\x7F\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+
+function stripUrlEvasionChars(input: string): string {
+  return input.replace(URL_EVASION_CHARS_RE, "");
+}
+
+function containsExternalUrl(raw: string, decoded: string): boolean {
+  if (EXTERNAL_URL_RE.test(raw) || EXTERNAL_URL_RE.test(decoded)) {
+    return true;
+  }
+  const strippedRaw = stripUrlEvasionChars(raw);
+  const strippedDec = decodeFixpoint(stripUrlEvasionChars(decoded));
+  const strippedDec2 = stripUrlEvasionChars(strippedDec);
+  return (
+    EXTERNAL_URL_RE.test(strippedRaw) ||
+    EXTERNAL_URL_RE.test(strippedDec) ||
+    EXTERNAL_URL_RE.test(strippedDec2)
+  );
+}
 
 const SENSITIVE_PATH_RE =
   /(?:^|[/\\])(\.env(?:\.[^/\\]+)?|\.ssh(?:[/\\]|$)|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|\.aws(?:[/\\]|$)|\.kube[/\\]config|\.config[/\\]gcloud|\.docker[/\\]config\.json|\.lmstudio[/\\]credentials|\.git-credentials|\.pgpass|\.npmrc|\.netrc|\.pypirc|secrets?\.ya?ml|credentials\.json|keychain|[^/\\]+\.(?:pem|key|p12|pfx)|etc[/\\](?:shadow|passwd))(?:$|[/\\])/i;
@@ -202,7 +225,7 @@ export function filterReadOnlyTools(
 
   for (const t of tools) {
     const rawName = t.name ?? "";
-    if (PLAN_NATIVE_ALLOWLIST.has(rawName)) {
+    if (PLAN_NATIVE_ALLOWLIST.has(rawName) && isNativeAuditedTool(t)) {
       allowed.push(t);
       continue;
     }
@@ -252,7 +275,10 @@ export function evaluatePlanToolCallGuard(
   args: Record<string, unknown> | undefined,
   options?: PlanGuardOptions,
 ): PlanGuardVerdict {
-  const isNativeAllowed = PLAN_NATIVE_ALLOWLIST.has(toolName);
+  const registeredTool = options?.toolRegistry?.get(toolName);
+  const isNativeAllowed =
+    PLAN_NATIVE_ALLOWLIST.has(toolName) &&
+    (registeredTool === undefined || isNativeAuditedTool(registeredTool));
   let capability = "unknown";
 
   if (isNativeAllowed) {
@@ -264,7 +290,6 @@ export function evaluatePlanToolCallGuard(
           : "read_workspace";
   } else {
     const pinned = options?.pinnedExternalTools ?? [];
-    const registeredTool = options?.toolRegistry?.get(toolName);
     const schemaOk =
       registeredTool !== undefined &&
       isNameSafeIfPinned(toolName) &&
@@ -273,7 +298,7 @@ export function evaluatePlanToolCallGuard(
       return {
         allowed: false,
         capability: "unknown",
-        reason: `PLAN MODE: tool '${toolName}' is blocked (requires native capability or schema-hash pin '<name>@<sha256>').`,
+        reason: `PLAN MODE: tool '${toolName}' is blocked (requires authenticated native capability or schema-hash pin '<name>@<sha256>').`,
       };
     }
     capability = classifyToolCapabilities(registeredTool).capabilities.join(",");
@@ -336,7 +361,7 @@ export function evaluatePlanToolCallGuard(
       };
     }
 
-    if (EXTERNAL_URL_RE.test(val) || EXTERNAL_URL_RE.test(decoded)) {
+    if (containsExternalUrl(val, decoded)) {
       return {
         allowed: false,
         capability,

@@ -1,8 +1,8 @@
-# Silicon Harness v3.0.1 — Reproducible Held-Out & Security Benchmarks
+# Silicon Harness v3.1.0 — Reproducible Held-Out & Security Benchmarks
 
 Reproduce anytime with `npm run bench` (or `npm run bench:ci` in GitHub Actions).
 
-- **Generated:** 2026-12-27T16:19:29.581Z
+- **Generated:** 2026-12-27T16:43:44.488Z
 - **Environment:** Node v26.11.1 on `darwin/arm64` (10 CPUs)
 
 ---
@@ -13,8 +13,9 @@ Reproduce anytime with `npm run bench` (or `npm run bench:ci` in GitHub Actions)
 
 | Suite | Result |
 | :--- | :--- |
-| Adversarial cases denied (dotless `//localhost`, any-scheme no-`//`, 3x encoding, HTML entities, compound actions, missing `workspaceRoot`, symlinks, secrets) | **58/58** |
+| Adversarial cases denied (1..64+ char any-scheme, embedded `=`, intra-scheme control/zero-width, dotless `//localhost`, 3x encoding, HTML entities, compound actions, missing `workspaceRoot`, symlinks, secrets) | **66/66** |
 | Workspace-confined read-only calls allowed | **6/6** |
+| Authenticated native tools allowed (spoofed external `sh_read` denied) | **4/4** |
 
 ### 2. Independent Held-Out Loop Traces (`benchmarks/held_out_traces.json`)
 
@@ -23,11 +24,12 @@ Reproduce anytime with `npm run bench` (or `npm run bench:ci` in GitHub Actions)
 | Precision | **100%** (TP=5, FP=0) |
 | Recall | **100%** (FN=0, TN=5) |
 
-### 3. Held-Out Compaction & Needle Semantic Retention (Exact `cl100k_base` BPE Tokenizer)
+### 3. Held-Out Compaction & Needle Semantic Retention
 
 | Metric | Measured |
 | :--- | :--- |
-| Exact BPE tokens before → after | **45,844 → 5,584 tok (-87.8%)** |
+| Counting mode | `reference_bpe_non_native` (exactModelTokenizer=`false`; live LM Studio sessions use the loaded model's native `applyPromptTemplate` + `countTokens`) |
+| Identical full-set tokens before → after (incl. system + 7 tool schemas) | **46,440 → 6,198 tok (-86.7%)** |
 | TS fallback latency | **2 ms** |
 | Objective + tail needle retention | **Objective=YES · Needles=3/3** |
 | Exact non-double-counted message accounting | `pruned=36`, `summarized=0`, `dropped=0` |
@@ -36,11 +38,11 @@ Reproduce anytime with `npm run bench` (or `npm run bench:ci` in GitHub Actions)
 
 | Metric | Measured |
 | :--- | :--- |
-| Daemon RPC p50 (100 warm calls) | **0.13 ms** |
-| Daemon RPC p95 | **0.219 ms** |
-| Daemon RPC p99 | **0.925 ms** |
-| Measured sequential 5 × `sleep 0.20` | **1095.4 ms** |
-| Measured parallel 5 × `sleep 0.20` | **237.9 ms** (**4.6×** measured speedup) |
+| Daemon RPC p50 (100 warm calls) | **0.131 ms** |
+| Daemon RPC p95 | **0.216 ms** |
+| Daemon RPC p99 | **1.632 ms** |
+| Measured sequential 5 × `sleep 0.20` | **1086.1 ms** |
+| Measured parallel 5 × `sleep 0.20` | **221 ms** (**4.91×** measured speedup) |
 
 ---
 

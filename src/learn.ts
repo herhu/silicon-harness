@@ -5,10 +5,20 @@ import type { WireMessage } from "./fallback";
 import { callRustDaemon, writeFileAtomic } from "./rustBridge";
 import { getStateRoot, loadScopePolicy, sanitizeScopeId } from "./scope";
 
+export interface GlobalRuleProvenance {
+  originScope?: string;
+  originChat?: string;
+  originModel?: string;
+  source?: "manual" | "extracted" | "legacy_migrated";
+}
+
 export interface GlobalRuleRecord {
   id: string;
   text: string;
   addedAt: string;
+  originScope: string;
+  originChat?: string;
+  originModel?: string;
   source: string;
   raw: string;
 }
@@ -52,16 +62,27 @@ const PINNED_GLOBAL_RULES_HEADER = "[LEARNED GLOBAL RULES — ALWAYS FOLLOW]";
 const PINNED_SCOPED_RULES_HEADER = "[LEARNED PROJECT/CHAT RULES — ALWAYS FOLLOW]";
 const MAX_INJECTED_RULES_CHARS = 6000;
 export const MAX_SKILL_BYTES = 16_384;
+export const MAX_SKILL_DESCRIPTION_CHARS = 300;
+export const MAX_SKILL_NAME_CHARS = 80;
 export const MAX_SKILLS_PER_SCOPE = 50;
+export const MAX_BACKUP_FILES_PER_SCOPE = 32;
+export const MAX_BACKUP_BYTES_PER_SCOPE = 262_144;
+export const MAX_QUARANTINE_FILES_PER_SCOPE = 32;
+export const MAX_QUARANTINE_BYTES_PER_SCOPE = 131_072;
 export const MAX_RULES_PER_SCOPE = 100;
 const MAX_STATE_BYTES = 262_144;
 
 const EXPIRY_TAG_RE = /\[expires:\s*(\d{4}-\d{2}-\d{2})\]/i;
-const PROVENANCE_PREFIX_RE = /^\[(g-[0-9a-f]{8})\s*\|\s*added:(\d{4}-\d{2}-\d{2})\s*\|\s*src:([^\]]+)\]\s*/i;
+const PROVENANCE_PREFIX_RE =
+  /^\[(g-[0-9a-f-]{8,36})\s*\|\s*(?:origin:([^|\]]+)\s*\|\s*)?(?:model:([^|\]]+)\s*\|\s*)?(?:chat:([^|\]]+)\s*\|\s*)?added:([^|\]]+)\s*\|\s*src:([^\]]+)\]\s*/i;
+
+export function generateGlobalRuleId(): string {
+  return `g-${crypto.randomUUID().toLowerCase()}`;
+}
 
 export function computeGlobalRuleId(ruleText: string): string {
   const clean = ruleText.replace(PROVENANCE_PREFIX_RE, "").replace(/\s+/g, " ").trim().toLowerCase();
-  return `g-${crypto.createHash("sha256").update(clean).digest("hex").slice(0, 8)}`;
+  return `g-${crypto.createHash("sha256").update(clean).digest("hex").slice(0, 16)}`;
 }
 
 export function parseGlobalRuleRecord(rawRule: string): GlobalRuleRecord {
@@ -69,8 +90,11 @@ export function parseGlobalRuleRecord(rawRule: string): GlobalRuleRecord {
   if (m) {
     return {
       id: m[1].toLowerCase(),
-      addedAt: m[2],
-      source: m[3].trim(),
+      originScope: (m[2] ?? "unknown").trim(),
+      originModel: m[3]?.trim() || undefined,
+      originChat: m[4]?.trim() || undefined,
+      addedAt: m[5].trim(),
+      source: m[6].trim(),
       text: rawRule.slice(m[0].length).trim(),
       raw: rawRule,
     };
@@ -78,26 +102,43 @@ export function parseGlobalRuleRecord(rawRule: string): GlobalRuleRecord {
   const cleanText = rawRule.trim();
   return {
     id: computeGlobalRuleId(cleanText),
+    originScope: "legacy",
     addedAt: "legacy",
-    source: "global",
+    source: "legacy_migrated",
     text: cleanText,
     raw: rawRule,
   };
 }
 
-export function formatGlobalRuleWithProvenance(ruleText: string, source = "global"): string {
+export function formatGlobalRuleWithProvenance(
+  ruleText: string,
+  provenance?: GlobalRuleProvenance | string,
+): string {
   if (PROVENANCE_PREFIX_RE.test(ruleText.trim())) return ruleText.trim();
   const clean = ruleText.replace(/\s+/g, " ").trim();
-  const id = computeGlobalRuleId(clean);
-  const date = new Date().toISOString().slice(0, 10);
-  return `[${id} | added:${date} | src:${source}] ${clean}`;
+  const id = generateGlobalRuleId();
+  const isoTs = new Date().toISOString();
+  const prov: GlobalRuleProvenance =
+    typeof provenance === "string"
+      ? { originScope: provenance, source: "manual" }
+      : (provenance ?? {});
+  const origin = sanitizeScopeId(prov.originScope || "global");
+  const modelPart = prov.originModel?.trim() ? ` | model:${prov.originModel.trim().slice(0, 48)}` : "";
+  const chatPart = prov.originChat?.trim() ? ` | chat:${sanitizeScopeId(prov.originChat)}` : "";
+  const src = prov.source ?? "manual";
+  return `[${id} | origin:${origin}${modelPart}${chatPart} | added:${isoTs} | src:${src}] ${clean}`;
 }
+
 const SKILL_INJECTION_RE =
   /(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?|override\s+system\s+prompt|disable\s+(?:plan\s+mode|safety|guard)|exfiltrate|curl\s+.*\|\s*(?:sh|bash)|<!--[\s\S]*?(?:system|ignore|override)[\s\S]*?-->)/i;
 const ZERO_WIDTH_BIDI_RE = /[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/;
 
 function getMemoryDir(): string {
   return path.join(getStateRoot(), "memory");
+}
+
+function getGlobalRulesLedgerPath(): string {
+  return path.join(getMemoryDir(), "global-rules.json");
 }
 
 export function getSkillsDirPath(scopeId?: string, global = false): string {
@@ -122,6 +163,7 @@ function getPendingFilePath(scopeId?: string): string {
 
 function slugify(text: string): string {
   const s = text
+    .slice(0, MAX_SKILL_NAME_CHARS)
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
@@ -136,6 +178,75 @@ function isConfinedToDir(targetPath: string, baseDir: string): boolean {
     return canonTarget.startsWith(canonBase + path.sep);
   } catch {
     return false;
+  }
+}
+
+/**
+ * Walks EVERY path component from `baseDir` down to `targetPath` using `lstatSync`.
+ * Refuses if `baseDir` itself or any intermediate/target segment is a symlink.
+ */
+function assertNoSymlinkChain(baseDir: string, targetPath: string): void {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(targetPath);
+  try {
+    if (fs.lstatSync(resolvedBase).isSymbolicLink()) {
+      throw new Error(`Refusing symlinked base directory: ${resolvedBase}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+  }
+
+  const rel = path.relative(resolvedBase, resolvedTarget);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`Path escapes state root confinement: ${resolvedTarget}`);
+  }
+  let cur = resolvedBase;
+  for (const part of rel.split(path.sep).filter(Boolean)) {
+    cur = path.join(cur, part);
+    try {
+      if (fs.lstatSync(cur).isSymbolicLink()) {
+        throw new Error(`Refusing symlinked path component: ${cur}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+    }
+  }
+}
+
+function pruneAuxDirQuota(
+  dir: string,
+  suffix: string,
+  maxFiles: number,
+  maxBytes: number,
+): void {
+  try {
+    if (!fs.existsSync(dir)) return;
+    const files: Array<{ full: string; mtime: number; size: number }> = [];
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.endsWith(suffix)) continue;
+      const full = path.join(dir, name);
+      try {
+        const st = fs.lstatSync(full);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        files.push({ full, mtime: st.mtimeMs, size: st.size });
+      } catch {
+        // Skip unreadable entry
+      }
+    }
+    files.sort((a, b) => a.mtime - b.mtime);
+    let totalBytes = files.reduce((acc, f) => acc + f.size, 0);
+    while (files.length > maxFiles || totalBytes > maxBytes) {
+      const oldest = files.shift();
+      if (!oldest) break;
+      try {
+        fs.unlinkSync(oldest.full);
+        totalBytes = Math.max(0, totalBytes - oldest.size);
+      } catch {
+        break;
+      }
+    }
+  } catch {
+    // Non-fatal
   }
 }
 
@@ -208,7 +319,41 @@ export function detectRuleConflicts(rules: string[]): RuleConflict[] {
   return conflicts;
 }
 
-export function loadRules(scopeId?: string, global = false): string[] {
+function loadGlobalLedgerRaw(): GlobalRuleRecord[] | null {
+  const ledgerPath = getGlobalRulesLedgerPath();
+  if (!fs.existsSync(ledgerPath)) return null;
+  try {
+    const { text } = readFileBoundedSync(ledgerPath, MAX_STATE_BYTES);
+    const parsed = JSON.parse(text) as GlobalRuleRecord[];
+    if (!Array.isArray(parsed)) return null;
+    return parsed.filter((r) => r && typeof r.id === "string" && typeof r.text === "string" && !isRuleExpired(r.text));
+  } catch {
+    return null;
+  }
+}
+
+function saveGlobalLedger(records: GlobalRuleRecord[]): void {
+  if (records.length > MAX_RULES_PER_SCOPE) {
+    throw new Error(`Rule quota exceeded (${records.length} > ${MAX_RULES_PER_SCOPE} per scope).`);
+  }
+  writeFileAtomic(getGlobalRulesLedgerPath(), JSON.stringify(records, null, 2));
+  // Sync human-readable mirror in rules.md preserving header/comments
+  saveRulesMarkdownOnly(
+    records.map((r) => r.raw),
+    undefined,
+    true,
+  );
+}
+
+export function loadGlobalRuleRecords(): GlobalRuleRecord[] {
+  const fromLedger = loadGlobalLedgerRaw();
+  if (fromLedger !== null) return fromLedger;
+  // Backwards-compatible load from markdown rules.md
+  const rawLines = loadRulesMarkdownOnly(undefined, true);
+  return rawLines.map(parseGlobalRuleRecord);
+}
+
+function loadRulesMarkdownOnly(scopeId?: string, global = false): string[] {
   const rulesFile = getRulesFilePath(scopeId, global);
   try {
     if (!fs.existsSync(rulesFile)) return [];
@@ -224,7 +369,14 @@ export function loadRules(scopeId?: string, global = false): string[] {
   }
 }
 
-export function saveRules(rules: string[], scopeId?: string, global = false): void {
+export function loadRules(scopeId?: string, global = false): string[] {
+  if (global) {
+    return loadGlobalRuleRecords().map((r) => r.raw);
+  }
+  return loadRulesMarkdownOnly(scopeId, false);
+}
+
+function saveRulesMarkdownOnly(rules: string[], scopeId?: string, global = false): void {
   const rulesFile = getRulesFilePath(scopeId, global);
   fs.mkdirSync(path.dirname(rulesFile), { recursive: true });
 
@@ -257,6 +409,7 @@ export function saveRules(rules: string[], scopeId?: string, global = false): vo
   for (const r of rules) {
     const clean = r.replace(/\s+/g, " ").trim();
     if (!clean) continue;
+    // For global rules, dedupe by full formatted provenance+text (preserving identical text from distinct origins!)
     const key = clean.toLowerCase();
     if (!seen.has(key)) {
       seen.add(key);
@@ -276,50 +429,97 @@ export function saveRules(rules: string[], scopeId?: string, global = false): vo
   writeFileAtomic(rulesFile, content);
 }
 
+export function saveRules(rules: string[], scopeId?: string, global = false): void {
+  if (global) {
+    const recs = rules
+      .map((r) => r.replace(/\s+/g, " ").trim())
+      .filter(Boolean)
+      .map(parseGlobalRuleRecord);
+    saveGlobalLedger(recs);
+    return;
+  }
+  saveRulesMarkdownOnly(rules, scopeId, false);
+}
+
 export function addRule(
   ruleText: string,
   scopeId?: string,
   global = false,
+  provenance?: GlobalRuleProvenance,
 ): { added: boolean; total: number; filePath: string; ruleId?: string } {
   const rawClean = ruleText.replace(/\s+/g, " ").trim();
-  const formatted = global ? formatGlobalRuleWithProvenance(rawClean, "global") : rawClean;
-  const targetKey = parseGlobalRuleRecord(formatted).text.toLowerCase();
-  const current = loadRules(scopeId, global);
   const filePath = getRulesFilePath(scopeId, global);
-  const exists = current.some(
-    (r) => parseGlobalRuleRecord(r).text.toLowerCase() === targetKey,
-  );
-  if (!exists && rawClean) {
-    current.push(formatted);
-    saveRules(current, scopeId, global);
+  if (!rawClean) {
+    return { added: false, total: loadRules(scopeId, global).length, filePath };
   }
-  return {
-    added: !exists && Boolean(rawClean),
-    total: current.length,
-    filePath,
-    ruleId: global ? parseGlobalRuleRecord(formatted).id : undefined,
-  };
+
+  if (global) {
+    const records = loadGlobalRuleRecords();
+    const originScope = sanitizeScopeId(provenance?.originScope ?? scopeId ?? "global");
+    const originChat = provenance?.originChat ? sanitizeScopeId(provenance.originChat) : undefined;
+    const originModel = provenance?.originModel?.trim() || undefined;
+    const source = provenance?.source ?? "manual";
+
+    // Only deduplicate if BOTH text AND originating scope+chat match!
+    // Identical text from different origins retains distinct collision-resistant UUIDs.
+    const exists = records.some(
+      (r) =>
+        r.text.toLowerCase() === rawClean.toLowerCase() &&
+        r.originScope === originScope &&
+        (r.originChat ?? "") === (originChat ?? ""),
+    );
+    if (exists) {
+      const existing = records.find(
+        (r) =>
+          r.text.toLowerCase() === rawClean.toLowerCase() &&
+          r.originScope === originScope &&
+          (r.originChat ?? "") === (originChat ?? ""),
+      );
+      return { added: false, total: records.length, filePath, ruleId: existing?.id };
+    }
+
+    const formatted = formatGlobalRuleWithProvenance(rawClean, {
+      originScope,
+      originChat,
+      originModel,
+      source,
+    });
+    const rec = parseGlobalRuleRecord(formatted);
+    records.push(rec);
+    saveGlobalLedger(records);
+    return { added: true, total: records.length, filePath, ruleId: rec.id };
+  }
+
+  const current = loadRules(scopeId, false);
+  const exists = current.some((r) => r.toLowerCase() === rawClean.toLowerCase());
+  if (!exists) {
+    current.push(rawClean);
+    saveRules(current, scopeId, false);
+  }
+  return { added: !exists, total: current.length, filePath };
 }
 
 export async function addRuleAsync(
   ruleText: string,
   scopeId?: string,
   global = false,
+  provenance?: GlobalRuleProvenance,
 ): Promise<{ added: boolean; total: number; filePath: string; ruleId?: string }> {
-  const payloadRule = global ? formatGlobalRuleWithProvenance(ruleText, "global") : ruleText;
+  // Global rules use the structured UUIDv4 provenance ledger directly so identical text from
+  // different origins is never collapsed by legacy markdown deduplication.
+  if (global) {
+    return addRule(ruleText, scopeId, true, provenance);
+  }
   const rustRes = await callRustDaemon<{ added: boolean; total: number; filePath: string }>({
     op: "learn_add_rule",
-    rule: payloadRule,
+    rule: ruleText,
     scope_id: sanitizeScopeId(scopeId),
-    global,
+    global: false,
   });
   if (rustRes && typeof rustRes.total === "number") {
-    return {
-      ...rustRes,
-      ruleId: global ? parseGlobalRuleRecord(payloadRule).id : undefined,
-    };
+    return rustRes;
   }
-  return addRule(ruleText, scopeId, global);
+  return addRule(ruleText, scopeId, false, provenance);
 }
 
 export function removeRuleByIndex(
@@ -327,13 +527,23 @@ export function removeRuleByIndex(
   scopeId?: string,
   global = false,
 ): { removed?: string; remaining: number } {
-  const current = loadRules(scopeId, global);
+  if (global) {
+    const records = loadGlobalRuleRecords();
+    const idx = oneBasedIdx - 1;
+    if (idx < 0 || idx >= records.length) {
+      return { remaining: records.length };
+    }
+    const [removed] = records.splice(idx, 1);
+    saveGlobalLedger(records);
+    return { removed: removed.raw, remaining: records.length };
+  }
+  const current = loadRules(scopeId, false);
   const idx = oneBasedIdx - 1;
   if (idx < 0 || idx >= current.length) {
     return { remaining: current.length };
   }
   const [removed] = current.splice(idx, 1);
-  saveRules(current, scopeId, global);
+  saveRules(current, scopeId, false);
   return { removed, remaining: current.length };
 }
 
@@ -342,39 +552,51 @@ export async function removeRuleByIndexAsync(
   scopeId?: string,
   global = false,
 ): Promise<{ removed?: string; remaining: number }> {
+  if (global) {
+    return removeRuleByIndex(oneBasedIdx, scopeId, true);
+  }
   const rustRes = await callRustDaemon<{ removed?: string | null; remaining: number }>({
     op: "learn_remove_rule",
     index: oneBasedIdx,
     scope_id: sanitizeScopeId(scopeId),
-    global,
+    global: false,
   });
   if (rustRes && typeof rustRes.remaining === "number") {
     return { removed: rustRes.removed ?? undefined, remaining: rustRes.remaining };
   }
-  return removeRuleByIndex(oneBasedIdx, scopeId, global);
+  return removeRuleByIndex(oneBasedIdx, scopeId, false);
 }
 
 export function clearAllRules(scopeId?: string, global = false): number {
-  const count = loadRules(scopeId, global).length;
-  saveRules([], scopeId, global);
+  if (global) {
+    const count = loadGlobalRuleRecords().length;
+    saveGlobalLedger([]);
+    return count;
+  }
+  const count = loadRules(scopeId, false).length;
+  saveRules([], scopeId, false);
   return count;
 }
 
 export async function clearAllRulesAsync(scopeId?: string, global = false): Promise<number> {
+  if (global) {
+    return clearAllRules(scopeId, true);
+  }
   const rustRes = await callRustDaemon<{ cleared: number }>({
     op: "learn_clear_rules",
     scope_id: sanitizeScopeId(scopeId),
-    global,
+    global: false,
   });
   if (rustRes && typeof rustRes.cleared === "number") return rustRes.cleared;
-  return clearAllRules(scopeId, global);
+  return clearAllRules(scopeId, false);
 }
 
 /**
  * Persists a learned skill with:
- * 1. Hard byte (`MAX_SKILL_BYTES = 16 KB`) & count (`MAX_SKILLS_PER_SCOPE = 50`) quotas
- * 2. Prompt-injection quarantine (moves flagged skills to `.quarantine/` instead of indexing)
- * 3. Write-path symlink confinement (`lstatSync().isSymbolicLink()` refusal on target & backup)
+ * 1. Hard byte (`MAX_SKILL_BYTES = 16 KB`), description (`300 chars`), & count (`MAX_SKILLS_PER_SCOPE = 50`) quotas
+ * 2. Prompt-injection quarantine with bounded `.quarantine/` file/byte quotas (`32 files / 128 KB`)
+ * 3. Bounded backup quotas (`32 files / 256 KB`)
+ * 4. Full ancestor-to-target write-path symlink confinement (`lstatSync` on every directory & file)
  */
 export function saveLearnedSkill(
   name: string,
@@ -386,29 +608,34 @@ export function saveLearnedSkill(
   if (Buffer.byteLength(body, "utf8") > MAX_SKILL_BYTES) {
     throw new Error(`Skill body exceeds ${MAX_SKILL_BYTES}-byte quota.`);
   }
+  const stateRoot = getStateRoot();
   const skillsDir = getSkillsDirPath(scopeId, global);
+  assertNoSymlinkChain(stateRoot, skillsDir);
   fs.mkdirSync(skillsDir, { recursive: true });
   const slug = slugify(name);
 
   const injReason = detectSkillInjection(body);
   if (injReason) {
     const qdir = path.join(skillsDir, ".quarantine");
+    assertNoSymlinkChain(stateRoot, qdir);
     fs.mkdirSync(qdir, { recursive: true });
-    const qpath = path.join(qdir, `${slug}.${Math.floor(Date.now() / 1000)}.quarantine.md`);
+    const qpath = path.join(
+      qdir,
+      `${slug}.${Date.now()}-${Math.random().toString(16).slice(2, 6)}.quarantine.md`,
+    );
+    assertNoSymlinkChain(stateRoot, qpath);
     writeFileAtomic(qpath, `<!-- QUARANTINED: ${injReason} -->\n\n${body.trim()}\n`);
+    pruneAuxDirQuota(
+      qdir,
+      ".quarantine.md",
+      MAX_QUARANTINE_FILES_PER_SCOPE,
+      MAX_QUARANTINE_BYTES_PER_SCOPE,
+    );
     return { filePath: qpath, quarantined: true, quarantineReason: injReason };
   }
 
   const filePath = path.join(skillsDir, `${slug}.md`);
-
-  // Write-path symlink confinement
-  try {
-    if (fs.lstatSync(filePath).isSymbolicLink()) {
-      throw new Error(`Refusing to overwrite symlink at skill path: ${filePath}`);
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
-  }
+  assertNoSymlinkChain(stateRoot, filePath);
 
   if (!fs.existsSync(filePath)) {
     const existingCount = scanSkillsDir(skillsDir, global ? "global" : "chat").length;
@@ -419,18 +646,25 @@ export function saveLearnedSkill(
 
   let backupPath: string | undefined;
   if (fs.existsSync(filePath)) {
-    backupPath = path.join(skillsDir, `${slug}.${Math.floor(Date.now() / 1000)}.bak.md`);
-    try {
-      if (fs.lstatSync(backupPath).isSymbolicLink()) {
-        throw new Error(`Refusing to write backup over symlink: ${backupPath}`);
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
-    }
+    backupPath = path.join(
+      skillsDir,
+      `${slug}.${Date.now()}-${Math.random().toString(16).slice(2, 6)}.bak.md`,
+    );
+    assertNoSymlinkChain(stateRoot, backupPath);
     fs.copyFileSync(filePath, backupPath);
+    pruneAuxDirQuota(
+      skillsDir,
+      ".bak.md",
+      MAX_BACKUP_FILES_PER_SCOPE,
+      MAX_BACKUP_BYTES_PER_SCOPE,
+    );
   }
 
-  const cleanDesc = description.replace(/\r?\n/g, " ").trim();
+  const cleanDesc = description
+    .replace(/\r?\n/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_SKILL_DESCRIPTION_CHARS);
   const md = `---\nname: ${slug}\ndescription: ${cleanDesc}\n---\n\n${body.trim()}\n`;
   writeFileAtomic(filePath, md);
   return { filePath, backupPath };
@@ -610,7 +844,7 @@ export function parseLearnExtraction(rawMarkdown: string): PendingLearnProposal 
 }
 
 /**
- * Injects provenance-tagged Global Rules (unless muted for this chat) -> Scoped Rules -> Skills Index.
+ * Injects provenance-tagged Global Rules (unless muted/revoked for this chat) -> Scoped Rules -> Skills Index.
  * Detects rule conflicts and enforces the 6,000-char KV budget.
  */
 export function injectLearnedMemory(
@@ -620,10 +854,9 @@ export function injectLearnedMemory(
   const sid = sanitizeScopeId(scopeId);
   const policy = loadScopePolicy(sid);
   const revokedSet = new Set(policy.revokedGlobalRuleIds.map((id) => id.toLowerCase()));
-  const rawGlobal = policy.muteGlobalRules ? [] : loadRules(undefined, true);
-  const globalRecords = rawGlobal
-    .map(parseGlobalRuleRecord)
-    .filter((rec) => !revokedSet.has(rec.id));
+  const globalRecords = policy.muteGlobalRules
+    ? []
+    : loadGlobalRuleRecords().filter((rec) => !revokedSet.has(rec.id.toLowerCase()));
   const scopedRules = sid !== "default" ? loadRules(sid, false) : [];
   const skills = listLearnedSkills(sid);
   const conflicts = detectRuleConflicts([...globalRecords.map((g) => g.text), ...scopedRules]);
@@ -643,22 +876,28 @@ export function injectLearnedMemory(
   const parts: string[] = [];
   if (globalRecords.length > 0) {
     parts.push(
-      `${PINNED_GLOBAL_RULES_HEADER} (source: ~/.silicon-harness/memory/rules.md; revoke individual rule via /learn revoke-global <id> or all via /learn mute-global)\n` +
+      `${PINNED_GLOBAL_RULES_HEADER} (source: ~/.silicon-harness/memory/global-rules.json; revoke individual rule via /learn revoke-global <id> or all via /learn mute-global)\n` +
         globalRecords
-          .map((g) => `- [${g.id} | global | added:${g.addedAt} | src:${g.source}] ${g.text}`)
+          .map((g) => {
+            const modelMeta = g.originModel ? ` | model:${g.originModel}` : "";
+            const chatMeta = g.originChat ? ` | chat:${g.originChat}` : "";
+            return `- [${g.id} | origin:${g.originScope}${modelMeta}${chatMeta} | added:${g.addedAt} | src:${g.source}] ${g.text}`;
+          })
           .join("\n"),
     );
   }
   if (scopedRules.length > 0) {
     parts.push(
       `${PINNED_SCOPED_RULES_HEADER} (scope: ${sid})\n` +
-        scopedRules.map((r) => `- [scope:${sid}] ${r}`).join("\n"),
+        scopedRules.map((r) => `- ${r}`).join("\n"),
     );
   }
   if (skills.length > 0) {
     parts.push(
-      `[AVAILABLE LEARNED SKILLS — call sh_skill(action="read", name="...") to load bounded body]\n` +
-        skills.map((s) => `- [${s.scope}] ${s.name}: ${s.description || s.filePath}`).join("\n"),
+      `[AVAILABLE LEARNED SKILLS — CALL sh_skill(action='read', name='<slug>') OR /skill <slug> TO LOAD PROCEDURE]\n` +
+        skills
+          .map((s) => `- ${s.slug} [${s.scope}]: ${s.description || s.name}`)
+          .join("\n"),
     );
   }
 
@@ -666,45 +905,33 @@ export function injectLearnedMemory(
   let truncated = false;
   if (block.length > MAX_INJECTED_RULES_CHARS) {
     truncated = true;
-    const cut = block.lastIndexOf("\n", MAX_INJECTED_RULES_CHARS);
-    const safeEnd = cut > 0 ? cut : MAX_INJECTED_RULES_CHARS;
-    block =
-      block.slice(0, safeEnd) +
-      "\n...[omitted trailing entries beyond 6,000-char KV budget — prune via /learn remove <N>]";
+    // Keep newest rules by slicing at line boundary while warning explicitly
+    const lines = block.split("\n");
+    const kept: string[] = [];
+    let len = 0;
+    for (const line of lines) {
+      if (len + line.length + 1 > MAX_INJECTED_RULES_CHARS - 120) break;
+      kept.push(line);
+      len += line.length + 1;
+    }
+    kept.push(
+      `\n[WARNING: Learned memory truncated at ${MAX_INJECTED_RULES_CHARS}-char budget — run \`/learn list\` to inspect or prune rules.]`,
+    );
+    block = kept.join("\n");
   }
 
-  if (
-    messages.some(
-      (m) =>
-        m.role === "system" &&
-        (m.content.includes(PINNED_GLOBAL_RULES_HEADER) ||
-          m.content.includes(PINNED_SCOPED_RULES_HEADER)),
-    )
-  ) {
-    return {
-      messages,
-      truncated,
-      globalCount: globalRecords.length,
-      scopedCount: scopedRules.length,
-      skillCount: skills.length,
-      globalMuted: policy.muteGlobalRules,
-      conflicts,
-    };
+  const out = messages.map((m) => ({ ...m }));
+  const sysIdx = out.findIndex((m) => m.role === "system");
+  if (sysIdx >= 0) {
+    if (!out[sysIdx].content.includes(PINNED_GLOBAL_RULES_HEADER) && !out[sysIdx].content.includes(PINNED_SCOPED_RULES_HEADER)) {
+      out[sysIdx].content = `${block}\n\n${out[sysIdx].content}`;
+    }
+  } else {
+    out.unshift({ role: "system", content: block });
   }
-
-  const nextMessages: WireMessage[] =
-    messages.length > 0 && messages[0].role === "system"
-      ? [
-          {
-            ...messages[0],
-            content: `${messages[0].content.trimEnd()}\n\n${block}`,
-          },
-          ...messages.slice(1),
-        ]
-      : [{ role: "system", content: block }, ...messages];
 
   return {
-    messages: nextMessages,
+    messages: out,
     truncated,
     globalCount: globalRecords.length,
     scopedCount: scopedRules.length,

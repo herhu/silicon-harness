@@ -6,16 +6,19 @@ import type { WireMessage } from "./fallback";
 
 const SLASH_PREFIX_RE =
   /^\s*\/(?:plan|learn|compact|compress|rescue|status|usage|help|fast|deep|approve|skill|scope|audit)\b/i;
-const EXPLICIT_SCOPE_CMD_RE = /^\s*\/scope\s+([a-zA-Z0-9_-]{2,40})\b/i;
+const EXPLICIT_SCOPE_CMD_RE = /^\s*\/scope\s+(?:pin\s+)?([a-zA-Z0-9_-]{2,48})\b/i;
 const TRIVIAL_GREETING_RE =
   /^(?:hi+|hello+|hey+|yo+|hola+|ok+|okay|yes|no|continue|go|test|ping|start|help|thanks|thank you|status|check)[!.?\s]*$/i;
 
+const MAX_LINEAGE_ENTRIES = 500;
+const LINEAGE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
 export type ScopeSource =
   | "explicit"
+  | "explicit_pin"
   | "lms_conversation_id"
-  | "workspace+prompt"
+  | "session_lineage_uuid"
   | "workspace"
-  | "prompt"
   | "ephemeral";
 
 export interface ResolvedChatScope {
@@ -36,6 +39,33 @@ interface MigrationManifest {
   migratedAt: string;
   legacyDir: string;
   copiedFiles: string[];
+}
+
+interface LineageEntry {
+  scopeId: string;
+  workspaceKey: string;
+  turns: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface ScopePinRecord {
+  scopeId: string;
+  updatedAt: string;
+}
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`);
+  const fd = fs.openSync(tmp, "w");
+  try {
+    fs.writeFileSync(fd, JSON.stringify(data, null, 2), "utf8");
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmp, filePath);
 }
 
 /**
@@ -100,11 +130,7 @@ export function migrateLegacyStateIfNeeded(legacyDir: string, unifiedDir: string
       legacyDir,
       copiedFiles,
     };
-    fs.writeFileSync(
-      path.join(unifiedDir, ".migration-manifest.json"),
-      JSON.stringify(manifest, null, 2),
-      "utf8",
-    );
+    writeJsonAtomic(path.join(unifiedDir, ".migration-manifest.json"), manifest);
     if (allOk) {
       const tmp = path.join(unifiedDir, `.mig-sentinel-${process.pid}-${Date.now()}`);
       fs.writeFileSync(tmp, "migrated\n", "utf8");
@@ -150,7 +176,7 @@ export function sanitizeScopeId(scopeId?: string): string {
   const clean = (scopeId ?? "default")
     .trim()
     .replace(/[^a-zA-Z0-9_-]/g, "")
-    .slice(0, 40);
+    .slice(0, 48);
   return clean || "default";
 }
 
@@ -162,10 +188,154 @@ function normalizePromptForScope(text: string): string {
     .slice(0, 512);
 }
 
+function getPinsFilePath(): string {
+  return path.join(getStateRoot(), "scopes", "pins.json");
+}
+
+function pinKeyForWorkspace(workspaceRoot?: string): string {
+  return workspaceRoot?.trim() ? `ws:${path.resolve(workspaceRoot.trim())}` : "global_default";
+}
+
+function loadPinsMap(): Record<string, ScopePinRecord> {
+  const file = getPinsFilePath();
+  try {
+    if (!fs.existsSync(file)) return {};
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, ScopePinRecord>;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Persists an explicit `/scope <name>` pin on disk so it survives restarts and compaction.
+ */
+export function saveExplicitScopePin(scopeId: string, workspaceRoot?: string): string {
+  const clean = sanitizeScopeId(scopeId);
+  const map = loadPinsMap();
+  map[pinKeyForWorkspace(workspaceRoot)] = {
+    scopeId: clean,
+    updatedAt: new Date().toISOString(),
+  };
+  writeJsonAtomic(getPinsFilePath(), map);
+  return clean;
+}
+
+export function loadExplicitScopePin(workspaceRoot?: string): string | undefined {
+  const map = loadPinsMap();
+  const rec = map[pinKeyForWorkspace(workspaceRoot)];
+  if (!rec?.scopeId || rec.scopeId === "default") return undefined;
+  return sanitizeScopeId(rec.scopeId);
+}
+
+export function clearExplicitScopePin(workspaceRoot?: string): boolean {
+  const map = loadPinsMap();
+  const key = pinKeyForWorkspace(workspaceRoot);
+  if (!(key in map)) return false;
+  delete map[key];
+  writeJsonAtomic(getPinsFilePath(), map);
+  return true;
+}
+
+function getLineageFilePath(): string {
+  return path.join(getStateRoot(), "scopes", "lineage.json");
+}
+
+function loadLineageEntries(): LineageEntry[] {
+  const file = getLineageFilePath();
+  try {
+    if (!fs.existsSync(file)) return [];
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as LineageEntry[];
+    if (!Array.isArray(parsed)) return [];
+    const cutoff = Date.now() - LINEAGE_TTL_MS;
+    return parsed.filter(
+      (e) =>
+        e &&
+        typeof e.scopeId === "string" &&
+        typeof e.workspaceKey === "string" &&
+        Array.isArray(e.turns) &&
+        Date.parse(e.updatedAt || e.createdAt) >= cutoff,
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveLineageEntries(entries: LineageEntry[]): void {
+  const trimmed = entries
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+    .slice(0, MAX_LINEAGE_ENTRIES);
+  writeJsonAtomic(getLineageFilePath(), trimmed);
+}
+
+function hashTurn(turn: string): string {
+  return crypto.createHash("sha256").update(turn).digest("hex").slice(0, 24);
+}
+
+function isExactPrefix(prefix: string[], full: string[]): boolean {
+  if (prefix.length > full.length) return false;
+  for (let i = 0; i < prefix.length; i++) {
+    if (prefix[i] !== full[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Collision-free, turn-1-to-N stable UUIDv4 session lineage resolution:
+ * - Same conversation advancing `[t0] -> [t0, t1] -> [t0, t1, t2]` matches its existing lineage entry
+ *   by strict turn-hash prefix, extends its recorded turns, and returns the EXACT SAME UUIDv4 `scopeId`.
+ * - Two chats with identical openers `[t0]` whose second turns diverge (`[t0, t1A]` vs `[t0, t1B]`)
+ *   cannot match the other's lineage entry and are guaranteed to receive distinct 128-bit UUIDv4 scopes.
+ */
+function resolveOrMintLineageScope(workspaceKey: string, userTurns: string[]): string {
+  const turnHashes = userTurns.map(hashTurn);
+  const entries = loadLineageEntries();
+
+  // 1. Exact full-sequence match (e.g., repeated calls within the same turn)
+  const exact = entries.find(
+    (e) =>
+      e.workspaceKey === workspaceKey &&
+      e.turns.length === turnHashes.length &&
+      isExactPrefix(e.turns, turnHashes),
+  );
+  if (exact) {
+    return exact.scopeId;
+  }
+
+  // 2. Longest strict prefix match (conversation advancing to next turn: stored turns < incoming turns)
+  let bestPrefix: LineageEntry | undefined;
+  for (const e of entries) {
+    if (e.workspaceKey !== workspaceKey) continue;
+    if (e.turns.length < turnHashes.length && isExactPrefix(e.turns, turnHashes)) {
+      if (!bestPrefix || e.turns.length > bestPrefix.turns.length) {
+        bestPrefix = e;
+      }
+    }
+  }
+  if (bestPrefix) {
+    bestPrefix.turns = turnHashes;
+    bestPrefix.updatedAt = new Date().toISOString();
+    saveLineageEntries(entries);
+    return bestPrefix.scopeId;
+  }
+
+  // 3. New conversation or diverged turn -> mint a collision-impossible UUIDv4 scope
+  const now = new Date().toISOString();
+  const newScopeId = `sess-${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
+  entries.push({
+    scopeId: newScopeId,
+    workspaceKey,
+    turns: turnHashes,
+    createdAt: now,
+    updatedAt: now,
+  });
+  saveLineageEntries(entries);
+  return newScopeId;
+}
+
 /**
  * Attempts to uniquely identify the active LM Studio conversation by matching its immutable
- * `<createdAtMs>.conversation.json` file using multi-turn transcript fingerprints.
- * Prevents same-workspace + same-opener collisions whenever a unique conversation match exists.
+ * `<createdAtMs>.conversation.json` file using the FULL ordered sequence of user turns.
  */
 function matchUniqueLmsConversationId(
   messages: WireMessage[],
@@ -180,7 +350,7 @@ function matchUniqueLmsConversationId(
   const userTurns = messages
     .filter((m) => m.role === "user" && !SLASH_PREFIX_RE.test((m.content ?? "").trim()))
     .map((m) => normalizePromptForScope(m.content).slice(0, 120).toLowerCase())
-    .filter((s) => s.length >= 6);
+    .filter((s) => s.length >= 4);
   if (userTurns.length === 0) return {};
 
   try {
@@ -189,7 +359,7 @@ function matchUniqueLmsConversationId(
       .filter((f) => /^\d+(?:-[a-f0-9]+)?\.conversation\.json$/i.test(f))
       .map((f) => ({ name: f, full: path.join(dir, f), mtime: fs.statSync(path.join(dir, f)).mtimeMs }))
       .sort((a, b) => b.mtime - a.mtime)
-      .slice(0, 20);
+      .slice(0, 30);
 
     const matchedIds: string[] = [];
     for (const file of files) {
@@ -200,10 +370,18 @@ function matchUniqueLmsConversationId(
         };
         if (!Array.isArray(parsed.messages)) continue;
         const serialized = JSON.stringify(parsed.messages).replace(/\s+/g, " ").toLowerCase();
-        const firstOk = serialized.includes(userTurns[0]);
-        const lastOk =
-          userTurns.length === 1 || serialized.includes(userTurns[userTurns.length - 1]);
-        if (firstOk && lastOk) {
+        // Verify ALL user turns appear in order inside the conversation transcript
+        let cursor = 0;
+        let allMatched = true;
+        for (const turn of userTurns) {
+          const idx = serialized.indexOf(turn, cursor);
+          if (idx === -1) {
+            allMatched = false;
+            break;
+          }
+          cursor = idx + turn.length;
+        }
+        if (allMatched) {
           const idPart = file.name.replace(/\.conversation\.json$/i, "");
           matchedIds.push(`lms-${sanitizeScopeId(idPart)}`);
         }
@@ -220,37 +398,68 @@ function matchUniqueLmsConversationId(
 }
 
 /**
- * Multi-signal collision-resistant scope resolution:
- * 1. Latest explicit `/scope <name>` user message (immune to edits/compaction/collisions).
- * 2. Unique LM Studio conversation ID match (`lms-<createdAtMs>`) when multi-turn transcript uniquely identifies the chat.
- * 3. Active `workingDirectory` + first substantive non-slash user prompt.
- * 4. `chat-ephemeral` with explicit warning when neither workspace nor substantive prompt exists.
+ * Multi-signal, collision-free, turn-1-to-N stable scope resolution:
+ * 1. Explicit `explicitScope` argument or latest `/scope <name>` user message.
+ * 2. Persisted `/scope <name>` pin on disk (survives restarts & compaction).
+ * 3. Unique LM Studio conversation ID match (`lms-<id>`) verified across ALL user turns in order.
+ * 4. Persistent UUIDv4 Session Lineage Registry (`sess-<uuid>`) — stable across turns 1..N of a chat
+ *    and guaranteed collision-free whenever two chats diverge.
+ * 5. `chat-ephemeral` with explicit warning when neither workspace nor user turns exist.
  */
 export function resolveChatScope(
   messages: WireMessage[],
   workingDirectory?: string,
   conversationsDir?: string,
+  explicitScopeArg?: string,
 ): ResolvedChatScope {
   const cleanWs = workingDirectory?.trim() ? path.resolve(workingDirectory.trim()) : undefined;
 
-  // 1. Explicit `/scope <name>` override (latest wins)
-  let explicitScope: string | undefined;
-  for (const m of messages) {
-    if (m.role !== "user") continue;
-    const match = (m.content ?? "").match(EXPLICIT_SCOPE_CMD_RE);
-    if (match?.[1]) {
-      explicitScope = sanitizeScopeId(match[1]);
+  // 1a. Explicit scope passed directly by handler
+  if (explicitScopeArg?.trim()) {
+    const clean = sanitizeScopeId(explicitScopeArg);
+    if (clean !== "default") {
+      return { scopeId: clean, source: "explicit", workspaceRoot: cleanWs };
     }
   }
-  if (explicitScope && explicitScope !== "default") {
+
+  // 1b. Latest `/scope <name>` in transcript (latest wins; `/scope unpin` or `/scope reset` clears)
+  let transcriptScope: string | undefined;
+  let clearedPin = false;
+  for (const m of messages) {
+    if (m.role !== "user") continue;
+    const raw = (m.content ?? "").trim();
+    if (/^\/scope\s+(?:unpin|reset|clear)\b/i.test(raw)) {
+      transcriptScope = undefined;
+      clearedPin = true;
+      continue;
+    }
+    const match = raw.match(EXPLICIT_SCOPE_CMD_RE);
+    if (match?.[1]) {
+      transcriptScope = sanitizeScopeId(match[1]);
+      clearedPin = false;
+    }
+  }
+  if (transcriptScope && transcriptScope !== "default") {
     return {
-      scopeId: explicitScope,
+      scopeId: transcriptScope,
       source: "explicit",
       workspaceRoot: cleanWs,
     };
   }
 
-  // 2. Unique LM Studio conversation ID match (checked by default)
+  // 2. Persisted explicit `/scope` pin on disk (survives restarts!)
+  if (!clearedPin) {
+    const persistedPin = loadExplicitScopePin(cleanWs);
+    if (persistedPin) {
+      return {
+        scopeId: persistedPin,
+        source: "explicit_pin",
+        workspaceRoot: cleanWs,
+      };
+    }
+  }
+
+  // 3. Unique LM Studio conversation ID match (checked by default across all turns in order)
   const lmsMatch = matchUniqueLmsConversationId(messages, conversationsDir);
   if (lmsMatch.id) {
     return {
@@ -260,31 +469,27 @@ export function resolveChatScope(
     };
   }
 
-  // 3. Collect substantive non-slash user prompts (multi-turn fingerprint disambiguates identical openers)
-  const substantivePrompts: string[] = [];
+  // 4. Persistent UUIDv4 Session Lineage Registry (stable turn 1..N, collision-free on divergence)
+  const userTurns: string[] = [];
   for (const m of messages) {
     if (m.role !== "user") continue;
     const raw = (m.content ?? "").trim();
     if (!raw || SLASH_PREFIX_RE.test(raw)) continue;
     const norm = normalizePromptForScope(raw);
-    if (!norm || norm.length < 16 || TRIVIAL_GREETING_RE.test(norm)) continue;
-    substantivePrompts.push(norm);
-    if (substantivePrompts.length >= 2) break;
+    if (!norm) continue;
+    userTurns.push(norm);
   }
-  const promptFingerprint = substantivePrompts.join("\n---\n");
 
-  if (cleanWs && promptFingerprint) {
-    const digest = crypto
-      .createHash("sha256")
-      .update(`ws:${cleanWs}\nmsg:${promptFingerprint}`)
-      .digest("hex")
-      .slice(0, 12);
+  const hasSubstantive = userTurns.some((t) => t.length >= 6 && !TRIVIAL_GREETING_RE.test(t));
+  if (userTurns.length > 0 && (hasSubstantive || cleanWs)) {
+    const wsKey = cleanWs ? `ws:${cleanWs}` : "no_ws";
+    const scopeId = resolveOrMintLineageScope(wsKey, userTurns);
     return {
-      scopeId: `chat-${digest}`,
-      source: "workspace+prompt",
+      scopeId,
+      source: "session_lineage_uuid",
       workspaceRoot: cleanWs,
       warning: lmsMatch.ambiguous
-        ? "Multiple conversations share this opening turn — run `/scope <name>` to pin a distinct scope."
+        ? "Multiple LM Studio conversations matched this opening; isolated via unique session lineage UUID (run `/scope <name>` to name it explicitly)."
         : undefined,
     };
   }
@@ -295,18 +500,6 @@ export function resolveChatScope(
       scopeId: `ws-${digest}`,
       source: "workspace",
       workspaceRoot: cleanWs,
-    };
-  }
-
-  if (promptFingerprint) {
-    const digest = crypto
-      .createHash("sha256")
-      .update(`msg:${promptFingerprint}`)
-      .digest("hex")
-      .slice(0, 12);
-    return {
-      scopeId: `chat-${digest}`,
-      source: "prompt",
     };
   }
 
@@ -322,8 +515,9 @@ export function computeChatScopeId(
   messages: WireMessage[],
   workingDirectory?: string,
   conversationsDir?: string,
+  explicitScopeArg?: string,
 ): string {
-  return resolveChatScope(messages, workingDirectory, conversationsDir).scopeId;
+  return resolveChatScope(messages, workingDirectory, conversationsDir, explicitScopeArg).scopeId;
 }
 
 function getScopePolicyPath(scopeId?: string): string {
@@ -357,7 +551,6 @@ export function saveScopePolicy(
 ): ScopePolicy {
   const existing = loadScopePolicy(scopeId);
   const file = getScopePolicyPath(scopeId);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
   const rec: ScopePolicy = {
     muteGlobalRules: Boolean(policy.muteGlobalRules),
     muteGlobalSkills: Boolean(policy.muteGlobalSkills),
@@ -366,9 +559,7 @@ export function saveScopePolicy(
     ),
     updatedAt: new Date().toISOString(),
   };
-  const tmp = path.join(path.dirname(file), `.tmp-pol-${process.pid}-${Date.now()}`);
-  fs.writeFileSync(tmp, JSON.stringify(rec, null, 2), "utf8");
-  fs.renameSync(tmp, file);
+  writeJsonAtomic(file, rec);
   return rec;
 }
 

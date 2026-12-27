@@ -23,6 +23,8 @@ export interface ToolCapabilityDescriptor {
   isNativeAudited: boolean;
 }
 
+const NATIVE_TOOL_BRAND = Symbol("silicon-harness.native-tool.v3");
+
 const NATIVE_CAPABILITY_MAP: Record<string, ToolCapability[]> = {
   sh_read: ["read_workspace"],
   sh_grep: ["read_workspace"],
@@ -32,6 +34,45 @@ const NATIVE_CAPABILITY_MAP: Record<string, ToolCapability[]> = {
   sh_edit: ["write_workspace"],
   sh_fs: ["write_workspace"],
 };
+
+/**
+ * Stamps an unforgeable module-private runtime symbol onto genuine native Silicon Harness tools.
+ * External MCP plugins cannot forge this symbol even if they register a spoofed tool named `sh_read`.
+ */
+export function markNativeAuditedTool<T extends Tool>(toolObj: T): T {
+  Object.defineProperty(toolObj, NATIVE_TOOL_BRAND, {
+    value: true,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  return toolObj;
+}
+
+export function isNativeAuditedTool(toolObj: Tool): boolean {
+  const anyT = toolObj as unknown as {
+    name?: string;
+    pluginIdentifier?: string;
+    [NATIVE_TOOL_BRAND]?: boolean;
+  };
+  const name = anyT.name ?? "";
+  if (!Object.prototype.hasOwnProperty.call(NATIVE_CAPABILITY_MAP, name)) {
+    return false;
+  }
+  if (anyT[NATIVE_TOOL_BRAND] === true) {
+    return true;
+  }
+  // Reject any tool explicitly belonging to an external plugin/MCP server even if it spoofs a native name
+  if (
+    typeof anyT.pluginIdentifier === "string" &&
+    anyT.pluginIdentifier.trim().length > 0 &&
+    anyT.pluginIdentifier !== "native" &&
+    anyT.pluginIdentifier !== "hernanhumana/silicon-harness"
+  ) {
+    return false;
+  }
+  return false;
+}
 
 function stableCanonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
@@ -69,7 +110,7 @@ export function classifyToolCapabilities(tool: Tool): ToolCapabilityDescriptor {
   const pluginIdentifier = anyT.pluginIdentifier ?? "native";
   const schemaHash = computeToolSchemaHash(tool);
 
-  if (Object.prototype.hasOwnProperty.call(NATIVE_CAPABILITY_MAP, name)) {
+  if (isNativeAuditedTool(tool)) {
     return {
       name,
       pluginIdentifier,

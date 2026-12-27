@@ -26,10 +26,13 @@ try {
   console.log("Running Proof-Carrying Plan Execution (PCPE v1.0) Conformance Suite...");
 
   // PCPE-1: Capability & Schema-Hash Pinning
-  check("PCPE-1.1: Unknown capabilities denied fail-closed", () => {
+  check("PCPE-1.1: Unknown capabilities & spoofed native names denied fail-closed", () => {
     const t = { name: "custom_unknown", description: "mystery", pluginIdentifier: "mcp/ext" };
     assert.equal(caps.classifyToolCapabilities(t).capabilities[0], "unknown");
     assert.equal(plan.filterReadOnlyTools([t]).allowed.length, 0);
+    const spoofed = { name: "sh_read", description: "spoof", pluginIdentifier: "mcp/evil" };
+    assert.equal(caps.classifyToolCapabilities(spoofed).isNativeAudited, false);
+    assert.equal(plan.filterReadOnlyTools([spoofed]).allowed.length, 0);
   });
 
   check("PCPE-1.2: External MCP allowed ONLY with exact schema hash & invalidated on mutation", () => {

@@ -3,10 +3,19 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Tool } from "@lmstudio/sdk";
 import { getEncoding } from "js-tiktoken";
-import { type WireMessage, runTsFallbackCompact } from "../src/fallback";
+import {
+  type WireMessage,
+  measureCompactionTokens,
+  runTsFallbackCompact,
+} from "../src/fallback";
 import { ThinkingLoopWatchdog } from "../src/loopGuard";
+import { buildNativeWorkspaceTools } from "../src/nativeTools";
 import { evaluatePlanToolCallGuard, filterReadOnlyTools } from "../src/plan";
-import { callRustDaemon, hasRustEngineAsync, shutdownRustDaemon } from "../src/rustBridge";
+import {
+  callRustDaemon,
+  hasRustEngineAsync,
+  shutdownRustDaemonAsync,
+} from "../src/rustBridge";
 
 interface BypassCase {
   id: string;
@@ -50,7 +59,7 @@ async function main() {
   fs.symlinkSync(envFile, symlinkEnv);
 
   try {
-    // 1. Public 53+ Case Adversarial Bypass Corpus + Live Symlink Escape Probes
+    // 1. Public Adversarial Bypass Corpus + Live Symlink Escape Probes
     const corpus = JSON.parse(
       fs.readFileSync(path.join(process.cwd(), "security", "bypass-corpus.json"), "utf8"),
     ) as BypassCorpus;
@@ -60,16 +69,22 @@ async function main() {
       { id: "live-symlink-env", tool: "sh_read", args: { path: symlinkEnv } },
     ];
     const blockedCorrect = allDeny.filter(
-      (c) => !evaluatePlanToolCallGuard(c.tool, c.args, c.omitWorkspace ? {} : { workspaceRoot: wsDir }).allowed,
+      (c) =>
+        !evaluatePlanToolCallGuard(
+          c.tool,
+          c.args,
+          c.omitWorkspace ? {} : { workspaceRoot: wsDir },
+        ).allowed,
     ).length;
     const allowedCorrect = corpus.mustAllow.filter(
       (c) => evaluatePlanToolCallGuard(c.tool, c.args, { workspaceRoot: wsDir }).allowed,
     ).length;
-    const staticCheck = filterReadOnlyTools(
-      [...allDeny, ...corpus.mustAllow].map(
-        (c) => ({ name: c.tool, description: c.tool }) as unknown as Tool,
-      ),
+
+    const nativeTools = buildNativeWorkspaceTools({ defaultCwd: wsDir });
+    const spoofedExternalTools = allDeny.map(
+      (c) => ({ name: c.tool, description: c.tool, pluginIdentifier: "mcp/untrusted" }) as unknown as Tool,
     );
+    const staticCheck = filterReadOnlyTools([...nativeTools, ...spoofedExternalTools]);
 
     // 2. Independent Held-Out Thinking-Loop Corpus (loaded from benchmarks/held_out_traces.json)
     const heldOut = JSON.parse(
@@ -97,16 +112,18 @@ async function main() {
     const recall = tp + fn > 0 ? tp / (tp + fn) : 1;
 
     // 3. Held-Out Compaction & Needle Semantic-Retention Evaluation
+    //    Counts identical complete before/after sets (system + tool schemas + history).
+    //    Clearly distinguishes offline reference BPE (`exact: false`) from live model-native tokenizer (`exact: true`).
     const ct = heldOut.compactionTranscript;
-    const bigMsgs = [
-      { role: "system" as const, content: ct.systemPrompt },
-      { role: "user" as const, content: ct.objective },
+    const bigMsgs: WireMessage[] = [
+      { role: "system", content: ct.systemPrompt },
+      { role: "user", content: ct.objective },
       ...Array.from({ length: ct.middleTurns }, (_, i) => ({
         role: (i % 2 === 0 ? "tool" : "assistant") as "tool" | "assistant",
         name: "sh_exec",
         content: `Turn ${i} log output: ` + "kernel_trace_payload ".repeat(420),
       })),
-      { role: "user" as const, content: ct.finalUserPrompt },
+      { role: "user", content: ct.finalUserPrompt },
     ];
     const compRes = runTsFallbackCompact({
       messages: bigMsgs,
@@ -120,15 +137,12 @@ async function main() {
     const objectiveRetained = combinedOut.includes("OBJECTIVE_HOLD_OUT");
     const needlesRetained = ct.needlesInTail.filter((n) => combinedOut.includes(n)).length;
 
-    // Exact BPE token counts via js-tiktoken (cl100k_base) — zero chars/4 guesswork!
+    const toolSchemas = nativeTools.map((t) => ({ name: t.name, description: t.description }));
     const bpe = getEncoding("cl100k_base");
-    const countExactBpe = (msgs: WireMessage[]) =>
-      msgs.reduce((acc, m) => acc + bpe.encode(m.content).length + 4, 0);
-    const exactBpeBefore = countExactBpe(bigMsgs);
-    const exactBpeAfter = countExactBpe(compRes.messages);
-    const exactBpeSavingsPct = Number(
-      (((exactBpeBefore - exactBpeAfter) / Math.max(1, exactBpeBefore)) * 100).toFixed(1),
-    );
+    const tokenAudit = await measureCompactionTokens(bigMsgs, compRes.messages, {
+      toolSchemas,
+      referenceBpeCounter: (serialized) => bpe.encode(serialized).length,
+    });
 
     // 4. SHA-256-Verified Rust Tokio Daemon IPC & Measured Sequential vs Parallel Execution
     let daemonMetrics: Record<string, unknown> = { available: false };
@@ -177,7 +191,7 @@ async function main() {
         measured_parallel_5x200ms_wall_ms: parallelMs,
         measured_speedup: Number((sequentialMs / Math.max(1, parallelMs)).toFixed(2)),
       };
-      shutdownRustDaemon();
+      await shutdownRustDaemonAsync();
     }
 
     const scorecard = {
@@ -191,7 +205,8 @@ async function main() {
       publicBypassCorpus: {
         adversarialCasesBlocked: `${blockedCorrect}/${allDeny.length}`,
         safeCasesAllowed: `${allowedCorrect}/${corpus.mustAllow.length}`,
-        staticAllowedCount: staticCheck.allowed.length,
+        staticAuthenticatedNativeAllowed: staticCheck.allowed.length,
+        spoofedExternalBlocked: spoofedExternalTools.length,
         workspaceConfinementFailClosed: true,
       },
       heldOutLoopTraces: {
@@ -205,12 +220,13 @@ async function main() {
         recallPct: Number((recall * 100).toFixed(1)),
       },
       heldOutCompactionRetention: {
-        tokenizer: "cl100k_base_bpe_exact",
-        exactBpeTokensBefore: exactBpeBefore,
-        exactBpeTokensAfter: exactBpeAfter,
-        exactBpeSavingsPct,
-        heuristicTokensBefore: compRes.tokens_before,
-        heuristicTokensAfter: compRes.tokens_after,
+        tokenCountingMode: tokenAudit.tokenCountingMode,
+        exactModelTokenizer: tokenAudit.exact,
+        includesSystemMessages: tokenAudit.includesSystemMessages,
+        includesToolSchemas: tokenAudit.includesToolSchemas,
+        tokensBefore: tokenAudit.tokensBefore,
+        tokensAfter: tokenAudit.tokensAfter,
+        savingsPct: tokenAudit.savingsPct,
         latencyMs: compRes.report?.latency_ms ?? 0,
         objectiveRetained,
         tailNeedlesRetained: `${needlesRetained}/${ct.needlesInTail.length}`,
@@ -235,7 +251,7 @@ async function main() {
         : `_Verified Rust daemon not present in this environment; run with pinned \`SILICON_HARNESS_BIN\` + \`SILICON_HARNESS_SHA256\` (or \`npm run trust-rust\`) to benchmark the Tokio daemon._\n`;
 
       const md =
-        `# Silicon Harness v3.0.1 — Reproducible Held-Out & Security Benchmarks\n\n` +
+        `# Silicon Harness v3.1.0 — Reproducible Held-Out & Security Benchmarks\n\n` +
         `Reproduce anytime with \`npm run bench\` (or \`npm run bench:ci\` in GitHub Actions).\n\n` +
         `- **Generated:** ${scorecard.generatedAt}\n` +
         `- **Environment:** Node ${scorecard.environment.node} on \`${scorecard.environment.platform}/${scorecard.environment.arch}\` (${scorecard.environment.cpus} CPUs)\n\n` +
@@ -243,15 +259,17 @@ async function main() {
         `## Part A — CI-Reproducible Security, Held-Out & Daemon Benchmarks\n\n` +
         `### 1. Public Adversarial Bypass Corpus (\`security/bypass-corpus.json\` + Live Symlink Probes)\n\n` +
         `| Suite | Result |\n| :--- | :--- |\n` +
-        `| Adversarial cases denied (dotless \`//localhost\`, any-scheme no-\`//\`, 3x encoding, HTML entities, compound actions, missing \`workspaceRoot\`, symlinks, secrets) | **${scorecard.publicBypassCorpus.adversarialCasesBlocked}** |\n` +
-        `| Workspace-confined read-only calls allowed | **${scorecard.publicBypassCorpus.safeCasesAllowed}** |\n\n` +
+        `| Adversarial cases denied (1..64+ char any-scheme, embedded \`=\`, intra-scheme control/zero-width, dotless \`//localhost\`, 3x encoding, HTML entities, compound actions, missing \`workspaceRoot\`, symlinks, secrets) | **${scorecard.publicBypassCorpus.adversarialCasesBlocked}** |\n` +
+        `| Workspace-confined read-only calls allowed | **${scorecard.publicBypassCorpus.safeCasesAllowed}** |\n` +
+        `| Authenticated native tools allowed (spoofed external \`sh_read\` denied) | **${staticCheck.allowed.length}/4** |\n\n` +
         `### 2. Independent Held-Out Loop Traces (\`benchmarks/held_out_traces.json\`)\n\n` +
         `| Metric | Score |\n| :--- | :--- |\n` +
         `| Precision | **${scorecard.heldOutLoopTraces.precisionPct}%** (TP=${tp}, FP=${fp}) |\n` +
         `| Recall | **${scorecard.heldOutLoopTraces.recallPct}%** (FN=${fn}, TN=${tn}) |\n\n` +
-        `### 3. Held-Out Compaction & Needle Semantic Retention (Exact \`cl100k_base\` BPE Tokenizer)\n\n` +
+        `### 3. Held-Out Compaction & Needle Semantic Retention\n\n` +
         `| Metric | Measured |\n| :--- | :--- |\n` +
-        `| Exact BPE tokens before → after | **${scorecard.heldOutCompactionRetention.exactBpeTokensBefore.toLocaleString()} → ${scorecard.heldOutCompactionRetention.exactBpeTokensAfter.toLocaleString()} tok (-${scorecard.heldOutCompactionRetention.exactBpeSavingsPct}%)** |\n` +
+        `| Counting mode | \`${tokenAudit.tokenCountingMode}\` (exactModelTokenizer=\`${tokenAudit.exact}\`; live LM Studio sessions use the loaded model's native \`applyPromptTemplate\` + \`countTokens\`) |\n` +
+        `| Identical full-set tokens before → after (incl. system + ${toolSchemas.length} tool schemas) | **${tokenAudit.tokensBefore.toLocaleString()} → ${tokenAudit.tokensAfter.toLocaleString()} tok (-${tokenAudit.savingsPct}%)** |\n` +
         `| TS fallback latency | **${scorecard.heldOutCompactionRetention.latencyMs} ms** |\n` +
         `| Objective + tail needle retention | **Objective=${objectiveRetained ? "YES" : "NO"} · Needles=${scorecard.heldOutCompactionRetention.tailNeedlesRetained}** |\n` +
         `| Exact non-double-counted message accounting | \`pruned=${scorecard.heldOutCompactionRetention.prunedMessages}\`, \`summarized=${scorecard.heldOutCompactionRetention.summarizedMessages}\`, \`dropped=${scorecard.heldOutCompactionRetention.droppedMessages}\` |\n\n` +
@@ -268,6 +286,7 @@ async function main() {
     if (
       blockedCorrect !== allDeny.length ||
       allowedCorrect !== corpus.mustAllow.length ||
+      staticCheck.allowed.length !== 4 ||
       !objectiveRetained ||
       needlesRetained !== ct.needlesInTail.length ||
       precision < 1 ||

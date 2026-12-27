@@ -7,7 +7,7 @@ import { StringDecoder } from "node:string_decoder";
 import { getStateRoot } from "./scope";
 
 export const EXPECTED_DAEMON_PROTOCOL = 3;
-export const EXPECTED_HARNESS_VERSION = "3.0.1";
+export const EXPECTED_HARNESS_VERSION = "3.1.0";
 
 export function resolveRustBinPath(): string {
   return (
@@ -406,6 +406,19 @@ export async function writeLineWithBackpressure(
   });
 }
 
+/**
+ * Writes an explicit `op: "cancel"` JSON-RPC frame awaiting `drain` on backpressured streams.
+ */
+export async function sendCancelWithBackpressure(
+  stream: NodeJS.WritableStream,
+  cancelId: string,
+  targetId: string,
+  timeoutMs = 1_500,
+): Promise<boolean> {
+  const line = `${JSON.stringify({ id: cancelId, op: "cancel", target_id: targetId })}\n`;
+  return writeLineWithBackpressure(stream, line, timeoutMs);
+}
+
 class RustDaemonClient {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private procBinPath = "";
@@ -414,6 +427,7 @@ class RustDaemonClient {
   private stderrRing = "";
   private nextId = 1;
   private pending = new Map<string, PendingDaemonCall>();
+  private inFlightCancels = new Set<Promise<void>>();
   private handshakePromise: Promise<boolean> | null = null;
   private protocolVerified = false;
   private lastWarning: string | null = null;
@@ -536,13 +550,40 @@ class RustDaemonClient {
     }
   }
 
-  private sendCancel(child: ChildProcessWithoutNullStreams, targetId: string): void {
+  private sendCancel(child: ChildProcessWithoutNullStreams, targetId: string): Promise<boolean> {
     const cancelId = `cancel-${this.nextId++}`;
-    void writeLineWithBackpressure(
-      child.stdin,
-      `${JSON.stringify({ id: cancelId, op: "cancel", target_id: targetId })}\n`,
-      1_500,
-    );
+    const cancelWork = (async (): Promise<boolean> => {
+      if (child.killed || child.exitCode !== null || child.stdin.destroyed) {
+        return false;
+      }
+      let resolveAck!: (ok: boolean) => void;
+      const ackPromise = new Promise<boolean>((resolve) => {
+        resolveAck = resolve;
+      });
+      const ackTimer = setTimeout(() => {
+        this.pending.delete(cancelId);
+        resolveAck(false);
+      }, 1_500);
+      this.pending.set(cancelId, {
+        resolve: () => resolveAck(true),
+        reject: () => resolveAck(true),
+        timer: ackTimer,
+      });
+
+      const wrote = await sendCancelWithBackpressure(child.stdin, cancelId, targetId, 1_500);
+      if (!wrote) {
+        clearTimeout(ackTimer);
+        this.pending.delete(cancelId);
+        return false;
+      }
+      await ackPromise;
+      return true;
+    })();
+
+    const tracked = cancelWork.then(() => undefined, () => undefined);
+    this.inFlightCancels.add(tracked);
+    void tracked.finally(() => this.inFlightCancels.delete(tracked));
+    return cancelWork;
   }
 
   private async rawCall<T>(
@@ -569,12 +610,14 @@ class RustDaemonClient {
     const timer = setTimeout(() => {
       this.pending.delete(id);
       this.consecutiveTimeouts++;
-      this.sendCancel(child, id);
-      if (this.consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS) {
-        this.lastWarning = "Rust daemon timed out repeatedly — recycling daemon cleanly.";
-        this.shutdown();
-      }
-      resolvePending(null);
+      void (async () => {
+        await this.sendCancel(child, id);
+        if (this.consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS) {
+          this.lastWarning = "Rust daemon timed out repeatedly — recycling daemon cleanly.";
+          await this.shutdownAsync();
+        }
+        resolvePending(null);
+      })();
     }, timeoutMs);
 
     this.pending.set(id, {
@@ -635,6 +678,13 @@ class RustDaemonClient {
     return this.rawCall<T>(child, payload, effectiveTimeout);
   }
 
+  async shutdownAsync(): Promise<void> {
+    if (this.inFlightCancels.size > 0) {
+      await Promise.allSettled(Array.from(this.inFlightCancels));
+    }
+    this.shutdown();
+  }
+
   shutdown(): void {
     if (this.proc) {
       const p = this.proc;
@@ -675,6 +725,10 @@ export function getRustBridgeWarning(): string | null {
 
 export function shutdownRustDaemon(): void {
   daemonSingleton.shutdown();
+}
+
+export async function shutdownRustDaemonAsync(): Promise<void> {
+  await daemonSingleton.shutdownAsync();
 }
 
 export async function callRustCompactAsync<T>(
@@ -735,8 +789,19 @@ export async function callRustCompactAsync<T>(
         finish(new Error(`Invalid JSON from Rust bridge: ${String(e)}`));
       }
     });
-    child.stdin.write(JSON.stringify(payload));
-    child.stdin.end();
+    void (async () => {
+      const wrote = await writeLineWithBackpressure(child.stdin, JSON.stringify(payload), timeoutMs);
+      if (!wrote) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Ignore
+        }
+        finish(new Error("silicon-harness --compact-stdin backpressure write failed"));
+        return;
+      }
+      child.stdin.end();
+    })();
   });
 }
 

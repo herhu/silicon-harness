@@ -1,11 +1,11 @@
 {
   "repo": "herhu/harness-compact",
-  "commit": "fc5876fe66506b7ea776c3223d40ffc15d816326",
-  "harnessVersion": "3.0.1",
+  "commit": "3095f7b4b403a8eaf6fb1f1e1ff61abe6d9160e4",
+  "harnessVersion": "3.1.0",
   "protocolVersion": 3,
-  "releaseUrl": "https://github.com/herhu/harness-compact/releases/tag/v3.0.1",
+  "releaseUrl": "https://github.com/herhu/harness-compact/releases/tag/v3.1.0",
   "releaseDigests": {
-    "darwin-arm64": "263fe3c9778523eb6d9c8af412b66ec4d2f9bbef52aa3f25e0b9849b2a875e8d",
-    "linux-x64": "6ab5a7cb112872f8861606aee4d85c8c4b606a5988f8edfc4cef40125af39dfb"
+    "darwin-arm64": "79326c306178ffe1723dc470017c3fbd13e1cb99aae94e1a8953966a057405b0",
+    "linux-x64": "6e785f047e61ecff7d7e46d11031aaf19b6208326b02e490cb51ce872614397d"
   }
 }

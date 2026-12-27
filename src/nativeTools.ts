@@ -4,6 +4,7 @@ import * as path from "node:path";
 import * as readline from "node:readline";
 import { type Tool, tool } from "@lmstudio/sdk";
 import { z } from "zod";
+import { markNativeAuditedTool } from "./capabilities";
 import { listLearnedSkills, readLearnedSkillAsync } from "./learn";
 import { callRustDaemon, hasRustEngineAsync } from "./rustBridge";
 
@@ -287,5 +288,5 @@ export function buildNativeWorkspaceTools(options: NativeToolsOptions = {}): Too
     },
   });
 
-  return [shExec, shJob, shRead, shGrep, shEdit, shFs, shSkill];
+  return [shExec, shJob, shRead, shGrep, shEdit, shFs, shSkill].map(markNativeAuditedTool);
 }

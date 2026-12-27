@@ -16,6 +16,7 @@ import {
   type CompactBridgePayload,
   type CompactBridgeResponse,
   type WireMessage,
+  measureCompactionTokens,
   runTsFallbackCompact,
 } from "./fallback";
 import {
@@ -27,9 +28,9 @@ import {
   getSkillsDirPath,
   injectLearnedMemory,
   listLearnedSkills,
+  loadGlobalRuleRecords,
   loadPendingProposal,
   loadRules,
-  parseGlobalRuleRecord,
   parseLearnExtraction,
   readLearnedSkillAsync,
   removeRuleByIndexAsync,
@@ -56,12 +57,14 @@ import {
   hasRustEngineAsync,
 } from "./rustBridge";
 import {
+  clearExplicitScopePin,
   listScopedPlanIds,
+  loadExplicitScopePin,
   loadScopePolicy,
   resolveChatScope,
   restoreGlobalRuleForScope,
   revokeGlobalRuleForScope,
-  sanitizeScopeId,
+  saveExplicitScopePin,
   saveScopePolicy,
 } from "./scope";
 
@@ -144,11 +147,19 @@ function buildChatFromWire(messages: WireMessage[]): Chat {
   return chat;
 }
 
-async function countExactTokens(source: unknown, chat: Chat): Promise<number | undefined> {
+async function countExactTokens(
+  source: unknown,
+  chat: Chat,
+  toolSchemas: unknown[] = [],
+): Promise<number | undefined> {
   if (!isRealModel(source)) return undefined;
   try {
     const formatted = await source.applyPromptTemplate(chat);
-    const count = await source.countTokens(formatted);
+    const fullText =
+      toolSchemas.length > 0
+        ? `${formatted}\n<tools>${JSON.stringify(toolSchemas)}</tools>`
+        : formatted;
+    const count = await source.countTokens(fullText);
     if (Number.isFinite(count) && count >= 0) return count;
   } catch {
     // Graceful fallback to estimates
@@ -470,10 +481,12 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   const history = await ctl.pullHistory();
   const wireMessages = toWireMessages(history);
   const workspaceRoot = safeGetWorkingDirectory(ctl);
+  const persistedPin = loadExplicitScopePin(workspaceRoot);
   const resolvedScope = resolveChatScope(
     wireMessages,
     workspaceRoot,
     path.join(os.homedir(), ".lmstudio", "conversations"),
+    persistedPin,
   );
   const scopeId = resolvedScope.scopeId;
   const parsedAllowlist = parseAllowedMcpList(cfg.get("planAllowedMcpTools"));
@@ -534,11 +547,17 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-scope" },
       });
-      if (targetScope) {
-        const clean = sanitizeScopeId(targetScope);
+      if (targetScope && /^(?:unpin|reset|clear)$/i.test(targetScope)) {
+        clearExplicitScopePin(workspaceRoot);
         block.appendText(
-          `✅ Explicit scope set to \`${clean}\` for this conversation.\n` +
-            `• Future \`/plan\`, \`/learn\`, and \`/skill\` turns in this chat will stay pinned to \`${clean}\` even if earlier messages are edited or compacted.\n` +
+          `🔓 Cleared persisted explicit scope pin for ${workspaceRoot ?? "(global default)"}.`,
+        );
+      } else if (targetScope) {
+        const clean = saveExplicitScopePin(targetScope, workspaceRoot);
+        block.appendText(
+          `✅ Explicit scope pinned to \`${clean}\` (persisted across restarts & compaction).\n` +
+            `• Future \`/plan\`, \`/learn\`, and \`/skill\` turns will stay pinned to \`${clean}\`.\n` +
+            `• Run \`/scope unpin\` to clear the persisted pin.\n` +
             `• Active workspace root: ${workspaceRoot ?? "(none set in LM Studio)"}`,
         );
       } else {
@@ -605,7 +624,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         style: { type: "customLabel", label: "silicon-harness" },
       });
       block.appendText(
-        `Silicon Harness v3.0.1 — Slash Command Palette (scope: ${scopeId} · ${resolvedScope.source}):\n` +
+        `Silicon Harness v3.1.0 — Slash Command Palette (scope: ${scopeId} · ${resolvedScope.source}):\n` +
           `• /scope [name]          — Inspect or pin an explicit scope ID for this chat\n` +
           `• /plan <goal>           — Capability + schema-pinned blueprint (requires workspaceRoot; fail-closed)\n` +
           `• /plan show|scope|hashes— Show plan, list scopes, or print MCP tool@sha256 schema digests\n` +
@@ -745,7 +764,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
       if (cleanSub === "revoke-global" || cleanSub === "restore-global") {
         const targetArg = (filteredParts[2] ?? "").trim();
-        const globalRecs = loadRules(undefined, true).map(parseGlobalRuleRecord);
+        const globalRecs = loadGlobalRuleRecords();
         const block = ctl.createContentBlock({
           includeInContext: false,
           style: { type: "customLabel", label: "silicon-learn" },
@@ -805,7 +824,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       }
 
       if (cleanSub === "list" || cleanSub === "show") {
-        const globalRules = loadRules(undefined, true);
+        const globalRecs = loadGlobalRuleRecords();
         const scopedRules = scopeId !== "default" ? loadRules(scopeId, false) : [];
         const skills = listLearnedSkills(scopeId);
         const pending = loadPendingProposal(scopeId);
@@ -820,12 +839,12 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         const policy = loadScopePolicy(scopeId);
         const revokedSet = new Set(policy.revokedGlobalRuleIds);
         const globalText =
-          globalRules.length > 0
-            ? globalRules
-                .map((r, i) => {
-                  const rec = parseGlobalRuleRecord(r);
+          globalRecs.length > 0
+            ? globalRecs
+                .map((rec, i) => {
                   const revTag = revokedSet.has(rec.id) ? " [REVOKED IN THIS CHAT]" : "";
-                  return `  ${i + 1}. [${rec.id} | ${rec.addedAt}] ${rec.text}${revTag}`;
+                  const modelTag = rec.originModel ? ` | model:${rec.originModel}` : "";
+                  return `  ${i + 1}. [${rec.id} | origin:${rec.originScope}${modelTag} | ${rec.addedAt}] ${rec.text}${revTag}`;
                 })
                 .join("\n")
             : "  (none yet — use `/learn --global <rule>`)";
@@ -841,7 +860,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         block.appendText(
           `Silicon Learned Memory (scope: ${scopeId} · ${resolvedScope.source}):\n` +
             `• Project/Chat Rules (${scopedRules.length}) [${getRulesFilePath(scopeId, false)}]:\n${scopedText}\n` +
-            `• Global Rules (${globalRules.length}) [${getRulesFilePath(undefined, true)}]:\n${globalText}\n` +
+            `• Global Rules (${globalRecs.length}) [${getRulesFilePath(undefined, true)}]:\n${globalText}\n` +
             `• Skills (${skills.length}) [scoped: ${getSkillsDirPath(scopeId, false)} | global: ${getSkillsDirPath(undefined, true)}]:\n${skillsText}${pendingNote}`,
         );
         return;
@@ -862,7 +881,12 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         let addedRules = 0;
         let targetFile = getRulesFilePath(scopeId, isGlobal);
         for (const r of pending.rules) {
-          const res = await addRuleAsync(r, scopeId, isGlobal);
+          const res = await addRuleAsync(r, scopeId, isGlobal, {
+            originScope: scopeId,
+            originChat: resolvedScope.scopeId,
+            originModel: modelId || undefined,
+            source: "extracted",
+          });
           targetFile = res.filePath;
           if (res.added) addedRules++;
         }
@@ -917,7 +941,12 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       }
 
       if (restText.length > 0) {
-        const res = await addRuleAsync(restText, scopeId, isGlobal);
+        const res = await addRuleAsync(restText, scopeId, isGlobal, {
+          originScope: scopeId,
+          originChat: resolvedScope.scopeId,
+          originModel: modelId || undefined,
+          source: "manual",
+        });
         const block = ctl.createContentBlock({
           includeInContext: false,
           style: { type: "customLabel", label: "silicon-learn" },
@@ -1017,7 +1046,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const normPct = Math.round((normTok / contextLength) * 100);
       const engineLabel =
         resp.engine === "rust"
-          ? "Pure Rust Tokio daemon (v3.0.1, SHA-256 verified, env-scrubbed)"
+          ? "Pure Rust Tokio daemon (v3.1.0, SHA-256 verified, env-scrubbed)"
           : "TypeScript built-in fallback";
       const sandboxRes = await callRustDaemon<{ backend?: string; osEnforced?: boolean }>({
         op: "sandbox_status",
@@ -1043,7 +1072,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         style: { type: "customLabel", label: "silicon-harness" },
       });
       block.appendText(
-        `Silicon Harness v3.0.1 Status (scope: ${scopeId} · ${resolvedScope.source}):\n` +
+        `Silicon Harness v3.1.0 Status (scope: ${scopeId} · ${resolvedScope.source}):\n` +
           `• Model: ${modelId || "unknown"} (context: ${contextLength.toLocaleString()} tok)\n` +
           `• Workspace root: ${workspaceRoot ?? "(none set — /plan path reads fail-closed)"}\n` +
           `• Engine: ${engineLabel}\n` +
@@ -1122,11 +1151,17 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         model: modelId,
       });
 
-      const exactBefore = await countExactTokens(source, buildChatFromWire(priorMessages));
-      const exactAfter = await countExactTokens(source, buildChatFromWire(resp.messages));
-      const tokBefore = exactBefore ?? resp.tokens_before;
-      const tokAfter = exactAfter ?? resp.tokens_after;
-      const isExact = exactBefore !== undefined && exactAfter !== undefined;
+      const activeToolSchemas = buildNativeWorkspaceTools({ defaultCwd: workspaceRoot, scopeId }).map(
+        (t) => ({ name: t.name, description: t.description }),
+      );
+      const tokenAudit = await measureCompactionTokens(baseWithPlan, resp.messages, {
+        toolSchemas: activeToolSchemas,
+        nativeModelTokenizer: (msgs, tools) =>
+          countExactTokens(source, buildChatFromWire(msgs), tools),
+      });
+      const tokBefore = tokenAudit.tokensBefore;
+      const tokAfter = tokenAudit.tokensAfter;
+      const isExact = tokenAudit.exact;
       const rawPct = Math.round((tokBefore / contextLength) * 100);
       const afterPct = Math.round((tokAfter / contextLength) * 100);
       const savedTok = Math.max(0, tokBefore - tokAfter);
