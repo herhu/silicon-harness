@@ -465,7 +465,7 @@ final class HudModel: ObservableObject {
             let activeTok = sidebarTok > 0 ? sidebarTok : estimatedActive
 
             let rawName = meta.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let chatName = rawName.isEmpty ? target.deletingPathExtension().lastPathComponent : rawName
+            let chatName = rawName.isEmpty ? "Unnamed Chat" : rawName
             let updatedMs = max(meta.userLastMessagedAt ?? 0, meta.assistantLastMessagedAt ?? 0, targetMtimeMs)
             let parsed = ParsedLmsChatMeta(
                 filePath: target.path,
@@ -532,9 +532,10 @@ final class HudModel: ObservableObject {
             next.modelId = meta.modelId
         }
 
-        // Restore exact llama.cpp telemetry (KV, TTFT, SPD, memories) bound to this conversation or hud-sessions.json
+        // Restore exact llama.cpp telemetry (KV, TTFT, SPD, memories) bound to this conversation or hud-sessions.json.
+        // Use a 2-minute window or promptCount match so LM Studio's delayed .conversation.json flush never overwrites live GPU metrics.
         let matched = liveByConvPath[meta.filePath] ?? findMatchingCachedHud(for: meta)
-        if let matched, matched.updatedAtMs + 5_000 >= meta.updatedMs {
+        if let matched, (matched.updatedAtMs + 120_000 >= meta.updatedMs || (matched.promptCount >= meta.userPrompts && matched.contextTokens > 0)) {
             next.contextTokens = matched.contextTokens > 0 ? matched.contextTokens : meta.activeTokenCount
             next.kvKeepPct = matched.kvKeepPct
             next.ttftSec = matched.ttftSec
