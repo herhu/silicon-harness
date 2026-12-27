@@ -807,4 +807,34 @@ describe("/project sandboxed coding workspace, write confinement, project skills
     const typo = matchSlashTypo("/ntoch");
     assert.ok(typo && typo.includes("/notch"));
   });
+
+  it("avoids per-chunk watchdog token overcounting and gives code-authoring turns full thinking budget", () => {
+    const wd = new ThinkingLoopWatchdog(384);
+    for (let i = 0; i < 300; i++) {
+      // Vary chunks so phrase repetition does not trigger — strictly testing token counting
+      const trip = wd.feed(`${i % 10}a`, 0);
+      assert.equal(trip, null);
+    }
+    assert.equal(wd.totalReasoningTokens, 150);
+
+    const codePhase = selectAdaptivePhase(
+      "Write a concise TypeScript function parsePort(raw: string): number",
+      3000,
+    );
+    assert.equal(codePhase.phase, "deep_reason");
+    assert.equal(codePhase.reason, "code-authoring");
+    assert.equal(codePhase.thinkingCap, 3000);
+
+    const fastPhase = selectAdaptivePhase("continue", 3000);
+    assert.equal(fastPhase.phase, "fast_exec");
+    assert.equal(fastPhase.thinkingCap, 384);
+
+    const forcedFast = selectAdaptivePhase(
+      "Write a concise TypeScript function parsePort(raw: string): number",
+      3000,
+      { forcePhase: "fast_exec" },
+    );
+    assert.equal(forcedFast.phase, "fast_exec");
+    assert.equal(forcedFast.thinkingCap, 384);
+  });
 });

@@ -1251,7 +1251,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const dInfo = getRustDaemonInfo();
       const engineLine =
         resp.engine === "rust"
-          ? `Rust Tokio daemon (v${dInfo.version || HARNESS_VERSION}, proto ${dInfo.protocol || 5}, warm ~0.15ms RPC)`
+          ? `Rust Tokio daemon (v${dInfo.version || HARNESS_VERSION}, proto ${dInfo.protocol || 5}, warm persistent IPC)`
           : "TypeScript built-in fallback";
       const sleepModeStr = !cfg.get("sleepConsolidation")
         ? "off"

@@ -9,6 +9,9 @@ export interface PhaseDecision {
 const DEEP_INTENT_RE =
   /\b(why|analyze|analyse|explain|architect|design|plan|compare|trade-?off|debug|root\s*cause|reverse|decompile|security|audit|strategy|investigate|prove|theorem|race\s*condition|how\s+does)\b/i;
 
+const CODE_AUTHORING_RE =
+  /\b(write|implement|create|build|code|scaffold|fix|patch|refactor|function|class|component|script|endpoint|parser|regex)\b/i;
+
 const EXPLORE_PUSHBACK_RE =
   /\b(too\s+basic|really\s+basic|generic|obvious|boring|out\s+of\s+(?:the\s+)?box|deeper|brainstorm|creative|unconventional|novel|non-?obvious|blow\s*my\s*mind|more\s+ideas)\b/i;
 
@@ -52,8 +55,14 @@ export function selectAdaptivePhase(
   }
   if (
     FAST_EXEC_RE.test(trimmed) ||
-    (options.hasActiveApprovedPlan && trimmed.length < 140 && !DEEP_INTENT_RE.test(trimmed)) ||
-    (trimmed.length > 0 && trimmed.length <= 48 && !DEEP_INTENT_RE.test(trimmed))
+    (options.hasActiveApprovedPlan &&
+      trimmed.length < 140 &&
+      !DEEP_INTENT_RE.test(trimmed) &&
+      !CODE_AUTHORING_RE.test(trimmed)) ||
+    (trimmed.length > 0 &&
+      trimmed.length <= 48 &&
+      !DEEP_INTENT_RE.test(trimmed) &&
+      !CODE_AUTHORING_RE.test(trimmed))
   ) {
     return {
       phase: "fast_exec",
@@ -61,8 +70,12 @@ export function selectAdaptivePhase(
       thinkingCap: fastCap,
     };
   }
+  if (CODE_AUTHORING_RE.test(trimmed)) {
+    return { phase: "deep_reason", reason: "code-authoring", thinkingCap: fullCap };
+  }
   if (DEEP_INTENT_RE.test(trimmed) || trimmed.length > 180) {
     return { phase: "deep_reason", reason: "deep-analysis", thinkingCap: fullCap };
   }
-  return { phase: "fast_exec", reason: "default-fast", thinkingCap: fastCap };
+  const defaultFastCap = fullCap === 0 ? 0 : Math.min(fullCap, 768);
+  return { phase: "fast_exec", reason: "default-fast", thinkingCap: defaultFastCap };
 }

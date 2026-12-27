@@ -27,6 +27,8 @@ function normalizeClause(s: string): string {
 export class ThinkingLoopWatchdog {
   private readonly maxThinkingTokens: number;
   private reasoningTokens = 0;
+  private fallbackChars = 0;
+  private fallbackAccountedTokens = 0;
   private buffer = "";
   private clauseCounts = new Map<string, number>();
   private ditherHits = 0;
@@ -59,7 +61,15 @@ export class ThinkingLoopWatchdog {
       return null;
     }
 
-    const tokInc = tokensCount > 0 ? tokensCount : Math.ceil(chunk.length / 4);
+    let tokInc: number;
+    if (tokensCount > 0) {
+      tokInc = tokensCount;
+    } else {
+      this.fallbackChars += chunk.length;
+      const totalEst = Math.floor(this.fallbackChars / 4);
+      tokInc = Math.max(0, totalEst - this.fallbackAccountedTokens);
+      this.fallbackAccountedTokens = totalEst;
+    }
     this.reasoningTokens += tokInc;
     this.buffer += chunk;
 
