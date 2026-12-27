@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Chat } from "@lmstudio/sdk";
 import type { WireMessage } from "./fallback";
+import { publishLiveHud } from "./hud";
 import { redactSecrets } from "./redact";
 import { callRustDaemon, writeFileAtomic } from "./rustBridge";
 import { getStateRoot, sanitizeScopeId } from "./scope";
@@ -848,6 +849,16 @@ export class SleepScheduler {
 
     this.sleeping = true;
     this.preemptedFlag = false;
+    publishLiveHud(
+      {
+        state: "sleeping",
+        mode: "SLEEP",
+        scopeId,
+        memoriesPending: pending.pendingTotal,
+        statusLine: `Dreaming: distilling ${pending.episodes.length} episode(s)...`,
+      },
+      true,
+    );
     try {
       const chat = Chat.empty();
       chat.append("user", buildConsolidationPrompt(pending.episodes));
@@ -890,6 +901,17 @@ export class SleepScheduler {
         items: extracted,
       });
       invalidateFrozenRecall(scopeId);
+      const remainingPending = Math.max(0, pending.pendingTotal - commit.consolidatedEpisodes);
+      publishLiveHud(
+        {
+          state: "idle",
+          scopeId,
+          memoriesConsolidated: commit.totalActiveMemories,
+          memoriesPending: remainingPending,
+          statusLine: `Sleep complete (+${commit.insertedMemories} memories)`,
+        },
+        true,
+      );
 
       const deadEnds = extracted.filter((i) => i.kind === "dead_end").length;
       return {
@@ -932,6 +954,7 @@ export class SleepScheduler {
     } finally {
       this.activeSleepPred = null;
       this.sleeping = false;
+      publishLiveHud({ state: "idle", statusLine: "Ready" }, true);
     }
   }
 }

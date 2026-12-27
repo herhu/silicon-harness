@@ -69,6 +69,12 @@ import {
   recallMemories,
   recordEpisode,
 } from "../src/sleep";
+import {
+  formatBottomHudCard,
+  getLiveHudPath,
+  publishLiveHud,
+  resetHudThrottleForTest,
+} from "../src/hud";
 import { matchSlashTypo, predictProactiveTip } from "../src/suggestions";
 
 const TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "silicon-harness-v4-test-"));
@@ -595,5 +601,73 @@ describe("Sleep-Phase Memory Consolidation (Hippocampal Daemon): compression, KV
       else process.env.SILICON_HARNESS_BIN = origBin;
       shutdownRustDaemon();
     }
+  });
+});
+
+describe("Live HUD telemetry emitter & Option 1 bottom footer card", () => {
+  it("writes live-hud.json atomically with throttling, force override, and formats full/sparse footer cards", () => {
+    resetHudThrottleForTest();
+    const hudPath = getLiveHudPath();
+    if (fs.existsSync(hudPath)) fs.unlinkSync(hudPath);
+
+    const first = publishLiveHud(
+      {
+        state: "generating",
+        mode: "FAST",
+        workspaceName: "silicon-harness",
+        scopeId: "hud-test",
+        sessionStartedAtMs: Date.now() - 14 * 60_000,
+        promptCount: 6,
+        contextTokens: 23400,
+        contextLength: 64300,
+        contextPct: 36,
+        kvKeepPct: 100,
+        ttftSec: 0.8,
+        tokensPerSec: 15.3,
+        memoriesConsolidated: 4,
+        memoriesPending: 2,
+      },
+      true,
+    );
+    assert.equal(fs.existsSync(hudPath), true);
+    const disk1 = JSON.parse(fs.readFileSync(hudPath, "utf8")) as { contextTokens: number; state: string };
+    assert.equal(disk1.contextTokens, 23400);
+    assert.equal(disk1.state, "generating");
+
+    // Non-forced update within 200ms throttle window should skip disk write
+    publishLiveHud({ contextTokens: 24000, state: "thinking" }, false);
+    const diskThrottled = JSON.parse(fs.readFileSync(hudPath, "utf8")) as { contextTokens: number; state: string };
+    assert.equal(diskThrottled.contextTokens, 23400);
+
+    // Forced update bypasses throttle immediately
+    publishLiveHud({ contextTokens: 24500, state: "idle" }, true);
+    const diskForced = JSON.parse(fs.readFileSync(hudPath, "utf8")) as { contextTokens: number; state: string };
+    assert.equal(diskForced.contextTokens, 24500);
+    assert.equal(diskForced.state, "idle");
+
+    const fullCard = formatBottomHudCard(first);
+    assert.ok(fullCard.includes("silicon-harness"));
+    assert.ok(fullCard.includes("6 prompts"));
+    assert.ok(fullCard.includes("4 mem (2 pend)"));
+    assert.ok(fullCard.includes("36%"));
+    assert.ok(fullCard.includes("23.4k / 64.3k"));
+    assert.ok(fullCard.includes("KV ~100%"));
+    assert.ok(fullCard.includes("TTFT 0.8s"));
+    assert.ok(fullCard.includes("15.3 tok/s"));
+    assert.ok(fullCard.includes("⚡ FAST"));
+
+    const sparseCard = formatBottomHudCard({
+      ...first,
+      kvKeepPct: undefined,
+      ttftSec: undefined,
+      tokensPerSec: undefined,
+      promptCount: 1,
+      mode: "SLEEP",
+    });
+    assert.ok(sparseCard.includes("1 prompt "));
+    assert.ok(!sparseCard.includes("KV ~"));
+    assert.ok(!sparseCard.includes("TTFT"));
+    assert.ok(!sparseCard.includes("tok/s"));
+    assert.ok(sparseCard.includes("💤 SLEEP"));
   });
 });

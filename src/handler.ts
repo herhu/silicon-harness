@@ -27,6 +27,12 @@ import {
   runTsFallbackCompact,
 } from "./fallback";
 import {
+  type HudMode,
+  formatBottomHudCard,
+  getSessionStartMs,
+  publishLiveHud,
+} from "./hud";
+import {
   addRule,
   buildLearnExtractionPrompt,
   clearAllRules,
@@ -1114,12 +1120,36 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     }
   };
 
+  const hudMemCounts = { consolidated: 0, pending: 0 };
+  const hudWorkspaceName = workspaceRoot ? path.basename(workspaceRoot) : scopeId;
+  const hudPromptCount = wireMessages.filter((m) => m.role === "user").length;
+  const hudSessionStartMs = getSessionStartMs(scopeId);
+  if (cfg.get("sleepConsolidation")) {
+    void listMemories(scopeId, workspaceRoot, 50)
+      .then((m) => {
+        hudMemCounts.consolidated = m.memories.length;
+        hudMemCounts.pending = m.pendingEpisodes;
+      })
+      .catch(() => {});
+  }
+
   const toolPluginMap = buildToolPluginMap(effectiveTools);
   const turnToolEvents: ToolEpisodeEvent[] = [];
   const resilientTools = wrapToolsForResilience(effectiveTools, ctl, {
     maxIdenticalCalls: 3,
     maxToolOutputChars: DEFAULT_MAX_TOOL_OUTPUT_CHARS,
-    onToolStatus: (text) => setHudText("loading", text),
+    onToolStatus: (text) => {
+      setHudText("loading", text);
+      const toolMatch = text.match(/'([^']+)'/);
+      publishLiveHud(
+        {
+          state: "tool",
+          activeTool: toolMatch?.[1],
+          statusLine: text,
+        },
+        true,
+      );
+    },
     onToolEvent: (ev) => {
       if (turnToolEvents.length < 12) turnToolEvents.push(ev);
     },
@@ -1220,8 +1250,47 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   const rawPct = Math.round((rawTok / contextLength) * 100);
   const sentPct = Math.round((sentTok / contextLength) * 100);
 
+  let hudMode: HudMode = exploreCmd
+    ? exploreCmd.mode === "deep"
+      ? "EXPLORE_DEEP"
+      : exploreCmd.mode === "fuse"
+        ? "FUSE"
+        : "EXPLORE"
+    : isReadOnlyPlanMode
+      ? "PLAN"
+      : phase.phase === "fast_exec"
+        ? "FAST"
+        : "DEEP";
+  const hudPlanStatus: "draft" | "approved" | "none" = activePlan
+    ? activePlan.status
+    : isPlanCreationTurn
+      ? "draft"
+      : "none";
+
   const prefillStartMs = Date.now();
   const logStartOffset = currentLogByteOffset();
+  publishLiveHud(
+    {
+      state: "prefilling",
+      mode: hudMode,
+      modelId,
+      workspaceName: hudWorkspaceName,
+      scopeId,
+      sessionStartedAtMs: hudSessionStartMs,
+      promptCount: hudPromptCount,
+      contextTokens: sentTok,
+      contextLength,
+      contextPct: sentPct,
+      prefillProgress: 0,
+      planStatus: hudPlanStatus,
+      memoriesConsolidated: hudMemCounts.consolidated,
+      memoriesPending: hudMemCounts.pending,
+      engine: compactResp.engine,
+      activeTool: undefined,
+      statusLine: `Prefilling ~${sentTok.toLocaleString()} tok...`,
+    },
+    true,
+  );
   const prefillStatus = ctl.createStatus({
     status: "loading",
     text: compactResp.compacted
@@ -1242,6 +1311,13 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     if (tel.kvKeepPct !== undefined) lastKvKeepPct = tel.kvKeepPct;
     const kvStr = lastKvKeepPct !== undefined ? ` · KV ~${lastKvKeepPct}%` : "";
     const speedStr = tel.tokPerSec !== undefined ? ` · ~${tel.tokPerSec} tok/s` : "";
+    publishLiveHud({
+      state: "prefilling",
+      prefillProgress: p,
+      kvKeepPct: lastKvKeepPct,
+      tokensPerSec: tel.tokPerSec,
+      statusLine: `Prefilling ${Math.round(p * 100)}%${kvStr}`,
+    });
     try {
       prefillStatus.setState({
         status: "loading",
@@ -1357,12 +1433,66 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   let genStartMs = Date.now();
   let lastHudUpdateMs = 0;
 
+  const finishTurnHud = (stats?: LLMPredictionStats) => {
+    if (stats) verifiedStats = stats;
+    const enginePromptTok = verifiedStats?.promptTokensCount;
+    const effectiveTok = enginePromptTok ?? sentTok;
+    const effectivePct = Math.round((effectiveTok / contextLength) * 100);
+    const ttftSec =
+      verifiedStats?.timeToFirstTokenSec ?? Math.max(0.1, (Date.now() - prefillStartMs) / 1000);
+    const tps = verifiedStats?.tokensPerSecond;
+    const finalPlanStatus: "draft" | "approved" | "none" = activePlan
+      ? activePlan.status
+      : isPlanCreationTurn
+        ? "draft"
+        : "none";
+
+    const finalState = publishLiveHud(
+      {
+        state: "idle",
+        mode: hudMode,
+        modelId,
+        workspaceName: hudWorkspaceName,
+        scopeId,
+        sessionStartedAtMs: hudSessionStartMs,
+        promptCount: hudPromptCount,
+        contextTokens: effectiveTok,
+        contextLength,
+        contextPct: effectivePct,
+        kvKeepPct: lastKvKeepPct,
+        ttftSec,
+        tokensPerSec: tps,
+        prefillProgress: 1,
+        activeTool: undefined,
+        planStatus: finalPlanStatus,
+        memoriesConsolidated: hudMemCounts.consolidated,
+        memoriesPending: hudMemCounts.pending,
+        engine: compactResp.engine,
+        statusLine: "Ready",
+      },
+      true,
+    );
+
+    if (cfg.get("showBottomHudCard") && !ctl.abortSignal.aborted) {
+      try {
+        const hudBlock = ctl.createContentBlock({
+          includeInContext: false,
+          style: { type: "customLabel", label: "silicon-hud", color: "blue" },
+        });
+        hudBlock.appendText(formatBottomHudCard(finalState));
+      } catch {
+        // Ignore UI footer errors
+      }
+    }
+  };
+
   const updateGenHud = (isThinking: boolean, customPrefix?: string) => {
     const now = Date.now();
     if (now - lastHudUpdateMs < 1200) return;
     lastHudUpdateMs = now;
     const elapsedSec = Math.max(0.5, (now - genStartMs) / 1000);
-    const tps = (genTokInRound / elapsedSec).toFixed(1);
+    const tpsNum = genTokInRound / elapsedSec;
+    const tps = tpsNum.toFixed(1);
     const modeTag =
       customPrefix ??
       (exploreCmd
@@ -1376,7 +1506,15 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     const detail = isThinking
       ? `Thinking ${watchdog.totalReasoningTokens.toLocaleString()}${capStr} tok`
       : `Generating ${genTokInRound} tok`;
-    setHudText("loading", `${modeTag} · Round ${currentRound} · ${detail} · ${tps} tok/s`);
+    const line = `${modeTag} · Round ${currentRound} · ${detail} · ${tps} tok/s`;
+    setHudText("loading", line);
+    publishLiveHud({
+      state: isThinking ? "thinking" : "generating",
+      mode: hudMode,
+      tokensPerSec: tpsNum,
+      activeTool: undefined,
+      statusLine: detail,
+    });
   };
 
   const recordTurnEpisodeAsync = () => {
@@ -1582,6 +1720,13 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
       if (watchdog.trip && !ctl.abortSignal.aborted) {
         markPrefillDone();
+        publishLiveHud(
+          {
+            state: "loop_caught",
+            statusLine: `Loop caught (${watchdog.trip.detail}) — recovering`,
+          },
+          true,
+        );
         const recovered = await runThinkingLoopRecovery(source, convergeWire, watchdog, ctl, {
           tools: [],
           isReadOnlyPlanMode: false,
@@ -1599,6 +1744,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         }
       }
       maybeShowRingDriftNote();
+      finishTurnHud(verifiedStats ?? pass1Stats);
       return;
     }
 
@@ -1679,6 +1825,13 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
     if (watchdog.trip && !ctl.abortSignal.aborted) {
       markPrefillDone();
+      publishLiveHud(
+        {
+          state: "loop_caught",
+          statusLine: `Loop caught (${watchdog.trip.detail}) — recovering`,
+        },
+        true,
+      );
       const recovered = await runThinkingLoopRecovery(source, compactResp.messages, watchdog, ctl, {
         tools: [],
         isReadOnlyPlanMode: !exploreCmd && isReadOnlyPlanMode,
@@ -1699,6 +1852,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     recordTurnEpisodeAsync();
     maybeShowRingDriftNote();
     if (!exploreCmd) maybeShowProactiveTip();
+    finishTurnHud(verifiedStats);
     return;
   }
 
@@ -1721,6 +1875,14 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
             );
             if (verdict.allowed) controller.allow();
             else {
+              publishLiveHud(
+                {
+                  state: "plan_blocked",
+                  activeTool: req.name,
+                  statusLine: `Blocked ${req.name} in /plan mode`,
+                },
+                true,
+              );
               ctl.createStatus({ status: "error", text: `🔒 ${verdict.reason}` });
               controller.deny(verdict.reason ?? "Blocked in read-only /plan mode.");
             }
@@ -1812,6 +1974,13 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
   if (watchdog.trip && !ctl.abortSignal.aborted) {
     markPrefillDone();
+    publishLiveHud(
+      {
+        state: "loop_caught",
+        statusLine: `Loop caught (${watchdog.trip.detail}) — recovering`,
+      },
+      true,
+    );
     const recovered = await runThinkingLoopRecovery(source, compactResp.messages, watchdog, ctl, {
       tools: resilientTools,
       isReadOnlyPlanMode,
@@ -1826,6 +1995,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   recordTurnEpisodeAsync();
   maybeShowRingDriftNote();
   maybeShowProactiveTip();
+  finishTurnHud(verifiedStats);
   } finally {
     try {
       toolSession?.[Symbol.dispose]?.();

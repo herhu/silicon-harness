@@ -97,6 +97,16 @@ export const configSchematics = createConfigSchematics()
     10,
   )
   .field(
+    "showBottomHudCard",
+    "boolean",
+    {
+      displayName: "Bottom HUD Footer Card",
+      subtitle:
+        "Displays a compact 2-line Context / KV / Memory card at the bottom of each reply (0 context tokens; complements Silicon Notch on macOS).",
+    },
+    true,
+  )
+  .field(
     "proactiveCommandTips",
     "boolean",
     {
