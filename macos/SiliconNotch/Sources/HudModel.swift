@@ -138,6 +138,9 @@ final class HudModel: ObservableObject {
     @Published var activeProjectArtifacts: ProjectArtifacts = ProjectArtifacts(hasAgentsMd: false, agentsPath: nil, skillFiles: [])
     @Published var isModalOpen: Bool = false
     @Published var autoSendEnabled: Bool = UserDefaults.standard.bool(forKey: "siliconNotch.autoSendEnabled")
+    @Published var currentVerb: String = ""
+    private var lastVerbState: String = "idle"
+    private var lastVerbRotateMs: Double = 0
 
     private let stateDirURL: URL
     private let hudFileURL: URL
@@ -238,6 +241,7 @@ final class HudModel: ObservableObject {
         if let meta = latestLmsMeta {
             applyLmsMeta(meta)
         }
+        syncVerb(force: false)
         refreshPlansAndProjects()
         updateElapsedLabel()
     }
@@ -565,7 +569,40 @@ final class HudModel: ObservableObject {
         Self.shortenModelName(snapshot.modelId)
     }
 
+    var isActiveAnimationState: Bool {
+        snapshot.state != "idle"
+    }
+
+    var collapsedWingWidth: CGFloat {
+        isActiveAnimationState ? 142 : 78
+    }
+
+    func syncVerb(force: Bool) {
+        let state = snapshot.state
+        if state == "idle" {
+            if !currentVerb.isEmpty { currentVerb = "" }
+            lastVerbState = "idle"
+            return
+        }
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+        if force || state != lastVerbState || currentVerb.isEmpty || (nowMs - lastVerbRotateMs) >= 2_700 {
+            lastVerbState = state
+            lastVerbRotateMs = nowMs
+            currentVerb = SpinnerVerbs.nextVerb(for: state, avoiding: currentVerb)
+        }
+    }
+
     var displaySubtitle: String {
+        if isActiveAnimationState && !currentVerb.isEmpty {
+            if snapshot.statusLine.lowercased().hasPrefix(currentVerb.lowercased()) {
+                return snapshot.statusLine
+            }
+            let suffix = currentVerb.hasSuffix("!") ? "" : "…"
+            if snapshot.statusLine == "Ready" || snapshot.statusLine.isEmpty {
+                return "\(currentVerb)\(suffix)"
+            }
+            return "\(currentVerb)\(suffix) · \(snapshot.statusLine)"
+        }
         if snapshot.statusLine == "Ready" && !shortModelName.isEmpty {
             return "Live · \(shortModelName)"
         }
@@ -615,6 +652,7 @@ final class HudModel: ObservableObject {
                 }
                 self.refreshLoadedModelContext(force: false)
                 self.refreshActiveLmsConversation(force: false, preferSelectedConfig: false)
+                self.syncVerb(force: false)
                 self.updateElapsedLabel()
             }
         }
@@ -858,21 +896,26 @@ final class HudModel: ObservableObject {
     }
 
     var wingReadoutText: String {
+        let verb = currentVerb.isEmpty ? SpinnerVerbs.nextVerb(for: snapshot.state, avoiding: "") : currentVerb
         switch snapshot.state {
-        case "sleeping": return "zzz"
-        case "loop_caught": return "LOOP"
-        case "plan_blocked": return "LOCK"
-        case "tool": return "EXEC"
+        case "sleeping":
+            return "\(verb)…"
+        case "loop_caught":
+            return verb.isEmpty ? "Untangling!" : verb
+        case "plan_blocked":
+            return verb.isEmpty ? "Shielded!" : verb
+        case "tool":
+            return "\(verb)…"
         case "prefilling":
             let pct = Int(round((snapshot.prefillProgress ?? 0) * 100))
-            return "PF \(pct)%"
+            return pct > 0 ? "\(verb) \(pct)%" : "\(verb)…"
         case "generating":
             if let tps = snapshot.tokensPerSec, tps > 0 {
-                return "\(Int(round(tps)))t/s"
+                return "\(verb) · \(Int(round(tps)))t"
             }
-            return "\(Int(round(snapshot.contextPct)))%"
+            return "\(verb)…"
         case "thinking":
-            return "THK"
+            return "\(verb)…"
         default:
             return "\(Int(round(snapshot.contextPct)))%"
         }

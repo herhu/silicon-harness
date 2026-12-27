@@ -6,11 +6,13 @@ struct NotchIslandView: View {
     @ObservedObject var model: HudModel
 
     static let expandedWidth: CGFloat = 492
-    static let panelWidth: CGFloat = 516
+    static let panelWidth: CGFloat = 524
     static let panelHeight: CGFloat = 312
 
     private var collapsedWidth: CGFloat {
-        model.hasHardwareNotch ? model.notchWidth + 146 : 210
+        model.hasHardwareNotch
+            ? (model.notchWidth + model.collapsedWingWidth * 2)
+            : (model.isActiveAnimationState ? 276 : 210)
     }
 
     private var collapsedHeight: CGFloat {
@@ -76,31 +78,68 @@ struct NotchIslandView: View {
             .padding(.top, model.hasHardwareNotch ? 0 : 6)
             .animation(.spring(response: 0.26, dampingFraction: 0.82), value: model.isExpanded)
             .animation(.spring(response: 0.24, dampingFraction: 0.84), value: model.activeTab)
+            .animation(.spring(response: 0.34, dampingFraction: 0.80), value: model.isActiveAnimationState)
         }
         .frame(width: Self.panelWidth, height: Self.panelHeight, alignment: .top)
     }
 
     private var collapsedWings: some View {
         HStack(spacing: 0) {
+            // Left wing: Silicon Pet + magic bubble stream launching toward the camera notch
             HStack(spacing: 6) {
                 SiliconPetView(state: model.snapshot.state, size: 22)
-                Circle()
-                    .fill(model.modeAccentColor)
-                    .frame(width: 6, height: 6)
+                if model.isActiveAnimationState {
+                    MagicBubbleStreamView(
+                        color: model.modeAccentColor,
+                        isOutgoing: true,
+                        active: true
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: 22)
+                    .transition(.opacity)
+                } else {
+                    Circle()
+                        .fill(model.modeAccentColor)
+                        .frame(width: 6, height: 6)
+                }
             }
-            .frame(width: model.hasHardwareNotch ? 68 : 60, alignment: .leading)
-            .padding(.leading, 12)
+            .padding(.leading, 14)
+            .padding(.trailing, 4)
+            .frame(width: model.hasHardwareNotch ? model.collapsedWingWidth : 108, alignment: .leading)
 
-            Spacer(minLength: model.hasHardwareNotch ? model.notchWidth : 12)
+            // Center spacer locked dead-center over the physical MacBook camera notch
+            Spacer(minLength: model.hasHardwareNotch ? model.notchWidth : 10)
 
-            Text(model.wingReadoutText)
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundColor(
-                    model.snapshot.state == "idle" ? model.contextBarColor : model.modeAccentColor
-                )
-                .lineLimit(1)
-                .frame(width: model.hasHardwareNotch ? 72 : 66, alignment: .trailing)
-                .padding(.trailing, 12)
+            // Right wing: emerging magic sparkles + shimmering rotating verb with generous right margin
+            HStack(spacing: 4) {
+                if model.isActiveAnimationState {
+                    MagicBubbleStreamView(
+                        color: model.modeAccentColor,
+                        isOutgoing: false,
+                        active: true
+                    )
+                    .frame(width: 24, height: 22)
+                    .transition(.opacity)
+                }
+                Text(model.wingReadoutText)
+                    .id(model.wingReadoutText)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(
+                        model.isActiveAnimationState ? model.modeAccentColor : model.contextBarColor
+                    )
+                    .shadow(
+                        color: model.isActiveAnimationState ? model.modeAccentColor.opacity(0.45) : .clear,
+                        radius: 5,
+                        x: 0,
+                        y: 0
+                    )
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.80)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                    .animation(.easeInOut(duration: 0.28), value: model.wingReadoutText)
+            }
+            .padding(.leading, 4)
+            .padding(.trailing, 18)
+            .frame(width: model.hasHardwareNotch ? model.collapsedWingWidth : 154, alignment: .trailing)
         }
     }
 

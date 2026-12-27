@@ -184,7 +184,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let h = model.activeExpandedHeight + (model.hasHardwareNotch ? 12 : 18)
             return NSRect(x: midX - halfW, y: maxY - h, width: halfW * 2, height: h)
         } else {
-            let halfW = model.hasHardwareNotch ? (model.notchWidth / 2.0 + 82) : 115
+            let halfW = model.hasHardwareNotch
+                ? (model.notchWidth / 2.0 + model.collapsedWingWidth + 8)
+                : (model.isActiveAnimationState ? 146 : 115)
             let h = max(model.notchHeight, 38)
             return NSRect(x: midX - halfW, y: maxY - h, width: halfW * 2, height: h)
         }

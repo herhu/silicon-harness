@@ -10,6 +10,7 @@ mkdir -p "$MACOS_DIR"
 
 swiftc -O -swift-version 5 -target arm64-apple-macosx14.0 \
   -framework SwiftUI -framework AppKit -framework ApplicationServices \
+  "$ROOT/Sources/SpinnerVerbs.swift" \
   "$ROOT/Sources/PlansAndProjectsStore.swift" \
   "$ROOT/Sources/HudModel.swift" \
   "$ROOT/Sources/SiliconPetView.swift" \
