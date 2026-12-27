@@ -1020,8 +1020,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
             `[SILICON /EXPLORE — DIVERGENT TAIL-SAMPLING & CROSS-DOMAIN BRIDGING]\n` +
             `${focusLine}\n\n` +
             `Rules for this response:\n` +
-            `1. Briefly name and **BAN** the 3 most obvious/textbook approaches.\n` +
-            `2. Propose 4–5 orthogonal, non-obvious mechanisms from the <10% probability tail.\n` +
+            `1. Briefly name and **BAN** the 3 most obvious/textbook approaches — AND treat every mechanism already proposed earlier in this conversation as **BANNED**.\n` +
+            `2. Propose 4–5 orthogonal, non-obvious mechanisms from the <10% probability tail at a completely different layer of the stack than any prior turn.\n` +
             `3. Bridge at least 2 unrelated engineering domains (e.g., firmware/hardware internals, kernel/eBPF, compilers, protocols, side-channels, distributed systems).\n` +
             `4. For each idea, give the exact concrete mechanism, main tradeoff, and one fast falsifiable test. Zero generic fluff.`,
         },
