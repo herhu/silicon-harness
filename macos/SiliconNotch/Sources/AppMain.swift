@@ -341,9 +341,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if lmsAlive {
             model.setActiveHostApp(.lmstudio)
         }
+        model.refreshHostAvailability()
     }
 
     @objc private func handleWorkspaceAppLaunched(_ note: Notification) {
+        model.refreshHostAvailability()
         let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
         guard let host = hostKind(for: app) else { return }
         let currentBundle = model.activeHost == .bionic ? "ai.elementlabs.bionic" : "ai.elementlabs.lmstudio"

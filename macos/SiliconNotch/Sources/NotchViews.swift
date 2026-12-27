@@ -252,8 +252,10 @@ struct NotchIslandView: View {
                             HStack(spacing: 3) {
                                 Text(model.activeHost.rawValue)
                                     .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                Image(systemName: "arrow.left.arrow.right")
-                                    .font(.system(size: 7.5, weight: .bold))
+                                if model.otherHostRunning {
+                                    Image(systemName: "arrow.left.arrow.right")
+                                        .font(.system(size: 7.5, weight: .bold))
+                                }
                             }
                             .foregroundColor(
                                 model.activeHost == .bionic
@@ -270,7 +272,11 @@ struct NotchIslandView: View {
                             .clipShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .help("Click to switch HUD manually between LM Studio and Bionic (no auto-switching jitter)")
+                        .help(
+                            model.otherHostRunning
+                                ? "Click to switch HUD manually between LM Studio and Bionic"
+                                : "Only \(model.activeHost == .bionic ? "Bionic" : "LM Studio") is currently open"
+                        )
                     }
                     Text(model.displaySubtitle)
                         .font(.system(size: 10.5))

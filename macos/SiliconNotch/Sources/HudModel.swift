@@ -125,6 +125,7 @@ enum HostApp: String {
 final class HudModel: ObservableObject {
     @Published var snapshot: LiveHudSnapshot = LiveHudSnapshot()
     @Published var activeHost: HostApp = .lmstudio
+    @Published var otherHostRunning: Bool = false
     @Published var isExpanded: Bool = false
     @Published var isPetDetached: Bool = false
     @Published var toastMessage: String? = nil
@@ -174,9 +175,14 @@ final class HudModel: ObservableObject {
     private var lastModelPollMs: Double = 0
     private var cachedSessionHuds: [String: LiveHudSnapshot] = [:]
     private var liveByConvPath: [String: LiveHudSnapshot] = [:]
+    private var lastBionicDbPath: String = ""
     private var lastBionicDbMtimeMs: Double = 0
     private var lastBionicSessionName: String = "Bionic Session"
     private var lastBionicSessionTsMs: Double = 0
+    private var lastBionicContextTokens: Int = 0
+    private var lastBionicContextLength: Int = 16384
+    private var lastBionicModelId: String = ""
+    private var lastBionicPromptCount: Int = 0
     private var lastBionicLogPath: String = ""
     private var lastBionicLogMtimeMs: Double = 0
     private var lastBionicLogSize: UInt64 = 0
@@ -208,11 +214,21 @@ final class HudModel: ObservableObject {
         bionicSessionsDbURL = bionicDirURL.appendingPathComponent(".internal/ng-sessions.sqlite")
 
         try? FileManager.default.createDirectory(at: stateDirURL, withIntermediateDirectories: true)
+        if isHostAppRunning(.bionic) && !isHostAppRunning(.lmstudio) {
+            activeHost = .bionic
+        } else {
+            activeHost = .lmstudio
+        }
+        refreshHostAvailability()
         loadSessionCacheFromDisk()
         loadFromDisk()
         refreshPlansAndProjects()
-        refreshLoadedModelContext(force: true)
-        refreshActiveLmsConversation(force: true, preferSelectedConfig: false)
+        if activeHost == .lmstudio {
+            refreshLoadedModelContext(force: true)
+            refreshActiveLmsConversation(force: true, preferSelectedConfig: false)
+        } else {
+            refreshBionicTelemetry(force: true)
+        }
         startDirectoryWatcher()
         startLmsConversationWatcher()
         startLmsInternalWatcher()
@@ -258,9 +274,23 @@ final class HudModel: ObservableObject {
             }
         }
         if activeHost == .bionic {
-            // Preserve cached Bionic session title when live-hud-bionic.json only carries tool state
+            // Preserve exact Bionic SQLite session metrics when live-hud-bionic.json only carries tool state
             if next.workspaceName.isEmpty || next.workspaceName == "silicon-harness" || next.workspaceName == "default" {
                 next.workspaceName = lastBionicSessionName
+            }
+            if lastBionicContextTokens > 0 {
+                next.contextTokens = lastBionicContextTokens
+                next.contextLength = max(1, lastBionicContextLength)
+                next.contextPct = min(100.0, (Double(lastBionicContextTokens) / Double(next.contextLength)) * 100.0)
+            } else if next.contextLength == 65536 || next.contextLength == 32768 {
+                next.contextLength = max(1, lastBionicContextLength)
+            }
+            if !lastBionicModelId.isEmpty {
+                next.modelId = lastBionicModelId
+            }
+            next.promptCount = lastBionicPromptCount
+            if lastBionicSessionTsMs > 0 {
+                next.sessionStartedAtMs = lastBionicSessionTsMs
             }
             snapshot = next
             syncVerb(force: false)
@@ -359,7 +389,7 @@ final class HudModel: ObservableObject {
                     let changed = (self.loadedContextLength != ctx || self.loadedModelId != id)
                     self.loadedContextLength = ctx
                     self.loadedModelId = id
-                    if changed {
+                    if changed && self.activeHost == .lmstudio {
                         var next = self.snapshot
                         next.contextLength = ctx
                         if next.contextTokens > 0 {
@@ -686,10 +716,11 @@ final class HudModel: ObservableObject {
                 if decayed != self.snapshot {
                     self.snapshot = decayed
                 }
-                self.refreshLoadedModelContext(force: false)
+                self.refreshHostAvailability()
                 if self.activeHost == .bionic {
                     self.refreshBionicTelemetry(force: false)
                 } else {
+                    self.refreshLoadedModelContext(force: false)
                     self.lmsFallbackPollCounter += 1
                     if self.lmsFallbackPollCounter >= 10 {
                         self.lmsFallbackPollCounter = 0
@@ -702,15 +733,46 @@ final class HudModel: ObservableObject {
         }
     }
 
+    func isHostAppRunning(_ host: HostApp) -> Bool {
+        let bundleId = host == .bionic ? "ai.elementlabs.bionic" : "ai.elementlabs.lmstudio"
+        let name = host == .bionic ? "Bionic" : "LM Studio"
+        return !NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).isEmpty
+            || NSWorkspace.shared.runningApplications.contains(where: { $0.localizedName == name })
+    }
+
+    func refreshHostAvailability() {
+        let other: HostApp = activeHost == .bionic ? .lmstudio : .bionic
+        let running = isHostAppRunning(other)
+        if otherHostRunning != running {
+            otherHostRunning = running
+        }
+    }
+
     func toggleActiveHost() {
         let next: HostApp = activeHost == .lmstudio ? .bionic : .lmstudio
+        guard isHostAppRunning(next) else {
+            let label = next == .bionic ? "Bionic" : "LM Studio"
+            showToast("\(label) is not open")
+            refreshHostAvailability()
+            return
+        }
         setActiveHostApp(next)
         showToast(next == .bionic ? "Switched HUD → Bionic" : "Switched HUD → LM Studio")
     }
 
     func setActiveHostApp(_ host: HostApp) {
-        guard activeHost != host else { return }
+        let changed = (activeHost != host)
         activeHost = host
+        refreshHostAvailability()
+        guard changed else { return }
+        // Reset per-host metrics so LM Studio numbers never bleed into Bionic (or vice versa)
+        var clean = LiveHudSnapshot()
+        clean.workspaceName = host == .bionic ? lastBionicSessionName : "silicon-harness"
+        clean.statusLine = host == .bionic ? "Bionic · Ready" : "Ready"
+        clean.contextLength = host == .bionic
+            ? max(1, lastBionicContextLength)
+            : max(1, loadedContextLength > 0 ? loadedContextLength : 65536)
+        snapshot = clean
         if host == .bionic {
             loadFromDisk()
             refreshBionicTelemetry(force: true)
@@ -720,15 +782,34 @@ final class HudModel: ObservableObject {
         }
     }
 
+    nonisolated private static func cleanBionicModelName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var name = (trimmed as NSString).lastPathComponent
+        if name.lowercased().hasSuffix(".gguf") {
+            name = String(name.dropLast(5))
+        }
+        if let range = name.range(of: #"-UD-|-Q\d|_Q\d|-\d{5}-of-\d{5}"#, options: .regularExpression) {
+            name = String(name[..<range.lowerBound])
+        }
+        return name
+    }
+
     func refreshBionicTelemetry(force: Bool = false) {
         guard activeHost == .bionic, !isBionicRefreshInFlight else { return }
         isBionicRefreshInFlight = true
 
+        let bionicRoot = bionicDirURL
         let logsRoot = bionicServerLogsURL
-        let dbURL = bionicSessionsDbURL
+        let rootDbURL = bionicSessionsDbURL
+        let prevDbPath = lastBionicDbPath
         let prevDbMtime = lastBionicDbMtimeMs
         let cachedName = lastBionicSessionName
         let cachedTs = lastBionicSessionTsMs
+        let cachedCtxTok = lastBionicContextTokens
+        let cachedCtxLen = lastBionicContextLength
+        let cachedModel = lastBionicModelId
+        let cachedPrompts = lastBionicPromptCount
         let prevLogPath = lastBionicLogPath
         let prevLogMtime = lastBionicLogMtimeMs
         let prevLogSize = lastBionicLogSize
@@ -737,24 +818,64 @@ final class HudModel: ObservableObject {
             let fm = FileManager.default
             var sessionName = cachedName
             var sessionUpdatedMs = cachedTs
+            var ctxTokens = cachedCtxTok
+            var ctxLength = cachedCtxLen
+            var modelId = cachedModel
+            var promptCount = cachedPrompts
+            var nextDbPath = prevDbPath
             var nextDbMtime = prevDbMtime
 
-            // 1. Zero-spawn mtime gate: only invoke sqlite3 when db or -wal mtime changed
-            let walURL = URL(fileURLWithPath: dbURL.path + "-wal")
-            let dbMod = (try? dbURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970) ?? 0
-            let walMod = (try? walURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970) ?? 0
-            let combinedDbMtimeMs = max(dbMod, walMod) * 1000.0
+            // 1. Scan root + all project ng-sessions.sqlite DBs and pick newest by mtime
+            var candidateDbs: [URL] = []
+            if fm.fileExists(atPath: rootDbURL.path) {
+                candidateDbs.append(rootDbURL)
+            }
+            let projectsDir = bionicRoot.appendingPathComponent("projects", isDirectory: true)
+            if let projURLs = try? fm.contentsOfDirectory(
+                at: projectsDir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) {
+                for p in projURLs {
+                    let db = p.appendingPathComponent(".internal/ng-sessions.sqlite")
+                    if fm.fileExists(atPath: db.path) {
+                        candidateDbs.append(db)
+                    }
+                }
+            }
 
-            if combinedDbMtimeMs > 0 && (force || abs(combinedDbMtimeMs - prevDbMtime) > 1.0) {
-                nextDbMtime = combinedDbMtimeMs
+            var bestDb: URL?
+            var bestMtimeMs: Double = 0
+            for db in candidateDbs {
+                let wal = URL(fileURLWithPath: db.path + "-wal")
+                let dbMod = (try? db.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970) ?? 0
+                let walMod = (try? wal.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970) ?? 0
+                let ms = max(dbMod, walMod) * 1000.0
+                if ms > bestMtimeMs {
+                    bestMtimeMs = ms
+                    bestDb = db
+                }
+            }
+
+            // Query SQLite ONLY if the newest DB path or mtime changed (0 spawns when idle)
+            if let dbURL = bestDb, (force || dbURL.path != prevDbPath || abs(bestMtimeMs - prevDbMtime) > 1.0) {
+                nextDbPath = dbURL.path
+                nextDbMtime = bestMtimeMs
+                let query = """
+                SELECT
+                  COALESCE(NULLIF(session_name, ''), NULLIF(suggested_session_name, ''), 'Bionic Session'),
+                  updated_timestamp,
+                  COALESCE(json_extract(session_json, '$.contextEstimation.total'), 0),
+                  COALESCE(json_extract(session_json, '$.modelSpecifier.indexedModelIdentifier'), ''),
+                  (SELECT COUNT(*) FROM chat_entries WHERE json_extract(entry_json, '$.type') = 'message' AND json_extract(entry_json, '$.message.role') = 'user')
+                FROM sessions
+                WHERE is_transient = 0
+                ORDER BY updated_timestamp DESC
+                LIMIT 1;
+                """
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
-                proc.arguments = [
-                    "-readonly",
-                    "-separator", "\t",
-                    dbURL.path,
-                    "SELECT COALESCE(NULLIF(session_name, ''), 'Bionic Session'), updated_timestamp FROM sessions WHERE is_transient = 0 ORDER BY updated_timestamp DESC LIMIT 1;",
-                ]
+                proc.arguments = ["-readonly", "-separator", "\t", dbURL.path, query]
                 let pipe = Pipe()
                 proc.standardOutput = pipe
                 proc.standardError = FileHandle.nullDevice
@@ -764,41 +885,61 @@ final class HudModel: ObservableObject {
                     if proc.terminationStatus == 0,
                        let line = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
                        !line.isEmpty {
-                        let parts = line.split(separator: "\t", maxSplits: 1)
-                        if let first = parts.first, !first.isEmpty {
-                            sessionName = String(first)
+                        let parts = line.components(separatedBy: "\t")
+                        if let name = parts.first, !name.isEmpty {
+                            sessionName = name
                         }
-                        if parts.count == 2, let ts = Double(parts[1]) {
+                        if parts.count >= 2, let ts = Double(parts[1]) {
                             sessionUpdatedMs = ts > 1_000_000_000_000 ? ts : ts * 1000.0
+                        }
+                        if parts.count >= 3, let total = Int(parts[2]), total > 0 {
+                            ctxTokens = total
+                        }
+                        if parts.count >= 4, !parts[3].isEmpty {
+                            modelId = Self.cleanBionicModelName(parts[3])
+                        }
+                        if parts.count >= 5, let pc = Int(parts[4]) {
+                            promptCount = pc
                         }
                     }
                 }
             }
 
-            // 2. Stat-gated 16 KB log tail reader: zero file read when log is unchanged
+            // Fallback denominator from Bionic .internal/settings.json if not yet parsed from logs
+            if ctxLength <= 1 || force {
+                let settingsURL = bionicRoot.appendingPathComponent(".internal/settings.json")
+                if let data = try? Data(contentsOf: settingsURL),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let lm = obj["localModels"] as? [String: Any],
+                   let fit = lm["autoFitMinContextLength"] as? Int, fit > 0 {
+                    ctxLength = fit
+                }
+            }
+
+            // 2. Stat-gated 16 KB log tail reader across current month (survives midnight rollover)
             let fmt = DateFormatter()
             fmt.dateFormat = "yyyy-MM"
-            let dayFmt = DateFormatter()
-            dayFmt.dateFormat = "yyyy-MM-dd"
-            let now = Date()
-            let monthDir = logsRoot.appendingPathComponent(fmt.string(from: now), isDirectory: true)
-            let prefix = "\(dayFmt.string(from: now))."
+            let monthDir = logsRoot.appendingPathComponent(fmt.string(from: Date()), isDirectory: true)
             var latestLog: URL?
             var latestMtime = Date.distantPast
             var latestSize: UInt64 = 0
+            var allMonthLogs: [URL] = []
             if let urls = try? fm.contentsOfDirectory(
                 at: monthDir,
                 includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
                 options: [.skipsHiddenFiles]
             ) {
-                for url in urls where url.lastPathComponent.hasPrefix(prefix) && url.pathExtension == "log" {
-                    let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-                    let mtime = vals?.contentModificationDate ?? .distantPast
-                    if mtime > latestMtime {
-                        latestMtime = mtime
-                        latestSize = UInt64(vals?.fileSize ?? 0)
-                        latestLog = url
-                    }
+                let logURLs = urls.filter { $0.pathExtension == "log" }
+                allMonthLogs = logURLs.sorted {
+                    let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    return a > b
+                }
+                if let newest = allMonthLogs.first {
+                    let vals = try? newest.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                    latestLog = newest
+                    latestMtime = vals?.contentModificationDate ?? .distantPast
+                    latestSize = UInt64(vals?.fileSize ?? 0)
                 }
             }
 
@@ -813,15 +954,22 @@ final class HudModel: ObservableObject {
             var parsedTps: Double?
             var parsedTokens: Int?
 
-            if logChanged, let logURL = latestLog,
-               let handle = try? FileHandle(forReadingFrom: logURL) {
-                defer { try? handle.close() }
-                let size = (try? handle.seekToEnd()) ?? 0
-                let readLen = min(size, 16_384)
-                if readLen > 0 {
+            if logChanged {
+                for candidate in allMonthLogs.prefix(2) {
+                    guard let handle = try? FileHandle(forReadingFrom: candidate) else { continue }
+                    defer { try? handle.close() }
+                    let size = (try? handle.seekToEnd()) ?? 0
+                    let readLen = min(size, 24_576)
+                    guard readLen > 0 else { continue }
                     try? handle.seek(toOffset: size - readLen)
-                    if let tailData = try? handle.read(upToCount: Int(readLen)),
-                       let tail = String(data: tailData, encoding: .utf8) {
+                    guard let tailData = try? handle.read(upToCount: Int(readLen)),
+                          let tail = String(data: tailData, encoding: .utf8)
+                    else { continue }
+
+                    if let m = Self.lastMatch(#"n_ctx_slot\s*=\s*(\d+)"#, in: tail), let n = Int(m), n > 0 {
+                        ctxLength = n
+                    }
+                    if candidate == latestLog {
                         if let m = Self.lastMatch(#"f_keep\s*=\s*([0-9.]+)"#, in: tail), let v = Double(m) {
                             parsedKvPct = min(100.0, max(0.0, v * 100.0))
                         }
@@ -859,9 +1007,14 @@ final class HudModel: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.isBionicRefreshInFlight = false
+                self.lastBionicDbPath = nextDbPath
                 self.lastBionicDbMtimeMs = nextDbMtime
                 self.lastBionicSessionName = sessionName
                 self.lastBionicSessionTsMs = sessionUpdatedMs
+                self.lastBionicContextTokens = ctxTokens
+                self.lastBionicContextLength = max(1, ctxLength)
+                self.lastBionicModelId = modelId
+                self.lastBionicPromptCount = promptCount
                 self.lastBionicLogPath = logPath
                 self.lastBionicLogMtimeMs = logMtimeMs
                 self.lastBionicLogSize = latestSize
@@ -881,15 +1034,28 @@ final class HudModel: ObservableObject {
                     next.sessionStartedAtMs = sessionUpdatedMs
                     changed = true
                 }
-                if let kv = parsedKvPct { next.kvKeepPct = kv; changed = true }
-                if let tps = parsedTps { next.tokensPerSec = tps; changed = true }
-                if let tok = parsedTokens, tok > 0 {
-                    next.contextTokens = tok
-                    let ctxLen = self.loadedContextLength > 0 ? self.loadedContextLength : max(1, next.contextLength)
-                    next.contextLength = ctxLen
-                    next.contextPct = min(100.0, (Double(tok) / Double(ctxLen)) * 100.0)
+                if !modelId.isEmpty && next.modelId != modelId {
+                    next.modelId = modelId
                     changed = true
                 }
+                if next.promptCount != promptCount {
+                    next.promptCount = promptCount
+                    changed = true
+                }
+                if let kv = parsedKvPct { next.kvKeepPct = kv; changed = true }
+                if let tps = parsedTps { next.tokensPerSec = tps; changed = true }
+
+                // Prefer Bionic's exact contextEstimation.total (matches UI "Context: 7.7K")
+                let effectiveTok = ctxTokens > 0 ? ctxTokens : (parsedTokens ?? 0)
+                let effectiveLen = max(1, ctxLength)
+                let effectivePct = min(100.0, (Double(effectiveTok) / Double(effectiveLen)) * 100.0)
+                if next.contextTokens != effectiveTok || next.contextLength != effectiveLen {
+                    next.contextTokens = effectiveTok
+                    next.contextLength = effectiveLen
+                    next.contextPct = effectivePct
+                    changed = true
+                }
+
                 if !hudToolActive, let st = parsedState {
                     let line = st == "prefilling"
                         ? "Bionic · Prefilling \(Int(round((parsedProgress ?? 0) * 100)))%"
