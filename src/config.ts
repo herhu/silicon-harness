@@ -107,12 +107,22 @@ export const configSchematics = createConfigSchematics()
     true,
   )
   .field(
+    "autoLaunchNotch",
+    "boolean",
+    {
+      displayName: "Auto-launch Silicon Notch (macOS)",
+      subtitle:
+        "Automatically opens SiliconNotch.app when installed (and auto-quits when LM Studio closes). Never installs silently — run /notch install on macOS to set up.",
+    },
+    true,
+  )
+  .field(
     "proactiveCommandTips",
     "boolean",
     {
       displayName: "Proactive command suggestions",
       subtitle:
-        "Suggests /plan, /explore, /sleep, /learn, /compact, /rescue, or /fast when needed. Commands: /plan, /explore, /sleep, /memory, /approve, /learn, /skill, /compact, /rescue, /fast, /deep, /scope, /status, /help.",
+        "Suggests /plan, /explore, /sleep, /learn, /compact, /rescue, or /fast when needed. Commands: /plan, /project, /notch, /explore, /sleep, /memory, /approve, /learn, /skill, /compact, /rescue, /fast, /deep, /scope, /status, /help.",
     },
     true,
   )

@@ -14,6 +14,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var petPanel: NonActivatingPanel!
     private var statusItem: NSStatusItem!
     private var autoSendMenuItem: NSMenuItem!
+    private var followLmStudioMenuItem: NSMenuItem!
+    private var followLmStudio: Bool = true
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
     private var hoverWorkItem: DispatchWorkItem?
@@ -21,6 +23,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var activeScreenFrame: NSRect = .zero
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Single-instance guard so repeated launches never stack duplicate notches
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        let existing = NSRunningApplication.runningApplications(withBundleIdentifier: "ai.siliconharness.notch")
+            .filter { $0.processIdentifier != myPid }
+        if !existing.isEmpty {
+            NSApp.terminate(nil)
+            return
+        }
+
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: "siliconNotch.followLmStudio") == nil {
+            defaults.set(true, forKey: "siliconNotch.followLmStudio")
+        }
+        followLmStudio = defaults.bool(forKey: "siliconNotch.followLmStudio")
+        if CommandLine.arguments.contains("--follow-lms") {
+            followLmStudio = true
+        }
+
         NSApp.setActivationPolicy(.accessory)
         setupMenuBarItem()
         setupNotchPanel()
@@ -31,6 +51,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self,
             selector: #selector(screenConfigChanged),
             name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        wsCenter.addObserver(
+            self,
+            selector: #selector(handleWorkspaceAppTerminated(_:)),
+            name: NSWorkspace.didTerminateApplicationNotification,
+            object: nil
+        )
+        wsCenter.addObserver(
+            self,
+            selector: #selector(handleWorkspaceAppLaunched(_:)),
+            name: NSWorkspace.didLaunchApplicationNotification,
             object: nil
         )
 
@@ -82,6 +116,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         autoSendMenuItem.state = model.autoSendEnabled ? .on : .off
         menu.addItem(autoSendMenuItem)
         menu.addItem(withTitle: "Reset Position", action: #selector(resetPositions), keyEquivalent: "")
+        followLmStudioMenuItem = NSMenuItem(
+            title: "Follow LM Studio (Auto-Quit)",
+            action: #selector(toggleFollowLmStudio),
+            keyEquivalent: ""
+        )
+        followLmStudioMenuItem.state = followLmStudio ? .on : .off
+        menu.addItem(followLmStudioMenuItem)
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Silicon Notch", action: #selector(quitApp), keyEquivalent: "q")
         statusItem.menu = menu
@@ -252,6 +293,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func resetPositions() {
         positionNotchPanel()
         positionDefaultPetPanel()
+    }
+
+    @objc private func toggleFollowLmStudio() {
+        followLmStudio.toggle()
+        UserDefaults.standard.set(followLmStudio, forKey: "siliconNotch.followLmStudio")
+        followLmStudioMenuItem?.state = followLmStudio ? .on : .off
+    }
+
+    private func isLmStudioApp(_ app: NSRunningApplication?) -> Bool {
+        guard let app else { return false }
+        if app.bundleIdentifier == "ai.elementlabs.lmstudio" { return true }
+        return app.localizedName == "LM Studio"
+    }
+
+    @objc private func handleWorkspaceAppTerminated(_ note: Notification) {
+        let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        guard followLmStudio, isLmStudioApp(app) else { return }
+        NSApp.terminate(nil)
+    }
+
+    @objc private func handleWorkspaceAppLaunched(_ note: Notification) {
+        let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        guard isLmStudioApp(app) else { return }
+        model.refreshLoadedModelContext(force: true)
+        model.refreshActiveLmsConversation(force: true, preferSelectedConfig: true)
     }
 
     @objc private func quitApp() {

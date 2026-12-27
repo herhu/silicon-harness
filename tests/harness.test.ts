@@ -33,6 +33,7 @@ import {
   wrapToolsForResilience,
 } from "../src/loopGuard";
 import { buildNativeWorkspaceTools } from "../src/nativeTools";
+import { findInstalledNotchApp } from "../src/notch";
 import {
   approveActivePlan,
   clearActivePlan,
@@ -790,5 +791,20 @@ describe("/project sandboxed coding workspace, write confinement, project skills
       ringDriftShown: false,
     });
     assert.ok(loopTip && loopTip.includes("/fast"));
+  });
+
+  it("discovers SiliconNotch.app in priority order and matches /notch typos", () => {
+    const missing = path.join(TEST_HOME, "missing", "SiliconNotch.app");
+    const incomplete = path.join(TEST_HOME, "incomplete", "SiliconNotch.app");
+    const valid = path.join(TEST_HOME, "valid", "SiliconNotch.app");
+    fs.mkdirSync(incomplete, { recursive: true });
+    fs.mkdirSync(path.join(valid, "Contents", "MacOS"), { recursive: true });
+    fs.writeFileSync(path.join(valid, "Contents", "MacOS", "SiliconNotch"), "", "utf8");
+
+    assert.equal(findInstalledNotchApp([missing, incomplete, valid]), valid);
+    assert.equal(findInstalledNotchApp([missing, incomplete]), undefined);
+
+    const typo = matchSlashTypo("/ntoch");
+    assert.ok(typo && typo.includes("/notch"));
   });
 });

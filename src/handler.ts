@@ -66,6 +66,13 @@ import {
   saveActivePlan,
 } from "./plan";
 import {
+  ensureNotchLaunched,
+  findInstalledNotchApp,
+  installNotchApp,
+  isNotchRunning,
+  quitNotchApp,
+} from "./notch";
+import {
   bindProject,
   clearBoundProject,
   findProjectAgentsFile,
@@ -535,6 +542,9 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
   try {
   const cfg = ctl.getPluginConfig(configSchematics);
+  if (cfg.get("autoLaunchNotch")) {
+    ensureNotchLaunched();
+  }
   sleepEnabled = cfg.get("sleepConsolidation");
   sleepIdleMin = cfg.get("sleepIdleMinutes");
   const source = await ctl.tokenSource();
@@ -668,6 +678,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           `• /plan approve          — Unlock execution tools & pin plan\n` +
           `• /plan show | clear     — Inspect or clear this chat's plan\n` +
           `• /project [path|new name|init|undo|clear] — Sandboxed coding project & AGENTS.md\n` +
+          `• /notch [open|install|quit|status] — macOS Dynamic Island HUD companion\n` +
           `• /explore [--deep] <topic> — Latent synthesis (auto XTC + Min-P; --deep = 2-pass)\n` +
           `• /explore fuse 1+2      — Collide winners into one architecture ready for /plan\n` +
           `• /sleep                 — Consolidate pending episodes into durable memory now\n` +
@@ -681,6 +692,70 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           `• /rescue [--deep]       — Open fresh low-context LM Studio session\n` +
           `• /fast | /deep <prompt> — Override thinking cap for this turn\n` +
           `• /status                — Live engine, context & memory status`,
+      );
+      return;
+    }
+
+    if (cmd === "/notch") {
+      const notchSub = (parts[1] ?? "status").toLowerCase();
+      const block = ctl.createContentBlock({
+        includeInContext: false,
+        style: { type: "customLabel", label: "silicon-notch" },
+      });
+
+      if (notchSub === "install") {
+        const status = ctl.createStatus({
+          status: "loading",
+          text: "Compiling & installing SiliconNotch.app (~4s)...",
+        });
+        const res = await installNotchApp();
+        status.setState({
+          status: res.ok ? "done" : "error",
+          text: res.ok ? "SiliconNotch installed & launched" : "SiliconNotch install failed",
+        });
+        block.appendText(
+          res.ok
+            ? `✅ SiliconNotch installed at \`${res.appPath ?? "~/Applications/SiliconNotch.app"}\` and launched with Follow LM Studio enabled.\n• Auto-quits cleanly when you quit LM Studio (\`⌘Q\`).`
+            : `⚠️ ${res.message}`,
+        );
+        return;
+      }
+
+      if (notchSub === "open" || notchSub === "start") {
+        if (process.platform !== "darwin") {
+          block.appendText("Silicon Notch is macOS-only (macOS 14+). Enable Bottom HUD Footer Card in plugin settings.");
+          return;
+        }
+        const res = ensureNotchLaunched(true);
+        if (res.launched) {
+          block.appendText(`✅ Launched SiliconNotch (\`${res.appPath}\`) with Follow LM Studio enabled.`);
+        } else if (res.alreadyRunning) {
+          block.appendText(`ℹ️ SiliconNotch is already running (\`${res.appPath}\`).`);
+        } else {
+          block.appendText(
+            `SiliconNotch.app is not installed yet.\n` +
+              `• Run \`/notch install\` to compile & install locally (~4s, zero Gatekeeper popup).`,
+          );
+        }
+        return;
+      }
+
+      if (notchSub === "quit" || notchSub === "stop") {
+        const stopped = quitNotchApp();
+        block.appendText(stopped ? "🛑 SiliconNotch stopped." : "ℹ️ SiliconNotch was not running.");
+        return;
+      }
+
+      const appPath = findInstalledNotchApp();
+      const running = isNotchRunning();
+      const autoLaunch = cfg.get("autoLaunchNotch") ? "on" : "off";
+      block.appendText(
+        `Silicon Notch (macOS Dynamic Island HUD):\n` +
+          `• Platform: ${process.platform === "darwin" ? "macOS ✓" : `${process.platform} (unsupported; use Bottom HUD Footer Card)`}\n` +
+          `• Installed: ${appPath ? `\`${appPath}\`` : "not installed — run `/notch install`"}\n` +
+          `• Status: ${running ? "running ✓" : "stopped"}\n` +
+          `• Auto-launch: ${autoLaunch} (Follow LM Studio auto-quit enabled by default)\n\n` +
+          `Commands: \`/notch open\` · \`/notch install\` · \`/notch quit\``,
       );
       return;
     }

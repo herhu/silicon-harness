@@ -40,3 +40,7 @@ jobs:
           npm ci
           npm run typecheck
           SILICON_HARNESS_BIN="${{ github.workspace }}/harness-compact/target/release/silicon-harness" npm test
+      - name: Build macOS SiliconNotch.app
+        if: runner.os == 'macOS'
+        working-directory: silicon-harness
+        run: bash macos/SiliconNotch/build.sh
