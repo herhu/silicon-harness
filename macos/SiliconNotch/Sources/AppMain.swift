@@ -185,9 +185,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if inside && !model.isExpanded {
-            scheduleExpand(true, delay: 0.08)
+            scheduleExpand(true, delay: 0.02)
         } else if !inside && model.isExpanded {
-            scheduleExpand(false, delay: 0.22)
+            scheduleExpand(false, delay: 0.18)
         } else {
             hoverWorkItem?.cancel()
             hoverWorkItem = nil

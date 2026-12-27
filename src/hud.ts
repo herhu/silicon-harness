@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { writeFileAtomic } from "./rustBridge";
 import { getStateRoot } from "./scope";
@@ -74,6 +75,34 @@ export function getLiveHudPath(): string {
   return path.join(getStateRoot(), "live-hud.json");
 }
 
+export function getHudSessionsPath(): string {
+  return path.join(getStateRoot(), "hud-sessions.json");
+}
+
+const MAX_CACHED_SESSIONS = 32;
+
+function persistSessionSnapshot(state: LiveHudState): void {
+  const key = state.scopeId || state.workspaceName;
+  if (!key) return;
+  const sessionsPath = getHudSessionsPath();
+  let map: Record<string, LiveHudState> = {};
+  try {
+    if (fs.existsSync(sessionsPath)) {
+      const parsed = JSON.parse(fs.readFileSync(sessionsPath, "utf8")) as Record<string, LiveHudState>;
+      if (parsed && typeof parsed === "object") map = parsed;
+    }
+  } catch {
+    map = {};
+  }
+  map[key] = state;
+  const entries = Object.entries(map).sort((a, b) => (b[1].updatedAtMs ?? 0) - (a[1].updatedAtMs ?? 0));
+  const trimmed: Record<string, LiveHudState> = {};
+  for (const [k, v] of entries.slice(0, MAX_CACHED_SESSIONS)) {
+    trimmed[k] = v;
+  }
+  writeFileAtomic(sessionsPath, JSON.stringify(trimmed));
+}
+
 export function getSessionStartMs(scopeId: string): number {
   const key = scopeId || "default";
   let started = sessionStartByScope.get(key);
@@ -109,6 +138,9 @@ export function publishLiveHud(
     lastWriteMs = now;
     try {
       writeFileAtomic(getLiveHudPath(), JSON.stringify(currentState));
+      if (force && currentState.state === "idle") {
+        persistSessionSnapshot(currentState);
+      }
     } catch {
       // Never allow HUD telemetry writes to disturb inference
     }

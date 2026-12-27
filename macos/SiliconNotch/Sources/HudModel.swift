@@ -62,10 +62,35 @@ struct LiveHudSnapshot: Codable, Equatable {
     }
 }
 
+private struct LmsConversationConfig: Decodable {
+    let selectedConversation: String?
+}
+
+private struct LmsLoadedModel: Decodable {
+    let identifier: String?
+    let contextLength: Int?
+    let status: String?
+}
+
 private struct LmsConversationMeta: Decodable {
     struct ModelRef: Decodable { let identifier: String? }
+    struct StepStyle: Decodable { let type: String? }
+    struct ContentPart: Decodable {
+        let text: String?
+        let tokensCount: Int?
+    }
+    struct StepItem: Decodable {
+        let style: StepStyle?
+        let includeInContext: Bool?
+        let defaultShouldIncludeInContext: Bool?
+        let content: [ContentPart]?
+    }
     struct MsgItem: Decodable {
-        struct Version: Decodable { let role: String? }
+        struct Version: Decodable {
+            let role: String?
+            let steps: [StepItem]?
+            let content: [ContentPart]?
+        }
         let currentlySelected: Int?
         let versions: [Version]?
     }
@@ -85,7 +110,8 @@ private struct ParsedLmsChatMeta: Sendable {
     let createdAtMs: Double?
     let chatName: String
     let modelId: String
-    let tokenCount: Int
+    let sidebarTokenCount: Int
+    let activeTokenCount: Int
     let userPrompts: Int
 }
 
@@ -102,14 +128,25 @@ final class HudModel: ObservableObject {
 
     private let stateDirURL: URL
     private let hudFileURL: URL
+    private let hudSessionsURL: URL
     private let lmsConvDirURL: URL
+    private let lmsInternalDirURL: URL
+    private let lmsConvConfigURL: URL
     private var dirFd: Int32 = -1
     private var dirSource: DispatchSourceFileSystemObject?
     private var lmsDirFd: Int32 = -1
     private var lmsDirSource: DispatchSourceFileSystemObject?
+    private var lmsInternalFd: Int32 = -1
+    private var lmsInternalSource: DispatchSourceFileSystemObject?
     private var lastLmsFilePath: String = ""
     private var lastLmsFileMtimeMs: Double = 0
+    private var lastConfigMtimeMs: Double = 0
     private var latestLmsMeta: ParsedLmsChatMeta?
+    private var metaCache: [String: ParsedLmsChatMeta] = [:]
+    private var loadedModelId: String = ""
+    private var loadedContextLength: Int = 0
+    private var lastModelPollMs: Double = 0
+    private var cachedSessionHuds: [String: LiveHudSnapshot] = [:]
     private var refreshTimer: Timer?
     private var toastClearWorkItem: DispatchWorkItem?
     private let decoder = JSONDecoder()
@@ -123,20 +160,28 @@ final class HudModel: ObservableObject {
                 .appendingPathComponent(".silicon-harness", isDirectory: true)
         }
         hudFileURL = stateDirURL.appendingPathComponent("live-hud.json")
+        hudSessionsURL = stateDirURL.appendingPathComponent("hud-sessions.json")
         lmsConvDirURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".lmstudio/conversations", isDirectory: true)
+        lmsInternalDirURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".lmstudio/.internal", isDirectory: true)
+        lmsConvConfigURL = lmsInternalDirURL.appendingPathComponent("conversation-config.json")
 
         try? FileManager.default.createDirectory(at: stateDirURL, withIntermediateDirectories: true)
+        loadSessionCacheFromDisk()
         loadFromDisk()
-        refreshActiveLmsConversation(force: true)
+        refreshLoadedModelContext(force: true)
+        refreshActiveLmsConversation(force: true, preferSelectedConfig: false)
         startDirectoryWatcher()
         startLmsConversationWatcher()
+        startLmsInternalWatcher()
         startElapsedTimer()
     }
 
     deinit {
         dirSource?.cancel()
         lmsDirSource?.cancel()
+        lmsInternalSource?.cancel()
         refreshTimer?.invalidate()
     }
 
@@ -146,7 +191,15 @@ final class HudModel: ObservableObject {
         hasHardwareNotch = hardwareNotch
     }
 
+    private func loadSessionCacheFromDisk() {
+        guard let data = try? Data(contentsOf: hudSessionsURL),
+              let decoded = try? decoder.decode([String: LiveHudSnapshot].self, from: data)
+        else { return }
+        cachedSessionHuds = decoded
+    }
+
     func loadFromDisk() {
+        loadSessionCacheFromDisk()
         guard let data = try? Data(contentsOf: hudFileURL),
               let decoded = try? decoder.decode(LiveHudSnapshot.self, from: data)
         else {
@@ -156,7 +209,14 @@ final class HudModel: ObservableObject {
             updateElapsedLabel()
             return
         }
-        snapshot = applyStaleDecay(decoded)
+        var next = applyStaleDecay(decoded)
+        if loadedContextLength > 0 && (next.contextLength == 0 || next.contextLength == 65536 || next.contextLength == 32768) {
+            next.contextLength = loadedContextLength
+            if next.contextTokens > 0 {
+                next.contextPct = min(100.0, (Double(next.contextTokens) / Double(loadedContextLength)) * 100.0)
+            }
+        }
+        snapshot = next
         if let meta = latestLmsMeta {
             applyLmsMeta(meta)
         }
@@ -174,81 +234,253 @@ final class HudModel: ObservableObject {
         )
         src.setEventHandler { [weak self] in
             Task { @MainActor in
-                self?.refreshActiveLmsConversation(force: false)
+                self?.refreshActiveLmsConversation(force: false, preferSelectedConfig: false)
             }
         }
         let fdToClose = lmsDirFd
-        src.setCancelHandler {
-            close(fdToClose)
-        }
+        src.setCancelHandler { close(fdToClose) }
         src.resume()
         lmsDirSource = src
     }
 
-    func refreshActiveLmsConversation(force: Bool) {
-        let dirURL = lmsConvDirURL
+    private func startLmsInternalWatcher() {
+        guard FileManager.default.fileExists(atPath: lmsInternalDirURL.path) else { return }
+        lmsInternalFd = open(lmsInternalDirURL.path, O_EVTONLY)
+        guard lmsInternalFd >= 0 else { return }
+        let src = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: lmsInternalFd,
+            eventMask: [.write, .rename, .extend, .attrib],
+            queue: .main
+        )
+        src.setEventHandler { [weak self] in
+            Task { @MainActor in
+                self?.refreshActiveLmsConversation(force: false, preferSelectedConfig: true)
+            }
+        }
+        let fdToClose = lmsInternalFd
+        src.setCancelHandler { close(fdToClose) }
+        src.resume()
+        lmsInternalSource = src
+    }
+
+    private func resolveLmsBinary() -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let candidates = [
+            "\(home)/.lmstudio/bin/lms",
+            "/opt/homebrew/bin/lms",
+            "/usr/local/bin/lms",
+        ]
+        for c in candidates where FileManager.default.isExecutableFile(atPath: c) {
+            return c
+        }
+        return nil
+    }
+
+    func refreshLoadedModelContext(force: Bool) {
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+        if !force && nowMs - lastModelPollMs < 15_000 { return }
+        lastModelPollMs = nowMs
+        guard let lmsPath = resolveLmsBinary() else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: lmsPath)
+            proc.arguments = ["ps", "--json"]
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = FileHandle.nullDevice
+            do {
+                try proc.run()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                guard proc.terminationStatus == 0,
+                      let models = try? JSONDecoder().decode([LmsLoadedModel].self, from: data),
+                      let first = models.first,
+                      let ctx = first.contextLength, ctx > 0
+                else { return }
+                let id = first.identifier ?? ""
+                Task { @MainActor in
+                    guard let self else { return }
+                    let changed = (self.loadedContextLength != ctx || self.loadedModelId != id)
+                    self.loadedContextLength = ctx
+                    self.loadedModelId = id
+                    if changed {
+                        var next = self.snapshot
+                        next.contextLength = ctx
+                        if next.contextTokens > 0 {
+                            next.contextPct = min(100.0, (Double(next.contextTokens) / Double(ctx)) * 100.0)
+                        }
+                        self.snapshot = next
+                    }
+                }
+            } catch {
+                // Ignore transient lms ps errors
+            }
+        }
+    }
+
+    func refreshActiveLmsConversation(force: Bool, preferSelectedConfig: Bool) {
+        let convDirURL = lmsConvDirURL
+        let configURL = lmsConvConfigURL
         let prevPath = lastLmsFilePath
         let prevMtime = lastLmsFileMtimeMs
+        let prevCfgMtime = lastConfigMtimeMs
+        let cacheSnap = metaCache
+
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let fm = FileManager.default
-            guard let urls = try? fm.contentsOfDirectory(
-                at: dirURL,
-                includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-                options: [.skipsHiddenFiles]
-            ) else { return }
-
-            var newestURL: URL?
-            var newestMtimeMs: Double = 0
-            for url in urls where url.lastPathComponent.hasSuffix(".conversation.json") {
-                guard let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
-                      let modDate = vals.contentModificationDate
-                else { continue }
-                let sizeBytes = vals.fileSize ?? 0
-                if sizeBytes > 12 * 1024 * 1024 { continue }
-                let ms = modDate.timeIntervalSince1970 * 1000.0
-                if ms > newestMtimeMs {
-                    newestMtimeMs = ms
-                    newestURL = url
+            var cfgMtimeMs: Double = 0
+            var selectedFile: String?
+            if let cfgVals = try? configURL.resourceValues(forKeys: [.contentModificationDateKey]),
+               let cfgDate = cfgVals.contentModificationDate {
+                cfgMtimeMs = cfgDate.timeIntervalSince1970 * 1000.0
+                if let cfgData = try? Data(contentsOf: configURL),
+                   let cfg = try? JSONDecoder().decode(LmsConversationConfig.self, from: cfgData),
+                   let sel = cfg.selectedConversation,
+                   sel.hasSuffix(".conversation.json") {
+                    selectedFile = sel
                 }
             }
 
-            guard let target = newestURL else { return }
-            if !force && target.path == prevPath && abs(newestMtimeMs - prevMtime) < 50 {
+            // Pick target URL: prefer selectedConversation instantly when config changed,
+            // otherwise fall back to newest modified conversation file.
+            var targetURL: URL?
+            var targetMtimeMs: Double = 0
+
+            if let sel = selectedFile {
+                let candidate = convDirURL.appendingPathComponent(sel)
+                if let vals = try? candidate.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+                   let modDate = vals.contentModificationDate,
+                   (vals.fileSize ?? 0) <= 12 * 1024 * 1024 {
+                    if preferSelectedConfig || cfgMtimeMs > prevCfgMtime + 50 {
+                        targetURL = candidate
+                        targetMtimeMs = modDate.timeIntervalSince1970 * 1000.0
+                    }
+                }
+            }
+
+            if targetURL == nil {
+                if let urls = try? fm.contentsOfDirectory(
+                    at: convDirURL,
+                    includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+                    options: [.skipsHiddenFiles]
+                ) {
+                    for url in urls where url.lastPathComponent.hasSuffix(".conversation.json") {
+                        guard let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+                              let modDate = vals.contentModificationDate,
+                              (vals.fileSize ?? 0) <= 12 * 1024 * 1024
+                        else { continue }
+                        let ms = modDate.timeIntervalSince1970 * 1000.0
+                        if ms > targetMtimeMs {
+                            targetMtimeMs = ms
+                            targetURL = url
+                        }
+                    }
+                }
+            }
+
+            guard let target = targetURL else { return }
+            if !force && target.path == prevPath && abs(targetMtimeMs - prevMtime) < 50 && abs(cfgMtimeMs - prevCfgMtime) < 50 {
                 return
             }
+
+            // Fast path: < 1 ms hit from in-memory cache when switching back to a previously opened chat
+            if let cached = cacheSnap[target.path], abs(cached.fileMtimeMs - targetMtimeMs) < 50 {
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.lastLmsFilePath = cached.filePath
+                    self.lastLmsFileMtimeMs = cached.fileMtimeMs
+                    self.lastConfigMtimeMs = cfgMtimeMs
+                    self.latestLmsMeta = cached
+                    self.applyLmsMeta(cached)
+                    self.updateElapsedLabel()
+                }
+                return
+            }
+
             guard let data = try? Data(contentsOf: target),
                   let meta = try? JSONDecoder().decode(LmsConversationMeta.self, from: data)
             else { return }
 
-            let userPrompts = (meta.messages ?? []).reduce(0) { acc, item in
+            var userPrompts = 0
+            var activeChars = 0
+            var explicitTokSum = 0
+            var explicitParts = 0
+
+            for item in (meta.messages ?? []) {
                 let idx = item.currentlySelected ?? 0
                 let versions = item.versions ?? []
-                let role = (idx >= 0 && idx < versions.count) ? versions[idx].role : versions.first?.role
-                return acc + (role == "user" ? 1 : 0)
+                guard let v = (idx >= 0 && idx < versions.count) ? versions[idx] : versions.first else { continue }
+                if v.role == "user" { userPrompts += 1 }
+                if let steps = v.steps {
+                    for s in steps {
+                        if s.style?.type == "thinking" { continue }
+                        if s.includeInContext == false || s.defaultShouldIncludeInContext == false { continue }
+                        for part in (s.content ?? []) {
+                            if let tc = part.tokensCount, tc > 0 {
+                                explicitTokSum += tc
+                                explicitParts += 1
+                            } else if let txt = part.text {
+                                activeChars += txt.utf8.count
+                            }
+                        }
+                    }
+                } else if let content = v.content {
+                    for part in content {
+                        if let tc = part.tokensCount, tc > 0 {
+                            explicitTokSum += tc
+                            explicitParts += 1
+                        } else if let txt = part.text {
+                            activeChars += txt.utf8.count
+                        }
+                    }
+                }
             }
+
+            let estimatedActive = explicitTokSum + Int(ceil(Double(activeChars) / 4.8))
+            let sidebarTok = meta.tokenCount ?? 0
+            let activeTok = (explicitParts > 0 || activeChars > 0) ? estimatedActive : sidebarTok
+
             let rawName = meta.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let chatName = rawName.isEmpty ? target.deletingPathExtension().lastPathComponent : rawName
-            let updatedMs = max(meta.userLastMessagedAt ?? 0, meta.assistantLastMessagedAt ?? 0, newestMtimeMs)
+            let updatedMs = max(meta.userLastMessagedAt ?? 0, meta.assistantLastMessagedAt ?? 0, targetMtimeMs)
             let parsed = ParsedLmsChatMeta(
                 filePath: target.path,
-                fileMtimeMs: newestMtimeMs,
+                fileMtimeMs: targetMtimeMs,
                 updatedMs: updatedMs,
                 createdAtMs: meta.createdAt,
                 chatName: chatName,
                 modelId: meta.lastUsedModel?.identifier ?? "",
-                tokenCount: meta.tokenCount ?? 0,
+                sidebarTokenCount: sidebarTok,
+                activeTokenCount: activeTok,
                 userPrompts: userPrompts
             )
 
             Task { @MainActor in
                 guard let self else { return }
+                let modelChanged = (!parsed.modelId.isEmpty && parsed.modelId != self.snapshot.modelId)
+                self.metaCache[parsed.filePath] = parsed
                 self.lastLmsFilePath = parsed.filePath
                 self.lastLmsFileMtimeMs = parsed.fileMtimeMs
+                self.lastConfigMtimeMs = cfgMtimeMs
                 self.latestLmsMeta = parsed
                 self.applyLmsMeta(parsed)
                 self.updateElapsedLabel()
+                if modelChanged {
+                    self.refreshLoadedModelContext(force: true)
+                }
             }
         }
+    }
+
+    private func findMatchingCachedHud(for meta: ParsedLmsChatMeta) -> LiveHudSnapshot? {
+        let lowerTitle = meta.chatName.lowercased()
+        return cachedSessionHuds.values
+            .filter { s in
+                let ws = s.workspaceName.lowercased()
+                return !ws.isEmpty && (ws == lowerTitle || lowerTitle.contains(ws))
+            }
+            .sorted { $0.updatedAtMs > $1.updatedAtMs }
+            .first
     }
 
     private func applyLmsMeta(_ meta: ParsedLmsChatMeta) {
@@ -268,24 +500,38 @@ final class HudModel: ObservableObject {
             return
         }
 
-        if snapshot.contextTokens == 0 || meta.updatedMs > snapshot.updatedAtMs + 1000.0 {
-            var next = snapshot
-            next.workspaceName = meta.chatName
-            if !meta.modelId.isEmpty {
-                next.modelId = meta.modelId
-            }
-            next.contextTokens = meta.tokenCount
-            next.contextPct = min(100.0, (Double(meta.tokenCount) / Double(max(1, next.contextLength))) * 100.0)
-            next.promptCount = meta.userPrompts
-            if let created = meta.createdAtMs, created > 0 {
-                next.sessionStartedAtMs = created
-            }
-            let short = Self.shortenModelName(next.modelId)
-            next.statusLine = short.isEmpty ? "Connected to LM Studio" : "Live · \(short)"
-            snapshot = next
-        } else if isGenericName && !meta.chatName.isEmpty {
-            snapshot.workspaceName = meta.chatName
+        let ctxLen = loadedContextLength > 0 ? loadedContextLength : max(1, snapshot.contextLength)
+        var next = snapshot
+        next.workspaceName = meta.chatName
+        next.contextLength = ctxLen
+        if !meta.modelId.isEmpty {
+            next.modelId = meta.modelId
         }
+
+        // Restore exact llama.cpp telemetry (KV, TTFT, SPD, memories) from hud-sessions.json if available
+        if let matched = findMatchingCachedHud(for: meta), matched.updatedAtMs + 60_000 >= meta.updatedMs {
+            next.contextTokens = matched.contextTokens > 0 ? matched.contextTokens : meta.activeTokenCount
+            next.kvKeepPct = matched.kvKeepPct
+            next.ttftSec = matched.ttftSec
+            next.tokensPerSec = matched.tokensPerSec
+            next.memoriesConsolidated = matched.memoriesConsolidated
+            next.memoriesPending = matched.memoriesPending
+            next.planStatus = matched.planStatus
+        } else {
+            next.contextTokens = meta.activeTokenCount
+            next.kvKeepPct = nil
+            next.ttftSec = nil
+            next.tokensPerSec = nil
+        }
+
+        next.contextPct = min(100.0, (Double(next.contextTokens) / Double(ctxLen)) * 100.0)
+        next.promptCount = meta.userPrompts
+        if let created = meta.createdAtMs, created > 0 {
+            next.sessionStartedAtMs = created
+        }
+        let short = Self.shortenModelName(next.modelId)
+        next.statusLine = short.isEmpty ? "Connected to LM Studio" : "Live · \(short)"
+        snapshot = next
     }
 
     static func shortenModelName(_ modelId: String) -> String {
@@ -339,14 +585,15 @@ final class HudModel: ObservableObject {
     }
 
     private func startElapsedTimer() {
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
                 let decayed = self.applyStaleDecay(self.snapshot)
                 if decayed != self.snapshot {
                     self.snapshot = decayed
                 }
-                self.refreshActiveLmsConversation(force: false)
+                self.refreshLoadedModelContext(force: false)
+                self.refreshActiveLmsConversation(force: false, preferSelectedConfig: false)
                 self.updateElapsedLabel()
             }
         }
