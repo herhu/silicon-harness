@@ -489,7 +489,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   const scopeId = resolvedScope.scopeId;
   sleepScope = scopeId;
   let boundProject = loadBoundProject(scopeId);
-  let workspaceRoot = rawWorkingDir ?? boundProject?.rootPath;
+  let workspaceRoot = boundProject?.rootPath ?? rawWorkingDir;
   sleepWs = workspaceRoot;
   const allowedMcpTools = parseAllowedMcpList(cfg.get("planAllowedMcpTools"));
 
@@ -1039,6 +1039,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           ? `auto @ ${cfg.get("sleepIdleMinutes")}m idle`
           : "manual /sleep";
 
+      const statusHasAgents = Boolean(findProjectAgentsFile(boundProject?.rootPath));
+      const statusSkillCount = listProjectSkills(boundProject?.rootPath).length;
       publishLiveHud(
         {
           state: "idle",
@@ -1053,11 +1055,18 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           memoriesConsolidated: hippoList.memories.length,
           memoriesPending: hippoList.pendingEpisodes,
           engine: resp.engine,
+          projectRoot: boundProject?.rootPath,
+          projectSandboxed: Boolean(boundProject),
+          hasAgentsMd: statusHasAgents,
+          projectSkillsCount: statusSkillCount,
           statusLine: modelId ? `Connected · ${modelId.split("/").pop()}` : "Ready",
         },
         true,
       );
 
+      const projectLine = boundProject
+        ? `${boundProject.name} (${boundProject.rootPath}) [SANDBOXED · ${statusHasAgents ? "AGENTS.md ✓" : "no AGENTS.md"} · ${statusSkillCount} skill(s)]`
+        : "none (bind via Silicon Notch or /project <path>)";
       const block = ctl.createContentBlock({
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-harness" },
@@ -1067,6 +1076,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           `• Model: ${modelId || "unknown"} (${contextLength.toLocaleString()} tok)\n` +
           `• Engine: ${engineLine}\n` +
           `• Workspace: ${workspaceRoot ?? "(none)"}\n` +
+          `• Project: ${projectLine}\n` +
           `• Active Plan: ${activePlan ? `${activePlan.status.toUpperCase()} — ${activePlan.goal}` : "none"}\n` +
           `• Memory: ${mem.scopedCount} scoped, ${mem.globalCount} global${mem.globalMuted ? " [MUTED]" : ""}, ${mem.skillCount} skill(s)\n` +
           `• Sleep Memory: ${hippoList.memories.length} consolidated, ${hippoList.pendingEpisodes} pending (${sleepModeStr})\n` +
