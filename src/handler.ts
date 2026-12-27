@@ -194,6 +194,67 @@ interface LiveSlotTelemetry {
   tokPerSec?: number;
 }
 
+interface LmsRingStats {
+  ringTokens: number;
+  strippedThinkTokens: number;
+}
+
+function readLmsSelectedRingStats(): LmsRingStats | undefined {
+  try {
+    const lmDir = path.join(os.homedir(), ".lmstudio");
+    const cfgPath = path.join(lmDir, ".internal", "conversation-config.json");
+    if (!fs.existsSync(cfgPath)) return undefined;
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as { selectedConversation?: unknown };
+    const selected = cfg.selectedConversation;
+    if (
+      typeof selected !== "string" ||
+      !selected.endsWith(".conversation.json") ||
+      selected.includes("/") ||
+      selected.includes("\\") ||
+      selected.includes("..")
+    ) {
+      return undefined;
+    }
+    const convPath = path.join(lmDir, "conversations", selected);
+    if (!fs.existsSync(convPath)) return undefined;
+    const stat = fs.statSync(convPath);
+    if (stat.size > 12 * 1024 * 1024) return undefined;
+    const parsed = JSON.parse(fs.readFileSync(convPath, "utf8")) as {
+      tokenCount?: unknown;
+      messages?: Array<{
+        currentlySelected?: number;
+        versions?: Array<{
+          steps?: Array<{
+            style?: { type?: string };
+            content?: Array<{ tokensCount?: number }>;
+          }>;
+        }>;
+      }>;
+    };
+    const ringTokens =
+      typeof parsed.tokenCount === "number" && parsed.tokenCount > 0 ? parsed.tokenCount : 0;
+    if (ringTokens <= 0) return undefined;
+
+    let strippedThinkTokens = 0;
+    for (const msg of parsed.messages ?? []) {
+      const versions = msg.versions ?? [];
+      const idx = msg.currentlySelected ?? 0;
+      const active = versions[idx] ?? versions[0];
+      for (const step of active?.steps ?? []) {
+        if (step.style?.type !== "thinking") continue;
+        for (const part of step.content ?? []) {
+          if (typeof part.tokensCount === "number" && part.tokensCount > 0) {
+            strippedThinkTokens += part.tokensCount;
+          }
+        }
+      }
+    }
+    return { ringTokens, strippedThinkTokens };
+  } catch {
+    return undefined;
+  }
+}
+
 function resolveLatestServerLogFile(): string | undefined {
   try {
     const now = new Date();
@@ -1151,10 +1212,24 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const projectLine = boundProject
         ? `${boundProject.name} (${boundProject.rootPath}) [SANDBOXED · ${statusHasAgents ? "AGENTS.md ✓" : "no AGENTS.md"} · ${statusSkillCount} skill(s)]`
         : "none (bind via Silicon Notch or /project <path>)";
+      const lmsRing = readLmsSelectedRingStats();
+      const displayedPct = toolSchemaTok > 0 ? estTotalPct : sentPct;
+      let ringNote = "";
+      if (lmsRing) {
+        const ringPct = Math.round((lmsRing.ringTokens / contextLength) * 100);
+        if (Math.abs(ringPct - displayedPct) >= 3) {
+          const thinkNote =
+            lmsRing.strippedThinkTokens > 0
+              ? `, incl. ${lmsRing.strippedThinkTokens.toLocaleString()} stripped <think>`
+              : "";
+          ringNote = ` · LM Studio ring: ${ringPct}% (${lmsRing.ringTokens.toLocaleString()} tok${thinkNote})`;
+        }
+      }
       const contextLine =
-        toolSchemaTok > 0
+        (toolSchemaTok > 0
           ? `${formatTok(sentTok, exactSent !== undefined)} msgs + ~${toolSchemaTok.toLocaleString()} tools (${statusToolCount}) ≈ ${estTotalTok.toLocaleString()} / ${contextLength.toLocaleString()} tok ${renderBar(estTotalTok / contextLength)} ${estTotalPct}%`
-          : `${formatTok(sentTok, exactSent !== undefined)} / ${contextLength.toLocaleString()} tok ${renderBar(sentTok / contextLength)} ${sentPct}% (messages only)`;
+          : `${formatTok(sentTok, exactSent !== undefined)} / ${contextLength.toLocaleString()} tok ${renderBar(sentTok / contextLength)} ${sentPct}% (messages only)`) +
+        ringNote;
       const block = ctl.createContentBlock({
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-harness" },
