@@ -28,7 +28,7 @@ const MUTATING_TOOL_RE =
   /(?:^|[_.\-/])(exec|execute|bash|shell|terminal|run|cmd|command|write|edit|patch|delete|remove|rm|create|update|insert|drop|push|commit|deploy|install|uninstall|kill|stop|start|send|post|put|mutate|modify|apply|move|rename|mkdir|chmod|chown|set|add|trash|archive|upload|reset|format|eval|eval_js|click|type|submit|reboot|power)(?:$|[_.\-/])/i;
 
 const READONLY_TOOL_RE =
-  /(?:^|[_.\-/])(read|get|list|ls|find|search|grep|glob|inspect|view|show|cat|stat|info|status|describe|analyze|disassemble|decompile|xref|xrefs|strings|symbols|functions|sections|headers|check|verify|diff|log|logs|fetch|query|lookup|resolve|decode|count|tree|outline|schema|ping|version|help|dump|peek|ps|whoami)(?:$|[_.\-/])/i;
+  /(?:^|[_.\-/])(read|get|list|ls|find|search|grep|glob|job|inspect|view|show|cat|stat|info|status|describe|analyze|disassemble|decompile|xref|xrefs|strings|symbols|functions|sections|headers|check|verify|diff|log|logs|fetch|query|lookup|resolve|decode|count|tree|outline|schema|ping|version|help|dump|peek|ps|whoami)(?:$|[_.\-/])/i;
 
 /**
  * Fail-closed read-only tool filter for /plan mode.

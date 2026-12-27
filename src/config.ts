@@ -52,4 +52,14 @@ export const configSchematics = createConfigSchematics()
     },
     3000,
   )
+  .field(
+    "nativeWorkspaceTools",
+    "boolean",
+    {
+      displayName: "Native Rust Workspace Tools (replaces mcp/terminal)",
+      subtitle:
+        "Provides sh_exec (auto-backgrounding past 20s), sh_job, sh_read, sh_grep, sh_edit, and sh_fs backed by Pure Rust.",
+    },
+    true,
+  )
   .build();

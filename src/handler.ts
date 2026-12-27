@@ -35,6 +35,7 @@ import {
   savePendingProposal,
 } from "./learn";
 import { ThinkingLoopWatchdog, wrapToolsForResilience } from "./loopGuard";
+import { buildNativeWorkspaceTools } from "./nativeTools";
 import {
   approveActivePlan,
   buildPlanGenerationInstruction,
@@ -825,7 +826,9 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     const activePlan = loadActivePlan();
     const isReadOnlyPlanMode = isPlanCreationTurn || activePlan?.status === "draft";
 
-    const rawTools = toolSession?.tools ?? [];
+    const mcpTools = toolSession?.tools ?? [];
+    const nativeTools = cfg.get("nativeWorkspaceTools") ? buildNativeWorkspaceTools() : [];
+    const rawTools = [...nativeTools, ...mcpTools];
     let effectiveTools = rawTools;
     let blockedToolNames: string[] = [];
 
