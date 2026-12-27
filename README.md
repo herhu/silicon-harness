@@ -95,8 +95,8 @@ LM Studio Bionic runs its own prediction loop, so Silicon Harness integrates wit
    - Emits live tool telemetry to `~/.silicon-harness/live-hud.json` so `SiliconNotch` animates during Bionic tool calls.
 2. **Universal Agent Skills (`.agents/skills/`):**
    Silicon Harness discovers standard `<project>/.agents/skills/<slug>/SKILL.md` (and `<slug>.md`) alongside `.silicon/skills/*.md`, so skills are shared seamlessly across **LM Studio, Bionic, Claude Code, and Codex**.
-3. **Dual-Host `SiliconNotch` Monitoring:**
-   When you switch focus to Bionic, `SiliconNotch` flips to **`BIONIC`**, reads the latest session title from `~/.lmstudio/apps/bionic/.internal/ng-sessions.sqlite` (read-only), and parses Bionic's live `llama.cpp` server logs (`prefill %`, `KV f_keep`, `tok/s`, `n_tokens`).
+3. **Dual-Host `SiliconNotch` Monitoring (Zero Contention):**
+   LM Studio writes to `~/.silicon-harness/live-hud.json` and Bionic's `--mcp` server writes to `~/.silicon-harness/live-hud-bionic.json` — so even with both apps open, they never overwrite each other or trigger resync jitter. Click the **`LMS ↔ BIONIC`** pill in the Notch header (or menu bar → **Switch Host**) to switch manually with zero-spawn `mtime`-gated idle polling.
 
 ### 1-Command Bionic Setup
 After building `harness-compact` (`cargo build --release --bin silicon-harness`):

@@ -150,6 +150,7 @@ final class HudModel: ObservableObject {
 
     private let stateDirURL: URL
     private let hudFileURL: URL
+    private let bionicHudFileURL: URL
     private let hudSessionsURL: URL
     private let lmsConvDirURL: URL
     private let lmsInternalDirURL: URL
@@ -173,6 +174,14 @@ final class HudModel: ObservableObject {
     private var lastModelPollMs: Double = 0
     private var cachedSessionHuds: [String: LiveHudSnapshot] = [:]
     private var liveByConvPath: [String: LiveHudSnapshot] = [:]
+    private var lastBionicDbMtimeMs: Double = 0
+    private var lastBionicSessionName: String = "Bionic Session"
+    private var lastBionicSessionTsMs: Double = 0
+    private var lastBionicLogPath: String = ""
+    private var lastBionicLogMtimeMs: Double = 0
+    private var lastBionicLogSize: UInt64 = 0
+    private var isBionicRefreshInFlight: Bool = false
+    private var lmsFallbackPollCounter: Int = 0
     private var refreshTimer: Timer?
     private var toastClearWorkItem: DispatchWorkItem?
     private let decoder = JSONDecoder()
@@ -186,6 +195,7 @@ final class HudModel: ObservableObject {
                 .appendingPathComponent(".silicon-harness", isDirectory: true)
         }
         hudFileURL = stateDirURL.appendingPathComponent("live-hud.json")
+        bionicHudFileURL = stateDirURL.appendingPathComponent("live-hud-bionic.json")
         hudSessionsURL = stateDirURL.appendingPathComponent("hud-sessions.json")
         lmsConvDirURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".lmstudio/conversations", isDirectory: true)
@@ -230,11 +240,11 @@ final class HudModel: ObservableObject {
     }
 
     func loadFromDisk() {
-        loadSessionCacheFromDisk()
-        guard let data = try? Data(contentsOf: hudFileURL),
+        let targetURL = activeHost == .bionic ? bionicHudFileURL : hudFileURL
+        guard let data = try? Data(contentsOf: targetURL),
               let decoded = try? decoder.decode(LiveHudSnapshot.self, from: data)
         else {
-            if let meta = latestLmsMeta {
+            if activeHost == .lmstudio, let meta = latestLmsMeta {
                 applyLmsMeta(meta)
             }
             updateElapsedLabel()
@@ -247,6 +257,17 @@ final class HudModel: ObservableObject {
                 next.contextPct = min(100.0, (Double(next.contextTokens) / Double(loadedContextLength)) * 100.0)
             }
         }
+        if activeHost == .bionic {
+            // Preserve cached Bionic session title when live-hud-bionic.json only carries tool state
+            if next.workspaceName.isEmpty || next.workspaceName == "silicon-harness" || next.workspaceName == "default" {
+                next.workspaceName = lastBionicSessionName
+            }
+            snapshot = next
+            syncVerb(force: false)
+            updateElapsedLabel()
+            return
+        }
+        loadSessionCacheFromDisk()
         snapshot = next
         if !lastLmsFilePath.isEmpty && (next.contextTokens > 0 || next.kvKeepPct != nil || next.tokensPerSec != nil) {
             liveByConvPath[lastLmsFilePath] = next
@@ -255,7 +276,6 @@ final class HudModel: ObservableObject {
             applyLmsMeta(meta)
         }
         syncVerb(force: false)
-        refreshPlansAndProjects()
         updateElapsedLabel()
     }
 
@@ -355,6 +375,7 @@ final class HudModel: ObservableObject {
     }
 
     func refreshActiveLmsConversation(force: Bool, preferSelectedConfig: Bool) {
+        guard activeHost == .lmstudio else { return }
         let convDirURL = lmsConvDirURL
         let configURL = lmsConvConfigURL
         let prevPath = lastLmsFilePath
@@ -521,6 +542,7 @@ final class HudModel: ObservableObject {
     }
 
     private func applyLmsMeta(_ meta: ParsedLmsChatMeta) {
+        guard activeHost == .lmstudio else { return }
         let nowMs = Date().timeIntervalSince1970 * 1000.0
         let hudAgeSec = snapshot.updatedAtMs > 0 ? (nowMs - snapshot.updatedAtMs) / 1000.0 : .infinity
         let hudIsLiveActive = snapshot.state != "idle" && hudAgeSec < 20.0
@@ -666,9 +688,13 @@ final class HudModel: ObservableObject {
                 }
                 self.refreshLoadedModelContext(force: false)
                 if self.activeHost == .bionic {
-                    self.refreshBionicTelemetry()
+                    self.refreshBionicTelemetry(force: false)
                 } else {
-                    self.refreshActiveLmsConversation(force: false, preferSelectedConfig: false)
+                    self.lmsFallbackPollCounter += 1
+                    if self.lmsFallbackPollCounter >= 10 {
+                        self.lmsFallbackPollCounter = 0
+                        self.refreshActiveLmsConversation(force: false, preferSelectedConfig: false)
+                    }
                 }
                 self.syncVerb(force: false)
                 self.updateElapsedLabel()
@@ -676,26 +702,51 @@ final class HudModel: ObservableObject {
         }
     }
 
+    func toggleActiveHost() {
+        let next: HostApp = activeHost == .lmstudio ? .bionic : .lmstudio
+        setActiveHostApp(next)
+        showToast(next == .bionic ? "Switched HUD → Bionic" : "Switched HUD → LM Studio")
+    }
+
     func setActiveHostApp(_ host: HostApp) {
         guard activeHost != host else { return }
         activeHost = host
         if host == .bionic {
-            refreshBionicTelemetry()
+            loadFromDisk()
+            refreshBionicTelemetry(force: true)
         } else {
+            loadFromDisk()
             refreshActiveLmsConversation(force: true, preferSelectedConfig: true)
         }
     }
 
-    func refreshBionicTelemetry() {
+    func refreshBionicTelemetry(force: Bool = false) {
+        guard activeHost == .bionic, !isBionicRefreshInFlight else { return }
+        isBionicRefreshInFlight = true
+
         let logsRoot = bionicServerLogsURL
         let dbURL = bionicSessionsDbURL
+        let prevDbMtime = lastBionicDbMtimeMs
+        let cachedName = lastBionicSessionName
+        let cachedTs = lastBionicSessionTsMs
+        let prevLogPath = lastBionicLogPath
+        let prevLogMtime = lastBionicLogMtimeMs
+        let prevLogSize = lastBionicLogSize
+
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let fm = FileManager.default
-            var sessionName = "Bionic Session"
-            var sessionUpdatedMs: Double = 0
+            var sessionName = cachedName
+            var sessionUpdatedMs = cachedTs
+            var nextDbMtime = prevDbMtime
 
-            // 1. Read-only metadata query on Bionic's ng-sessions.sqlite (1s safety via sqlite3 CLI)
-            if fm.fileExists(atPath: dbURL.path) {
+            // 1. Zero-spawn mtime gate: only invoke sqlite3 when db or -wal mtime changed
+            let walURL = URL(fileURLWithPath: dbURL.path + "-wal")
+            let dbMod = (try? dbURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970) ?? 0
+            let walMod = (try? walURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970) ?? 0
+            let combinedDbMtimeMs = max(dbMod, walMod) * 1000.0
+
+            if combinedDbMtimeMs > 0 && (force || abs(combinedDbMtimeMs - prevDbMtime) > 1.0) {
+                nextDbMtime = combinedDbMtimeMs
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
                 proc.arguments = [
@@ -724,7 +775,7 @@ final class HudModel: ObservableObject {
                 }
             }
 
-            // 2. Parse tail (last 16 KB) of today's newest Bionic llama.cpp server log
+            // 2. Stat-gated 16 KB log tail reader: zero file read when log is unchanged
             let fmt = DateFormatter()
             fmt.dateFormat = "yyyy-MM"
             let dayFmt = DateFormatter()
@@ -734,28 +785,35 @@ final class HudModel: ObservableObject {
             let prefix = "\(dayFmt.string(from: now))."
             var latestLog: URL?
             var latestMtime = Date.distantPast
+            var latestSize: UInt64 = 0
             if let urls = try? fm.contentsOfDirectory(
                 at: monthDir,
-                includingPropertiesForKeys: [.contentModificationDateKey],
+                includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
                 options: [.skipsHiddenFiles]
             ) {
                 for url in urls where url.lastPathComponent.hasPrefix(prefix) && url.pathExtension == "log" {
-                    let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                    let mtime = vals?.contentModificationDate ?? .distantPast
                     if mtime > latestMtime {
                         latestMtime = mtime
+                        latestSize = UInt64(vals?.fileSize ?? 0)
                         latestLog = url
                     }
                 }
             }
+
+            let logPath = latestLog?.path ?? ""
+            let logMtimeMs = latestLog != nil ? latestMtime.timeIntervalSince1970 * 1000.0 : 0
+            let logAgeSec = latestLog != nil ? Date().timeIntervalSince(latestMtime) : .infinity
+            let logChanged = force || logPath != prevLogPath || abs(logMtimeMs - prevLogMtime) > 1.0 || latestSize != prevLogSize
 
             var parsedState: String?
             var parsedProgress: Double?
             var parsedKvPct: Double?
             var parsedTps: Double?
             var parsedTokens: Int?
-            let logAgeSec = Date().timeIntervalSince(latestMtime)
 
-            if let logURL = latestLog,
+            if logChanged, let logURL = latestLog,
                let handle = try? FileHandle(forReadingFrom: logURL) {
                 defer { try? handle.close() }
                 let size = (try? handle.seekToEnd()) ?? 0
@@ -794,38 +852,63 @@ final class HudModel: ObservableObject {
                         }
                     }
                 }
+            } else if !logChanged && logAgeSec > 4.0 {
+                parsedState = "idle"
             }
 
             Task { @MainActor in
-                guard let self, self.activeHost == .bionic else { return }
+                guard let self else { return }
+                self.isBionicRefreshInFlight = false
+                self.lastBionicDbMtimeMs = nextDbMtime
+                self.lastBionicSessionName = sessionName
+                self.lastBionicSessionTsMs = sessionUpdatedMs
+                self.lastBionicLogPath = logPath
+                self.lastBionicLogMtimeMs = logMtimeMs
+                self.lastBionicLogSize = latestSize
+
+                guard self.activeHost == .bionic else { return }
                 let nowMs = Date().timeIntervalSince1970 * 1000.0
                 let hudAgeSec = self.snapshot.updatedAtMs > 0 ? (nowMs - self.snapshot.updatedAtMs) / 1000.0 : .infinity
                 let hudToolActive = self.snapshot.state == "tool" && hudAgeSec < 20.0
                 var next = self.snapshot
-                next.workspaceName = sessionName
-                if sessionUpdatedMs > 0 {
-                    next.sessionStartedAtMs = sessionUpdatedMs
+                var changed = false
+
+                if next.workspaceName != sessionName {
+                    next.workspaceName = sessionName
+                    changed = true
                 }
-                if let kv = parsedKvPct { next.kvKeepPct = kv }
-                if let tps = parsedTps { next.tokensPerSec = tps }
+                if sessionUpdatedMs > 0 && next.sessionStartedAtMs != sessionUpdatedMs {
+                    next.sessionStartedAtMs = sessionUpdatedMs
+                    changed = true
+                }
+                if let kv = parsedKvPct { next.kvKeepPct = kv; changed = true }
+                if let tps = parsedTps { next.tokensPerSec = tps; changed = true }
                 if let tok = parsedTokens, tok > 0 {
                     next.contextTokens = tok
                     let ctxLen = self.loadedContextLength > 0 ? self.loadedContextLength : max(1, next.contextLength)
                     next.contextLength = ctxLen
                     next.contextPct = min(100.0, (Double(tok) / Double(ctxLen)) * 100.0)
+                    changed = true
                 }
                 if !hudToolActive, let st = parsedState {
-                    next.state = st
-                    next.prefillProgress = parsedProgress
-                    next.statusLine = st == "prefilling"
+                    let line = st == "prefilling"
                         ? "Bionic · Prefilling \(Int(round((parsedProgress ?? 0) * 100)))%"
                         : st == "generating"
                             ? "Bionic · Generating"
                             : "Bionic · Ready"
-                } else if !hudToolActive && hudAgeSec > 10.0 {
+                    if next.state != st || next.prefillProgress != parsedProgress || next.statusLine != line {
+                        next.state = st
+                        next.prefillProgress = parsedProgress
+                        next.statusLine = line
+                        changed = true
+                    }
+                } else if !hudToolActive && hudAgeSec > 10.0 && next.statusLine != "Bionic · Ready" {
                     next.statusLine = "Bionic · Ready"
+                    changed = true
                 }
-                self.snapshot = next
+                if changed {
+                    self.snapshot = next
+                }
             }
         }
     }

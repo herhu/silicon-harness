@@ -248,21 +248,29 @@ struct NotchIslandView: View {
                             .background(model.modeAccentColor.opacity(0.16))
                             .clipShape(Capsule())
 
-                        Text(model.activeHost.rawValue)
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        Button(action: { model.toggleActiveHost() }) {
+                            HStack(spacing: 3) {
+                                Text(model.activeHost.rawValue)
+                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                Image(systemName: "arrow.left.arrow.right")
+                                    .font(.system(size: 7.5, weight: .bold))
+                            }
                             .foregroundColor(
                                 model.activeHost == .bionic
                                     ? Color(red: 0.35, green: 0.86, blue: 0.96)
-                                    : .white.opacity(0.62)
+                                    : .white.opacity(0.68)
                             )
-                            .padding(.horizontal, 5)
+                            .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(
                                 model.activeHost == .bionic
-                                    ? Color(red: 0.35, green: 0.86, blue: 0.96).opacity(0.15)
+                                    ? Color(red: 0.35, green: 0.86, blue: 0.96).opacity(0.16)
                                     : Color.white.opacity(0.08)
                             )
                             .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Click to switch HUD manually between LM Studio and Bionic (no auto-switching jitter)")
                     }
                     Text(model.displaySubtitle)
                         .font(.system(size: 10.5))

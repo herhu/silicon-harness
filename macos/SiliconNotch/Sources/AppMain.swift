@@ -67,19 +67,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSWorkspace.didLaunchApplicationNotification,
             object: nil
         )
-        wsCenter.addObserver(
-            self,
-            selector: #selector(handleWorkspaceAppActivated(_:)),
-            name: NSWorkspace.didActivateApplicationNotification,
-            object: nil
-        )
 
-        // Sync initial active host app (Bionic vs LM Studio)
-        if let front = NSWorkspace.shared.frontmostApplication,
-           let host = hostKind(for: front) {
-            model.setActiveHostApp(host)
-        } else if isHostRunning("ai.elementlabs.bionic") && !isHostRunning("ai.elementlabs.lmstudio") {
+        // Pick initial host ONCE (never flip automatically on alt-tab/focus)
+        if isHostRunning("ai.elementlabs.bionic") && !isHostRunning("ai.elementlabs.lmstudio") {
             model.setActiveHostApp(.bionic)
+        } else {
+            model.setActiveHostApp(.lmstudio)
         }
 
         model.$isPetDetached
@@ -130,6 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         autoSendMenuItem.state = model.autoSendEnabled ? .on : .off
         menu.addItem(autoSendMenuItem)
         menu.addItem(withTitle: "Reset Position", action: #selector(resetPositions), keyEquivalent: "")
+        menu.addItem(withTitle: "Switch Host (LM Studio / Bionic)", action: #selector(toggleHostMenu), keyEquivalent: "")
         followLmStudioMenuItem = NSMenuItem(
             title: "Follow LM Studio & Bionic (Auto-Quit)",
             action: #selector(toggleFollowLmStudio),
@@ -309,6 +303,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         positionDefaultPetPanel()
     }
 
+    @objc private func toggleHostMenu() {
+        model.toggleActiveHost()
+    }
+
     @objc private func toggleFollowLmStudio() {
         followLmStudio.toggle()
         UserDefaults.standard.set(followLmStudio, forKey: "siliconNotch.followLmStudio")
@@ -348,19 +346,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func handleWorkspaceAppLaunched(_ note: Notification) {
         let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
         guard let host = hostKind(for: app) else { return }
+        let currentBundle = model.activeHost == .bionic ? "ai.elementlabs.bionic" : "ai.elementlabs.lmstudio"
+        // Do NOT hijack the active host if it is already running — user switches manually
+        guard !isHostRunning(currentBundle) || model.activeHost == host else { return }
         model.setActiveHostApp(host)
         model.refreshLoadedModelContext(force: true)
         if host == .lmstudio {
             model.refreshActiveLmsConversation(force: true, preferSelectedConfig: true)
         } else {
-            model.refreshBionicTelemetry()
+            model.refreshBionicTelemetry(force: true)
         }
-    }
-
-    @objc private func handleWorkspaceAppActivated(_ note: Notification) {
-        let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-        guard let host = hostKind(for: app) else { return }
-        model.setActiveHostApp(host)
     }
 
     @objc private func quitApp() {
