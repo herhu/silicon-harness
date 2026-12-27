@@ -1219,6 +1219,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     try {
       await source.act(view, resilientTools, {
         signal: loopAbort.signal,
+        allowParallelToolExecution: true,
         contextOverflowPolicy: "stopAtLimit",
         onPromptProcessingProgress: (roundIndex, progress) => {
           if (roundIndex === 0) {

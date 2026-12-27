@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -22,10 +22,159 @@ export function hasRustEngine(): boolean {
   return fs.existsSync(RUST_BIN);
 }
 
+interface PendingDaemonCall {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 /**
- * Synchronous bounded RPC to the Pure Rust `silicon-harness --harness-rpc` engine.
- * Enforces explicit timeouts (`50s` for `tool_exec`, `15s` for other RPCs) and `8 MB` buffer caps
- * so a hung subprocess can never stall LM Studio. Returns `null` if unavailable or timed out.
+ * Persistent singleton client for `silicon-harness --daemon` (Tokio multi-threaded `kqueue` event loop).
+ * - Eliminates per-call OS process spawns (~0.2-0.5ms warm round-trip vs ~11ms spawn).
+ * - Multiplexes concurrent async requests over a single NDJSON pipe with zero event-loop blocking.
+ * - Auto-restarts cleanly if the daemon ever exits.
+ */
+class RustDaemonClient {
+  private proc: ChildProcessWithoutNullStreams | null = null;
+  private lineBuf = "";
+  private nextId = 1;
+  private pending = new Map<string, PendingDaemonCall>();
+
+  private ensureStarted(): ChildProcessWithoutNullStreams | null {
+    if (!hasRustEngine()) return null;
+    if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
+      return this.proc;
+    }
+
+    const child = spawn(RUST_BIN, ["--daemon"], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: process.env,
+    });
+    child.unref();
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      this.lineBuf += chunk.toString("utf8");
+      if (this.lineBuf.length > MAX_OUTPUT_BYTES) {
+        this.lineBuf = "";
+        return;
+      }
+      let nlIdx = this.lineBuf.indexOf("\n");
+      while (nlIdx !== -1) {
+        const line = this.lineBuf.slice(0, nlIdx).trim();
+        this.lineBuf = this.lineBuf.slice(nlIdx + 1);
+        if (line) {
+          this.handleLine(line);
+        }
+        nlIdx = this.lineBuf.indexOf("\n");
+      }
+    });
+
+    const failAll = (reason: string) => {
+      for (const [id, entry] of this.pending.entries()) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error(reason));
+        this.pending.delete(id);
+      }
+      if (this.proc === child) {
+        this.proc = null;
+        this.lineBuf = "";
+      }
+    };
+
+    child.on("error", (err) => failAll(`daemon error: ${err.message}`));
+    child.on("close", (code) => failAll(`daemon exited (${code ?? "signal"})`));
+    this.proc = child;
+    return child;
+  }
+
+  private handleLine(line: string): void {
+    try {
+      const msg = JSON.parse(line) as {
+        id?: string;
+        ok?: boolean;
+        result?: unknown;
+        error?: string;
+      };
+      if (!msg.id) return;
+      const entry = this.pending.get(msg.id);
+      if (!entry) return;
+      this.pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      if (msg.ok) {
+        entry.resolve(msg.result);
+      } else {
+        entry.reject(new Error(msg.error || "daemon RPC error"));
+      }
+    } catch {
+      // Ignore malformed line
+    }
+  }
+
+  async call<T = Record<string, unknown>>(
+    payload: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<T | null> {
+    const child = this.ensureStarted();
+    if (!child) return null;
+
+    const effectiveTimeout =
+      timeoutMs ?? (payload.op === "tool_exec" ? EXEC_RPC_TIMEOUT_MS : DEFAULT_RPC_TIMEOUT_MS);
+    const id = String(this.nextId++);
+
+    return await new Promise<T | null>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        resolve(null);
+      }, effectiveTimeout);
+
+      this.pending.set(id, {
+        resolve: (val) => resolve(val as T),
+        reject: () => resolve(null),
+        timer,
+      });
+
+      try {
+        child.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
+      } catch {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        resolve(null);
+      }
+    });
+  }
+
+  shutdown(): void {
+    if (this.proc) {
+      try {
+        this.proc.stdin.end();
+        this.proc.kill("SIGTERM");
+      } catch {
+        // Ignore
+      }
+      this.proc = null;
+    }
+  }
+}
+
+const daemonSingleton = new RustDaemonClient();
+
+/**
+ * Async, non-blocking multiplexed RPC to the persistent Rust Tokio `kqueue` daemon.
+ * Returns `null` if the Rust binary is missing or times out.
+ */
+export async function callRustDaemon<T = Record<string, unknown>>(
+  payload: Record<string, unknown>,
+  timeoutMs?: number,
+): Promise<T | null> {
+  return daemonSingleton.call<T>(payload, timeoutMs);
+}
+
+export function shutdownRustDaemon(): void {
+  daemonSingleton.shutdown();
+}
+
+/**
+ * Synchronous bounded RPC fallback for synchronous callers (`plan_load`, `learn_list`, etc.).
  */
 export function callRustRpcSync<T = Record<string, unknown>>(
   payload: Record<string, unknown>,
@@ -73,7 +222,7 @@ export function callRustCompactAsync<T>(
       try {
         child.kill("SIGKILL");
       } catch {
-        // Ignore kill error
+        // Ignore
       }
       finish(new Error(`silicon-harness --compact-stdin timed out after ${timeoutMs}ms`));
     }, timeoutMs);
@@ -107,8 +256,7 @@ export function callRustCompactAsync<T>(
 }
 
 /**
- * Atomic write helper: writes to a temporary sibling file and renames over targetPath
- * so concurrent chats never observe half-written JSON/Markdown files.
+ * Atomic write helper: writes to a temporary sibling file and renames over targetPath.
  */
 export function writeFileAtomic(targetPath: string, content: string): void {
   const dir = path.dirname(targetPath);

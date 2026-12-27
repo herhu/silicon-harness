@@ -2,21 +2,21 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { type Tool, tool } from "@lmstudio/sdk";
 import { z } from "zod";
-import { callRustRpcSync, hasRustEngine } from "./rustBridge";
+import { callRustDaemon, hasRustEngine } from "./rustBridge";
 
-function requireRustOrFallback<T>(
+async function requireRustOrFallback<T>(
   rpcPayload: Record<string, unknown>,
   fallbackFn: () => T,
-): T {
+): Promise<T> {
   if (hasRustEngine()) {
-    const res = callRustRpcSync<T>(rpcPayload);
+    const res = await callRustDaemon<T>(rpcPayload);
     if (res !== null) return res;
   }
   return fallbackFn();
 }
 
 /**
- * 6 lean, Pure-Rust-backed native harness tools replacing the 13-tool external `mcp/terminal`:
+ * 6 lean, Pure-Rust-backed native harness tools running over the persistent Tokio `kqueue` daemon:
  * - `sh_exec`: Process-group isolated zsh execution with auto-backgrounding past 20s (never hits -32001)
  * - `sh_job`: Status, tail, list, or kill background jobs by PGID
  * - `sh_read`: Streaming line-range file reader + directory listing (safe on multi-GB files)
@@ -40,13 +40,18 @@ export function buildNativeWorkspaceTools(): Tool[] {
         .max(45000)
         .optional()
         .describe("Max ms to wait inline before auto-backgrounding (default 20000, max 45000)"),
+      login_shell: z
+        .boolean()
+        .optional()
+        .describe("Set true only if the command needs ~/.zshrc aliases/functions (default false)"),
     },
-    implementation: async ({ command, cwd, wait_ms }) => {
-      const res = callRustRpcSync<Record<string, unknown>>({
+    implementation: async ({ command, cwd, wait_ms, login_shell }) => {
+      const res = await callRustDaemon<Record<string, unknown>>({
         op: "tool_exec",
         command,
         cwd,
         wait_ms,
+        login_shell: Boolean(login_shell),
       });
       if (res) return res;
       return {
@@ -72,7 +77,7 @@ export function buildNativeWorkspaceTools(): Tool[] {
         .describe("Max trailing log characters to return (default 6000)"),
     },
     implementation: async ({ action, job_id, tail_chars }) => {
-      const res = callRustRpcSync<Record<string, unknown>>({
+      const res = await callRustDaemon<Record<string, unknown>>({
         op: "tool_job",
         action,
         job_id,
@@ -145,7 +150,7 @@ export function buildNativeWorkspaceTools(): Tool[] {
         .describe("Max matching lines to return (default 50)"),
     },
     implementation: async ({ pattern, path: searchPath, cwd, max_results }) => {
-      const res = callRustRpcSync<Record<string, unknown>>({
+      const res = await callRustDaemon<Record<string, unknown>>({
         op: "tool_grep",
         pattern,
         path: searchPath,
@@ -171,7 +176,7 @@ export function buildNativeWorkspaceTools(): Tool[] {
         .describe("If set, creates or overwrites the entire file with this content"),
     },
     implementation: async ({ path: targetPath, cwd, old_string, new_string, write_content }) => {
-      const res = callRustRpcSync<Record<string, unknown>>({
+      const res = await callRustDaemon<Record<string, unknown>>({
         op: "tool_edit",
         path: targetPath,
         cwd,
@@ -195,7 +200,7 @@ export function buildNativeWorkspaceTools(): Tool[] {
       recursive: z.boolean().optional().describe("Recursive delete for directories (default true)"),
     },
     implementation: async ({ action, source, destination, cwd, overwrite, recursive }) => {
-      const res = callRustRpcSync<Record<string, unknown>>({
+      const res = await callRustDaemon<Record<string, unknown>>({
         op: "tool_fs",
         action,
         source,
