@@ -1024,10 +1024,94 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         countExactTokens(source, buildChatFromWire(resp.messages)),
         listMemories(scopeId, workspaceRoot, 5),
       ]);
+
+      // Estimate active tool JSON-schema overhead (MCP + native workspace tools)
+      let toolSchemaTok = 0;
+      let statusToolCount = 0;
+      if (isRealModel(source)) {
+        let s: { tools: Tool[]; [Symbol.dispose](): void } | undefined;
+        try {
+          s = (await ctl.startToolUseSession()) as unknown as {
+            tools: Tool[];
+            [Symbol.dispose](): void;
+          };
+          const nativeTools = cfg.get("nativeWorkspaceTools")
+            ? buildNativeWorkspaceTools({
+                defaultCwd: workspaceRoot,
+                scopeId,
+                sandboxRoot: boundProject?.rootPath,
+                projectRoot: boundProject?.rootPath ?? workspaceRoot,
+              })
+            : [];
+          const seenNames = new Set(nativeTools.map((t) => t.name).filter(Boolean));
+          const allTools = [
+            ...nativeTools,
+            ...(s?.tools ?? []).filter((t) => !t.name || !seenNames.has(t.name)),
+          ];
+          statusToolCount = allTools.length;
+          const summarizeZod = (schema: unknown): unknown => {
+            if (!schema || typeof schema !== "object") return undefined;
+            const def = (schema as { _def?: Record<string, unknown> })._def;
+            if (!def) return undefined;
+            const typeName = typeof def.typeName === "string" ? def.typeName : undefined;
+            const desc = typeof def.description === "string" ? def.description : undefined;
+            if (typeof def.shape === "function") {
+              const shape = def.shape() as Record<string, unknown>;
+              const props: Record<string, unknown> = {};
+              for (const [k, v] of Object.entries(shape)) props[k] = summarizeZod(v);
+              return { type: "object", description: desc, properties: props };
+            }
+            if (def.innerType) {
+              const inner = summarizeZod(def.innerType);
+              return desc && inner && typeof inner === "object"
+                ? { ...(inner as Record<string, unknown>), description: desc }
+                : inner;
+            }
+            if (def.schema) return summarizeZod(def.schema);
+            if (Array.isArray(def.values)) return { type: "enum", enum: def.values, description: desc };
+            if (def.type) return { type: "array", items: summarizeZod(def.type), description: desc };
+            return { type: typeName?.replace(/^Zod/, "").toLowerCase() ?? "any", description: desc };
+          };
+          const schemas = allTools.map((t) => {
+            const raw = t as unknown as {
+              type?: string;
+              name?: string;
+              description?: string;
+              parametersJsonSchema?: unknown;
+              parametersSchema?: unknown;
+            };
+            return {
+              type: "function",
+              function: {
+                name: raw.name ?? "",
+                description: raw.description ?? "",
+                parameters:
+                  raw.parametersJsonSchema !== undefined
+                    ? raw.parametersJsonSchema
+                    : summarizeZod(raw.parametersSchema) ?? {},
+              },
+            };
+          });
+          if (schemas.length > 0) {
+            toolSchemaTok = Math.ceil(JSON.stringify(schemas).length / 3.8);
+          }
+        } catch {
+          toolSchemaTok = 0;
+        } finally {
+          try {
+            s?.[Symbol.dispose]?.();
+          } catch {
+            // ignore dispose errors
+          }
+        }
+      }
+
       const rawTok = exactRaw ?? resp.tokens_before;
       const sentTok = exactSent ?? resp.tokens_after;
       const rawPct = Math.round((rawTok / contextLength) * 100);
       const sentPct = Math.round((sentTok / contextLength) * 100);
+      const estTotalTok = sentTok + toolSchemaTok;
+      const estTotalPct = Math.round((estTotalTok / contextLength) * 100);
       const dInfo = getRustDaemonInfo();
       const engineLine =
         resp.engine === "rust"
@@ -1041,6 +1125,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
       const statusHasAgents = Boolean(findProjectAgentsFile(boundProject?.rootPath));
       const statusSkillCount = listProjectSkills(boundProject?.rootPath).length;
+      // Do NOT overwrite contextTokens / contextPct from /status — SiliconNotch tracks
+      // true full-context tokens (incl. tool schemas) from llama.cpp & LM Studio ring.
       publishLiveHud(
         {
           state: "idle",
@@ -1048,9 +1134,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           workspaceName: workspaceRoot ? path.basename(workspaceRoot) : scopeId,
           scopeId,
           promptCount: wireMessages.filter((m) => m.role === "user").length,
-          contextTokens: sentTok,
           contextLength,
-          contextPct: sentPct,
           planStatus: activePlan ? activePlan.status : "none",
           memoriesConsolidated: hippoList.memories.length,
           memoriesPending: hippoList.pendingEpisodes,
@@ -1067,6 +1151,10 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const projectLine = boundProject
         ? `${boundProject.name} (${boundProject.rootPath}) [SANDBOXED · ${statusHasAgents ? "AGENTS.md ✓" : "no AGENTS.md"} · ${statusSkillCount} skill(s)]`
         : "none (bind via Silicon Notch or /project <path>)";
+      const contextLine =
+        toolSchemaTok > 0
+          ? `${formatTok(sentTok, exactSent !== undefined)} msgs + ~${toolSchemaTok.toLocaleString()} tools (${statusToolCount}) ≈ ${estTotalTok.toLocaleString()} / ${contextLength.toLocaleString()} tok ${renderBar(estTotalTok / contextLength)} ${estTotalPct}%`
+          : `${formatTok(sentTok, exactSent !== undefined)} / ${contextLength.toLocaleString()} tok ${renderBar(sentTok / contextLength)} ${sentPct}% (messages only)`;
       const block = ctl.createContentBlock({
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-harness" },
@@ -1080,7 +1168,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           `• Active Plan: ${activePlan ? `${activePlan.status.toUpperCase()} — ${activePlan.goal}` : "none"}\n` +
           `• Memory: ${mem.scopedCount} scoped, ${mem.globalCount} global${mem.globalMuted ? " [MUTED]" : ""}, ${mem.skillCount} skill(s)\n` +
           `• Sleep Memory: ${hippoList.memories.length} consolidated, ${hippoList.pendingEpisodes} pending (${sleepModeStr})\n` +
-          `• Context: ${formatTok(sentTok, exactSent !== undefined)} / ${contextLength.toLocaleString()} tok ${renderBar(sentTok / contextLength)} ${sentPct}%` +
+          `• Context: ${contextLine}` +
           (rawPct >= 80 && rawPct - sentPct >= 10 ? `\n• ${buildRingDriftNote(rawPct, sentPct)}` : ""),
       );
       return;

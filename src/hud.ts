@@ -131,8 +131,22 @@ export function publishLiveHud(
   force = false,
 ): LiveHudState {
   const now = Date.now();
+  const switchingScope =
+    patch.scopeId !== undefined &&
+    patch.scopeId !== currentState.scopeId;
+  const resetForScopeSwitch: Partial<LiveHudState> = switchingScope
+    ? {
+        contextTokens: 0,
+        contextPct: 0,
+        kvKeepPct: undefined,
+        ttftSec: undefined,
+        tokensPerSec: undefined,
+        prefillProgress: undefined,
+      }
+    : {};
   currentState = {
     ...currentState,
+    ...resetForScopeSwitch,
     ...patch,
     version: 1,
     updatedAtMs: now,
@@ -142,7 +156,7 @@ export function publishLiveHud(
     lastWriteMs = now;
     try {
       writeFileAtomic(getLiveHudPath(), JSON.stringify(currentState));
-      if (force && currentState.state === "idle") {
+      if (force && currentState.state === "idle" && currentState.contextTokens > 0) {
         persistSessionSnapshot(currentState);
       }
     } catch {
