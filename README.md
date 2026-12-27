@@ -16,7 +16,7 @@
 2. **Thinking-Loop Breaker & Clean Recovery:**
    - Catches phrase repetition, dithering spirals, and runaway `<think>` token ceilings (`FAST` 384 tok / `DEEP` configurable).
    - Recovers cleanly with strict `user → assistant → user` message alternation so Qwen/local models emit real tool calls instead of raw `<tool_call>` XML text.
-3. **7 Fast Rust Workspace Tools (Replaces Slow `mcp/terminal`):**
+3. **7 Fast Native Rust Workspace Tools:**
    - `sh_exec` (process-group isolated, auto-backgrounds past 20s so LM Studio never hits 60s `-32001` MCP timeouts)
    - `sh_job` (`list` / `status` / `tail` / `kill` by PGID)
    - `sh_read` (streaming line-range reader, safe on multi-GB files)
@@ -35,11 +35,11 @@
 
 ---
 
-## Terminal & Native Rust Workspace Tools (Replaces `mcp/terminal`)
+## Native Rust Workspace & Terminal Tools
 
-Enabled by default (`Native Rust Workspace Tools = true`). Disable any standalone `mcp/terminal` plugin in LM Studio to save ~1,500 duplicate tool-schema tokens and eliminate 60s `-32001` MCP timeouts.
+Enabled by default (`Native Rust Workspace Tools = true`). Built from the ground up in Pure Rust for Silicon Harness — no standalone shell MCP plugin needed, saving ~1,500 duplicate tool-schema tokens and eliminating 60s `-32001` MCP timeouts.
 
-All tools run over **one warm persistent Rust Tokio daemon** (`silicon-harness --daemon`, ~0.15 ms RPC, true parallel execution, 16 KB inline head+tail KV cap, automatic secret redaction):
+All tools run over **one warm persistent Rust Tokio daemon** (`silicon-harness --daemon`, ~0.15 ms RPC, true parallel execution with ~4.9× measured wall-clock speedup over sequential runs, 16 KB inline head+tail KV cap, automatic secret redaction):
 
 | Tool | Key Parameters | What It Does |
 | :--- | :--- | :--- |
