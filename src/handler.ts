@@ -614,6 +614,9 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     if (cmd === "/plan" || cmd === "/approve") {
       if (cmd === "/approve" || sub === "approve" || sub === "go" || sub === "execute") {
         const approved = approveActivePlan(scopeId);
+        if (approved) {
+          publishLiveHud({ planStatus: "approved", statusLine: "Plan approved" }, true);
+        }
         const block = ctl.createContentBlock({
           includeInContext: false,
           style: { type: "customLabel", label: "silicon-plan" },
@@ -628,6 +631,9 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
       if (sub === "clear" || sub === "cancel" || sub === "reset") {
         const cleared = clearActivePlan(scopeId);
+        if (cleared) {
+          publishLiveHud({ planStatus: "none", statusLine: "Plan cleared" }, true);
+        }
         const block = ctl.createContentBlock({
           includeInContext: false,
           style: { type: "customLabel", label: "silicon-plan" },
@@ -920,6 +926,25 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           ? `auto @ ${cfg.get("sleepIdleMinutes")}m idle`
           : "manual /sleep";
 
+      publishLiveHud(
+        {
+          state: "idle",
+          modelId,
+          workspaceName: workspaceRoot ? path.basename(workspaceRoot) : scopeId,
+          scopeId,
+          promptCount: wireMessages.filter((m) => m.role === "user").length,
+          contextTokens: sentTok,
+          contextLength,
+          contextPct: sentPct,
+          planStatus: activePlan ? activePlan.status : "none",
+          memoriesConsolidated: hippoList.memories.length,
+          memoriesPending: hippoList.pendingEpisodes,
+          engine: resp.engine,
+          statusLine: modelId ? `Connected · ${modelId.split("/").pop()}` : "Ready",
+        },
+        true,
+      );
+
       const block = ctl.createContentBlock({
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-harness" },
@@ -1016,6 +1041,20 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const pendingSleep = isRescue && cfg.get("sleepConsolidation")
         ? await getPendingEpisodes(scopeId, 1, 1000)
         : undefined;
+      publishLiveHud(
+        {
+          state: "idle",
+          modelId,
+          workspaceName: workspaceRoot ? path.basename(workspaceRoot) : scopeId,
+          scopeId,
+          contextTokens: tokAfter,
+          contextLength,
+          contextPct: afterPct,
+          engine: resp.engine,
+          statusLine: isRescue ? "Rescued session ready" : "Compacted context",
+        },
+        true,
+      );
       const block = ctl.createContentBlock({
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-harness" },

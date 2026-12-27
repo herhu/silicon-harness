@@ -128,7 +128,7 @@ struct NotchIslandView: View {
                             .clipShape(Capsule())
                     }
 
-                    Text(model.snapshot.statusLine)
+                    Text(model.displaySubtitle)
                         .font(.system(size: 10.5))
                         .foregroundColor(.white.opacity(0.55))
                         .lineLimit(1)

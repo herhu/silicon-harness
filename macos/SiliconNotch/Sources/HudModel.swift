@@ -62,6 +62,33 @@ struct LiveHudSnapshot: Codable, Equatable {
     }
 }
 
+private struct LmsConversationMeta: Decodable {
+    struct ModelRef: Decodable { let identifier: String? }
+    struct MsgItem: Decodable {
+        struct Version: Decodable { let role: String? }
+        let currentlySelected: Int?
+        let versions: [Version]?
+    }
+    let name: String?
+    let createdAt: Double?
+    let tokenCount: Int?
+    let userLastMessagedAt: Double?
+    let assistantLastMessagedAt: Double?
+    let lastUsedModel: ModelRef?
+    let messages: [MsgItem]?
+}
+
+private struct ParsedLmsChatMeta: Sendable {
+    let filePath: String
+    let fileMtimeMs: Double
+    let updatedMs: Double
+    let createdAtMs: Double?
+    let chatName: String
+    let modelId: String
+    let tokenCount: Int
+    let userPrompts: Int
+}
+
 @MainActor
 final class HudModel: ObservableObject {
     @Published var snapshot: LiveHudSnapshot = LiveHudSnapshot()
@@ -75,8 +102,14 @@ final class HudModel: ObservableObject {
 
     private let stateDirURL: URL
     private let hudFileURL: URL
+    private let lmsConvDirURL: URL
     private var dirFd: Int32 = -1
     private var dirSource: DispatchSourceFileSystemObject?
+    private var lmsDirFd: Int32 = -1
+    private var lmsDirSource: DispatchSourceFileSystemObject?
+    private var lastLmsFilePath: String = ""
+    private var lastLmsFileMtimeMs: Double = 0
+    private var latestLmsMeta: ParsedLmsChatMeta?
     private var refreshTimer: Timer?
     private var toastClearWorkItem: DispatchWorkItem?
     private let decoder = JSONDecoder()
@@ -90,15 +123,20 @@ final class HudModel: ObservableObject {
                 .appendingPathComponent(".silicon-harness", isDirectory: true)
         }
         hudFileURL = stateDirURL.appendingPathComponent("live-hud.json")
+        lmsConvDirURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".lmstudio/conversations", isDirectory: true)
 
         try? FileManager.default.createDirectory(at: stateDirURL, withIntermediateDirectories: true)
         loadFromDisk()
+        refreshActiveLmsConversation(force: true)
         startDirectoryWatcher()
+        startLmsConversationWatcher()
         startElapsedTimer()
     }
 
     deinit {
         dirSource?.cancel()
+        lmsDirSource?.cancel()
         refreshTimer?.invalidate()
     }
 
@@ -112,11 +150,159 @@ final class HudModel: ObservableObject {
         guard let data = try? Data(contentsOf: hudFileURL),
               let decoded = try? decoder.decode(LiveHudSnapshot.self, from: data)
         else {
+            if let meta = latestLmsMeta {
+                applyLmsMeta(meta)
+            }
             updateElapsedLabel()
             return
         }
         snapshot = applyStaleDecay(decoded)
+        if let meta = latestLmsMeta {
+            applyLmsMeta(meta)
+        }
         updateElapsedLabel()
+    }
+
+    private func startLmsConversationWatcher() {
+        guard FileManager.default.fileExists(atPath: lmsConvDirURL.path) else { return }
+        lmsDirFd = open(lmsConvDirURL.path, O_EVTONLY)
+        guard lmsDirFd >= 0 else { return }
+        let src = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: lmsDirFd,
+            eventMask: [.write, .rename, .extend, .attrib],
+            queue: .main
+        )
+        src.setEventHandler { [weak self] in
+            Task { @MainActor in
+                self?.refreshActiveLmsConversation(force: false)
+            }
+        }
+        let fdToClose = lmsDirFd
+        src.setCancelHandler {
+            close(fdToClose)
+        }
+        src.resume()
+        lmsDirSource = src
+    }
+
+    func refreshActiveLmsConversation(force: Bool) {
+        let dirURL = lmsConvDirURL
+        let prevPath = lastLmsFilePath
+        let prevMtime = lastLmsFileMtimeMs
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let fm = FileManager.default
+            guard let urls = try? fm.contentsOfDirectory(
+                at: dirURL,
+                includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) else { return }
+
+            var newestURL: URL?
+            var newestMtimeMs: Double = 0
+            for url in urls where url.lastPathComponent.hasSuffix(".conversation.json") {
+                guard let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+                      let modDate = vals.contentModificationDate
+                else { continue }
+                let sizeBytes = vals.fileSize ?? 0
+                if sizeBytes > 12 * 1024 * 1024 { continue }
+                let ms = modDate.timeIntervalSince1970 * 1000.0
+                if ms > newestMtimeMs {
+                    newestMtimeMs = ms
+                    newestURL = url
+                }
+            }
+
+            guard let target = newestURL else { return }
+            if !force && target.path == prevPath && abs(newestMtimeMs - prevMtime) < 50 {
+                return
+            }
+            guard let data = try? Data(contentsOf: target),
+                  let meta = try? JSONDecoder().decode(LmsConversationMeta.self, from: data)
+            else { return }
+
+            let userPrompts = (meta.messages ?? []).reduce(0) { acc, item in
+                let idx = item.currentlySelected ?? 0
+                let versions = item.versions ?? []
+                let role = (idx >= 0 && idx < versions.count) ? versions[idx].role : versions.first?.role
+                return acc + (role == "user" ? 1 : 0)
+            }
+            let rawName = meta.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let chatName = rawName.isEmpty ? target.deletingPathExtension().lastPathComponent : rawName
+            let updatedMs = max(meta.userLastMessagedAt ?? 0, meta.assistantLastMessagedAt ?? 0, newestMtimeMs)
+            let parsed = ParsedLmsChatMeta(
+                filePath: target.path,
+                fileMtimeMs: newestMtimeMs,
+                updatedMs: updatedMs,
+                createdAtMs: meta.createdAt,
+                chatName: chatName,
+                modelId: meta.lastUsedModel?.identifier ?? "",
+                tokenCount: meta.tokenCount ?? 0,
+                userPrompts: userPrompts
+            )
+
+            Task { @MainActor in
+                guard let self else { return }
+                self.lastLmsFilePath = parsed.filePath
+                self.lastLmsFileMtimeMs = parsed.fileMtimeMs
+                self.latestLmsMeta = parsed
+                self.applyLmsMeta(parsed)
+                self.updateElapsedLabel()
+            }
+        }
+    }
+
+    private func applyLmsMeta(_ meta: ParsedLmsChatMeta) {
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+        let hudAgeSec = snapshot.updatedAtMs > 0 ? (nowMs - snapshot.updatedAtMs) / 1000.0 : .infinity
+        let hudIsLiveActive = snapshot.state != "idle" && hudAgeSec < 20.0
+        let isGenericName = snapshot.workspaceName.isEmpty
+            || snapshot.workspaceName == "default"
+            || snapshot.workspaceName == "silicon-harness"
+            || snapshot.workspaceName.hasPrefix("chat-")
+            || snapshot.workspaceName == "local-dev"
+
+        if hudIsLiveActive {
+            if isGenericName && !meta.chatName.isEmpty {
+                snapshot.workspaceName = meta.chatName
+            }
+            return
+        }
+
+        if snapshot.contextTokens == 0 || meta.updatedMs > snapshot.updatedAtMs + 1000.0 {
+            var next = snapshot
+            next.workspaceName = meta.chatName
+            if !meta.modelId.isEmpty {
+                next.modelId = meta.modelId
+            }
+            next.contextTokens = meta.tokenCount
+            next.contextPct = min(100.0, (Double(meta.tokenCount) / Double(max(1, next.contextLength))) * 100.0)
+            next.promptCount = meta.userPrompts
+            if let created = meta.createdAtMs, created > 0 {
+                next.sessionStartedAtMs = created
+            }
+            let short = Self.shortenModelName(next.modelId)
+            next.statusLine = short.isEmpty ? "Connected to LM Studio" : "Live · \(short)"
+            snapshot = next
+        } else if isGenericName && !meta.chatName.isEmpty {
+            snapshot.workspaceName = meta.chatName
+        }
+    }
+
+    static func shortenModelName(_ modelId: String) -> String {
+        let trimmed = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        return trimmed.split(separator: "/").last.map(String.init) ?? trimmed
+    }
+
+    var shortModelName: String {
+        Self.shortenModelName(snapshot.modelId)
+    }
+
+    var displaySubtitle: String {
+        if snapshot.statusLine == "Ready" && !shortModelName.isEmpty {
+            return "Live · \(shortModelName)"
+        }
+        return snapshot.statusLine
     }
 
     private func applyStaleDecay(_ raw: LiveHudSnapshot) -> LiveHudSnapshot {
@@ -160,6 +346,7 @@ final class HudModel: ObservableObject {
                 if decayed != self.snapshot {
                     self.snapshot = decayed
                 }
+                self.refreshActiveLmsConversation(force: false)
                 self.updateElapsedLabel()
             }
         }
