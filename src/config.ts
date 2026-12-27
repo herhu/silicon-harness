@@ -66,9 +66,9 @@ export const configSchematics = createConfigSchematics()
     "planAllowedMcpTools",
     "string",
     {
-      displayName: "Schema-pinned external MCP tools for /plan (optional)",
+      displayName: "Extra read-only MCP tools allowed in /plan (optional)",
       subtitle:
-        "Comma-separated '<toolName>@<12+ hex sha256>' entries (run /plan hashes to inspect digests). Plain unhashed names are rejected.",
+        "Comma-separated MCP tool names allowed during /plan mode (e.g., r2_cmd, analyze_function, inspect_android_class).",
     },
     "",
   )

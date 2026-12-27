@@ -4,7 +4,6 @@ export interface PhaseDecision {
   phase: ExecutionPhase;
   reason: string;
   thinkingCap: number;
-  tailDirective: string;
 }
 
 const DEEP_INTENT_RE =
@@ -14,11 +13,10 @@ const FAST_EXEC_RE =
   /^(run\s+it|continue|go|next|retry|do\s+it|ok|yes|proceed|check\b|test\b|install\b|execute\b|show\b|list\b|find\b|grep\b|pull\b|push\b|commit\b|status\b)/i;
 
 /**
- * Adaptive 2-Phase Router:
- * Automatically selects `FAST_EXEC` (tight 384-tok thinking cap) vs `DEEP_REASON`
- * without overriding the user's LM Studio preset sampling (`temperature` / `repeatPenalty`)
- * and without mutating `messages[0]` (Frozen KV Prefix).
- * Supports explicit `/fast` and `/deep` overrides.
+ * KV-Zero-Mutation Adaptive 2-Phase Router:
+ * Selects `FAST_EXEC` (tight 384-tok thinking cap) vs `DEEP_REASON` (full cap)
+ * WITHOUT mutating user messages (zero KV cache invalidation between turns!)
+ * and without overriding the user's LM Studio sampling preset.
  */
 export function selectAdaptivePhase(
   userText: string,
@@ -35,42 +33,17 @@ export function selectAdaptivePhase(
   const trimmed = userText.trim();
 
   if (options.forcePhase === "fast_exec") {
-    return {
-      phase: "fast_exec",
-      reason: "manual-/fast",
-      thinkingCap: fastCap,
-      tailDirective:
-        "[MODE: FAST_EXEC — Think only briefly (<300 tok), then immediately call the tool or give the direct result.]",
-    };
+    return { phase: "fast_exec", reason: "manual-/fast", thinkingCap: fastCap };
   }
-
   if (options.forcePhase === "deep_reason") {
-    return {
-      phase: "deep_reason",
-      reason: "manual-/deep",
-      thinkingCap: fullCap,
-      tailDirective: "",
-    };
+    return { phase: "deep_reason", reason: "manual-/deep", thinkingCap: fullCap };
   }
-
   if (options.isPlanTurn) {
-    return {
-      phase: "deep_reason",
-      reason: "planning",
-      thinkingCap: fullCap,
-      tailDirective: "",
-    };
+    return { phase: "deep_reason", reason: "planning", thinkingCap: fullCap };
   }
-
   if (options.isRecovery) {
-    return {
-      phase: "fast_exec",
-      reason: "loop-recovery",
-      thinkingCap: fastCap,
-      tailDirective: "",
-    };
+    return { phase: "fast_exec", reason: "loop-recovery", thinkingCap: fastCap };
   }
-
   if (
     FAST_EXEC_RE.test(trimmed) ||
     (options.hasActiveApprovedPlan && trimmed.length < 140 && !DEEP_INTENT_RE.test(trimmed)) ||
@@ -80,24 +53,10 @@ export function selectAdaptivePhase(
       phase: "fast_exec",
       reason: options.hasActiveApprovedPlan ? "approved-plan-step" : "direct-exec",
       thinkingCap: fastCap,
-      tailDirective:
-        "[MODE: FAST_EXEC — Think only briefly (<300 tok), then immediately call the tool or give the direct result.]",
     };
   }
-
   if (DEEP_INTENT_RE.test(trimmed) || trimmed.length > 180) {
-    return {
-      phase: "deep_reason",
-      reason: "deep-analysis",
-      thinkingCap: fullCap,
-      tailDirective: "",
-    };
+    return { phase: "deep_reason", reason: "deep-analysis", thinkingCap: fullCap };
   }
-
-  return {
-    phase: "fast_exec",
-    reason: "default-fast",
-    thinkingCap: fastCap,
-    tailDirective: "[MODE: FAST_EXEC — Be concise; skip long deliberation and act directly.]",
-  };
+  return { phase: "fast_exec", reason: "default-fast", thinkingCap: fastCap };
 }

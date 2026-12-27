@@ -214,6 +214,26 @@ export interface ResilienceHooks {
   onToolResult?: (callId: number | undefined, formattedUiText: string) => void;
   onToolStatus?: (text: string) => void;
   onSecretsRedacted?: (toolName: string, count: number, kinds: string[]) => void;
+  /** Max characters allowed per single tool return before head+tail KV-safe capping (default 16,384). */
+  maxToolOutputChars?: number;
+}
+
+export const DEFAULT_MAX_TOOL_OUTPUT_CHARS = 16_384;
+
+/**
+ * Bounds a huge single tool output (e.g., 100 KB `grep` / `adb logcat` / `r2` dump)
+ * with head + tail preservation BEFORE it enters the model's KV cache on the next round.
+ */
+export function capToolOutputText(text: string, maxChars = DEFAULT_MAX_TOOL_OUTPUT_CHARS): string {
+  if (text.length <= maxChars) return text;
+  const headLen = Math.floor(maxChars * 0.55);
+  const tailLen = Math.max(512, maxChars - headLen - 160);
+  const omitted = text.length - headLen - tailLen;
+  return (
+    `${text.slice(0, headLen)}\n\n` +
+    `...[inline KV cap omitted ${omitted.toLocaleString()} chars; narrow query or use sh_read with offset/limit]...\n\n` +
+    `${text.slice(text.length - tailLen)}`
+  );
 }
 
 function scrubToolReturnValue(
@@ -221,19 +241,22 @@ function scrubToolReturnValue(
   toolName: string,
   hooks: ResilienceHooks,
 ): unknown {
+  const maxChars = hooks.maxToolOutputChars ?? DEFAULT_MAX_TOOL_OUTPUT_CHARS;
   if (typeof value === "string") {
     const rep = redactSecrets(value);
     if (rep.count > 0) hooks.onSecretsRedacted?.(toolName, rep.count, rep.kinds);
-    return rep.redactedText;
+    return capToolOutputText(rep.redactedText, maxChars);
   }
   try {
     const serialized = JSON.stringify(value);
     const rep = redactSecrets(serialized);
     if (rep.count > 0) {
       hooks.onSecretsRedacted?.(toolName, rep.count, rep.kinds);
-      return JSON.parse(rep.redactedText);
     }
-    return value;
+    if (rep.redactedText.length > maxChars) {
+      return capToolOutputText(rep.redactedText, maxChars);
+    }
+    return rep.count > 0 ? JSON.parse(rep.redactedText) : value;
   } catch {
     return value;
   }

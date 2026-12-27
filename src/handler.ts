@@ -9,128 +9,103 @@ import {
   type Tool,
 } from "@lmstudio/sdk";
 import { type ExecutionPhase, selectAdaptivePhase } from "./adaptiveMode";
-import { appendPolicyAudit, getAuditLogPath, verifyPolicyAuditChain } from "./audit";
-import { type SchemaPinnedEntry, computeToolSchemaHash } from "./capabilities";
 import { configSchematics } from "./config";
 import {
   type CompactBridgePayload,
   type CompactBridgeResponse,
   type WireMessage,
-  measureCompactionTokens,
   runTsFallbackCompact,
 } from "./fallback";
 import {
-  addRuleAsync,
+  addRule,
   buildLearnExtractionPrompt,
-  clearAllRulesAsync,
+  clearAllRules,
   clearPendingProposal,
   getRulesFilePath,
-  getSkillsDirPath,
   injectLearnedMemory,
   listLearnedSkills,
-  loadGlobalRuleRecords,
   loadPendingProposal,
   loadRules,
   parseLearnExtraction,
-  readLearnedSkillAsync,
-  removeRuleByIndexAsync,
+  readLearnedSkill,
+  removeRuleByIndex,
   saveLearnedSkill,
   savePendingProposal,
 } from "./learn";
-import { ThinkingLoopWatchdog, wrapToolsForResilience } from "./loopGuard";
+import {
+  DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+  ThinkingLoopWatchdog,
+  wrapToolsForResilience,
+} from "./loopGuard";
 import { buildNativeWorkspaceTools } from "./nativeTools";
 import {
-  approveActivePlanAsync,
+  approveActivePlan,
   buildPlanGenerationInstruction,
-  clearActivePlanAsync,
+  clearActivePlan,
   evaluatePlanToolCallGuard,
   filterReadOnlyTools,
   injectPinnedPlan,
-  loadActivePlanAsync,
+  loadActivePlan,
   parseAllowedMcpList,
-  saveActivePlanAsync,
+  saveActivePlan,
 } from "./plan";
-import {
-  callRustCompactAsync,
-  callRustDaemon,
-  getRustBridgeWarning,
-  hasRustEngineAsync,
-} from "./rustBridge";
+import { callRustDaemon, getRustDaemonInfo, hasRustEngine } from "./rustBridge";
 import {
   clearExplicitScopePin,
   listScopedPlanIds,
   loadExplicitScopePin,
-  loadScopePolicy,
   resolveChatScope,
-  restoreGlobalRuleForScope,
-  revokeGlobalRuleForScope,
   saveExplicitScopePin,
   saveScopePolicy,
 } from "./scope";
 
+const HARNESS_VERSION = "4.0.0";
+
+/**
+ * Compacts messages over the warm persistent Rust Tokio daemon (`op: "compact"`, ~0.15 ms),
+ * falling back seamlessly to built-in TypeScript if the Rust binary is not installed.
+ */
 async function compactMessages(payload: CompactBridgePayload): Promise<CompactBridgeResponse> {
-  if (await hasRustEngineAsync()) {
-    try {
-      const parsed = await callRustCompactAsync<Omit<CompactBridgeResponse, "engine">>(
-        payload as unknown as Record<string, unknown>,
-      );
-      return { ...parsed, engine: "rust" };
-    } catch {
-      // Fall back cleanly to pure-TS engine
+  if (hasRustEngine()) {
+    const res = await callRustDaemon<Omit<CompactBridgeResponse, "engine">>({
+      op: "compact",
+      ...payload,
+    });
+    if (res && Array.isArray(res.messages)) {
+      return { ...res, engine: "rust" };
     }
   }
   return runTsFallbackCompact(payload);
 }
 
+function isRealModel(source: unknown): source is LLM {
+  return (
+    typeof source === "object" &&
+    source !== null &&
+    typeof (source as LLM).getContextLength === "function" &&
+    typeof (source as LLM).act === "function"
+  );
+}
+
 function safeGetWorkingDirectory(ctl: PredictionLoopHandlerController): string | undefined {
   try {
-    const dir = ctl.getWorkingDirectory();
-    return typeof dir === "string" && dir.trim() ? dir.trim() : undefined;
+    const wd = ctl.getWorkingDirectory();
+    return wd?.trim() || undefined;
   } catch {
     return undefined;
   }
 }
 
+function cleanStreamReasoningChunk(text: string): string {
+  return text.replace(/LM_STUDIO_INTERNAL_LSEP_SYNTHETIC_REASONING_END_[a-f0-9]+/gi, "");
+}
+
 function toWireMessages(history: Chat): WireMessage[] {
   const out: WireMessage[] = [];
-  for (const msg of history.getMessagesArray()) {
+  for (const msg of history) {
     const role = msg.getRole();
-    const text = (msg.getText() ?? "").trim();
-
-    const toolReqs = msg.getToolCallRequests();
-    const toolRes = msg.getToolCallResults();
-
-    if (role === "tool" || toolRes.length > 0) {
-      if (toolRes.length > 0) {
-        for (const r of toolRes) {
-          const content =
-            typeof r.content === "string" ? r.content : JSON.stringify(r.content ?? "");
-          if (content.trim()) {
-            out.push({
-              role: "tool",
-              name: "mcp_tool",
-              tool_call_id: r.toolCallId,
-              content,
-            });
-          }
-        }
-      } else if (text) {
-        out.push({ role: "tool", name: "mcp_tool", content: text });
-      }
-      continue;
-    }
-
-    if (role === "assistant" && toolReqs.length > 0) {
-      const reqSummary = toolReqs
-        .map((r) => `[tool_call ${r.name}(${JSON.stringify(r.arguments ?? {})})]`)
-        .join("\n");
-      const combined = text ? `${text}\n${reqSummary}` : reqSummary;
-      out.push({ role: "assistant", content: combined });
-      continue;
-    }
-
-    if (!text) continue;
-    if (role === "system" || role === "user" || role === "assistant") {
+    const text = msg.getText();
+    if (role === "system" || role === "user" || role === "assistant" || role === "tool") {
       out.push({ role, content: text });
     }
   }
@@ -147,22 +122,14 @@ function buildChatFromWire(messages: WireMessage[]): Chat {
   return chat;
 }
 
-async function countExactTokens(
-  source: unknown,
-  chat: Chat,
-  toolSchemas: unknown[] = [],
-): Promise<number | undefined> {
+async function countExactTokens(source: unknown, chat: Chat): Promise<number | undefined> {
   if (!isRealModel(source)) return undefined;
   try {
     const formatted = await source.applyPromptTemplate(chat);
-    const fullText =
-      toolSchemas.length > 0
-        ? `${formatted}\n<tools>${JSON.stringify(toolSchemas)}</tools>`
-        : formatted;
-    const count = await source.countTokens(fullText);
+    const count = await source.countTokens(formatted);
     if (Number.isFinite(count) && count >= 0) return count;
   } catch {
-    // Graceful fallback to estimates
+    // Graceful fallback
   }
   return undefined;
 }
@@ -178,8 +145,7 @@ function formatEta(seconds: number): string {
   const s = Math.round(seconds);
   if (s < 60) return `${s}s`;
   const m = Math.floor(s / 60);
-  const rem = s % 60;
-  return `${m}m ${rem}s`;
+  return `${m}m ${s % 60}s`;
 }
 
 function formatTok(n: number, exact: boolean): string {
@@ -197,16 +163,13 @@ function resolveLatestServerLogFile(): string | undefined {
     const yyyy = now.getFullYear();
     const mm = String(now.getMonth() + 1).padStart(2, "0");
     const dd = String(now.getDate()).padStart(2, "0");
-    const logDir = path.join(os.homedir(), ".lmstudio", "server-logs", `${yyyy}-${mm}`);
-    if (!fs.existsSync(logDir)) return undefined;
+    const dir = path.join(os.homedir(), ".lmstudio", "server-logs", `${yyyy}-${mm}`);
+    if (!fs.existsSync(dir)) return undefined;
     const prefix = `${yyyy}-${mm}-${dd}.`;
     const candidates = fs
-      .readdirSync(logDir)
+      .readdirSync(dir)
       .filter((f) => f.startsWith(prefix) && f.endsWith(".log"))
-      .map((f) => {
-        const full = path.join(logDir, f);
-        return { full, mtime: fs.statSync(full).mtimeMs };
-      })
+      .map((f) => ({ full: path.join(dir, f), mtime: fs.statSync(path.join(dir, f)).mtimeMs }))
       .sort((a, b) => b.mtime - a.mtime);
     return candidates[0]?.full;
   } catch {
@@ -214,84 +177,96 @@ function resolveLatestServerLogFile(): string | undefined {
   }
 }
 
-function readLiveSlotTelemetry(sinceOffset: number): LiveSlotTelemetry {
-  try {
-    const logFile = resolveLatestServerLogFile();
-    if (!logFile) return {};
-    const stat = fs.statSync(logFile);
-    const start = stat.size >= sinceOffset ? Math.max(sinceOffset, stat.size - 8192) : Math.max(0, stat.size - 8192);
-    const len = Math.max(0, stat.size - start);
-    if (len === 0) return {};
-    const fd = fs.openSync(logFile, "r");
-    try {
-      const buf = Buffer.alloc(len);
-      fs.readSync(fd, buf, 0, len, start);
-      const chunk = buf.toString("utf8");
-      const out: LiveSlotTelemetry = {};
-      const keepMatches = [...chunk.matchAll(/f_keep\s*=\s*([0-9.]+)/g)];
-      if (keepMatches.length > 0) {
-        const lastKeep = Number.parseFloat(keepMatches[keepMatches.length - 1][1]);
-        if (Number.isFinite(lastKeep)) out.kvKeepPct = Math.round(lastKeep * 100);
-      }
-      const speedMatches = [...chunk.matchAll(/\/\s*([0-9.]+)\s+tokens per second/g)];
-      if (speedMatches.length > 0) {
-        const lastSpeed = Number.parseFloat(speedMatches[speedMatches.length - 1][1]);
-        if (Number.isFinite(lastSpeed)) out.tokPerSec = Math.round(lastSpeed);
-      }
-      return out;
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch {
-    return {};
-  }
-}
-
 function currentLogByteOffset(): number {
+  const logFile = resolveLatestServerLogFile();
+  if (!logFile) return 0;
   try {
-    const logFile = resolveLatestServerLogFile();
-    return logFile ? fs.statSync(logFile).size : 0;
+    return fs.statSync(logFile).size;
   } catch {
     return 0;
   }
 }
 
-function isRealModel(source: unknown): source is LLM {
-  return (
-    typeof source === "object" &&
-    source !== null &&
-    "getContextLength" in source &&
-    "act" in source
-  );
-}
+function readLiveSlotTelemetry(startByteOffset = 0): LiveSlotTelemetry {
+  const logFile = resolveLatestServerLogFile();
+  if (!logFile) return {};
+  try {
+    const stat = fs.statSync(logFile);
+    const maxRead = 65_536;
+    const readFrom =
+      startByteOffset > 0 && stat.size > startByteOffset
+        ? Math.max(startByteOffset, stat.size - maxRead)
+        : Math.max(0, stat.size - maxRead);
+    const bytesToRead = stat.size - readFrom;
+    if (bytesToRead <= 0) return {};
 
-function cleanStreamReasoningChunk(text: string): string {
-  return text.replace(/__LM_STUDIO_INTERNAL_LSEP_SYNTHETIC_REASONING_END_[0-9a-fA-F]+__/g, "");
+    const fd = fs.openSync(logFile, "r");
+    let tail = "";
+    try {
+      const buf = Buffer.allocUnsafe(bytesToRead);
+      const n = fs.readSync(fd, buf, 0, bytesToRead, readFrom);
+      tail = buf.subarray(0, n).toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    const out: LiveSlotTelemetry = {};
+    const keepMatches = [...tail.matchAll(/f_keep\s*=\s*([0-9.]+)/g)];
+    if (keepMatches.length > 0) {
+      const pct = Math.round(Number.parseFloat(keepMatches[keepMatches.length - 1][1]) * 100);
+      if (Number.isFinite(pct) && pct >= 0 && pct <= 100) out.kvKeepPct = pct;
+    }
+    const speedMatches = [...tail.matchAll(/([0-9]+(?:\.[0-9]+)?)\s*tokens\/sec/gi)];
+    if (speedMatches.length > 0) {
+      const spd = Math.round(Number.parseFloat(speedMatches[speedMatches.length - 1][1]));
+      if (Number.isFinite(spd) && spd > 0 && spd < 50_000) out.tokPerSec = spd;
+    }
+    return out;
+  } catch {
+    return {};
+  }
 }
 
 function buildRingDriftNote(rawPct: number, sentPct: number): string {
-  return (
-    `ℹ️ LM Studio's bottom-right ring counts the visible transcript (${rawPct}%), ` +
-    `not what the model sees (${sentPct}%). Run /rescue anytime to reset the ring in a new session.`
-  );
+  return `ℹ️ LM Studio's bottom-right ring counts the visible transcript (${rawPct}%), not what the model actually sees (${sentPct}%). Run /rescue anytime to open a fresh low-context session.`;
 }
 
 function buildToolPluginMap(tools: Tool[]): Map<string, string> {
   const map = new Map<string, string>();
   for (const t of tools) {
     const anyT = t as unknown as { name?: string; pluginIdentifier?: string };
-    if (anyT.name && anyT.pluginIdentifier) {
-      map.set(anyT.name, anyT.pluginIdentifier);
-    }
+    if (anyT.name && anyT.pluginIdentifier) map.set(anyT.name, anyT.pluginIdentifier);
   }
   return map;
 }
 
 /**
- * Bounded anti-loop recovery pass:
- * - Preserves tools (blue UI cards) AND enforces argument-aware `guardToolCall` in `/plan` mode.
- * - Watches recovery itself with a tight `ThinkingLoopWatchdog` cap (max 768 tok) so recovery never spins.
+ * Builds a Qwen/ChatML-safe recovery chat preserving strict `user -> assistant -> user` alternation.
+ * Prevents raw `<tool_call>` XML text leaks caused by back-to-back `user` messages.
  */
+export function buildLoopRecoveryMessages(
+  baseMessages: WireMessage[],
+  excerpt: string,
+  hasTools: boolean,
+): WireMessage[] {
+  const out = baseMessages.map((m) => ({ ...m }));
+  const lastRole = out[out.length - 1]?.role;
+  const assistantNotes = excerpt.trim()
+    ? `Partial analysis before interruption:\n${excerpt.trim()}`
+    : "I have reviewed the context and am ready to take the next concrete action.";
+
+  if (lastRole === "user" || lastRole === "tool") {
+    out.push({ role: "assistant", content: assistantNotes });
+  }
+  out.push({
+    role: "user",
+    content: hasTools
+      ? "Stop deliberating. Call the next required tool now OR give your concise final answer directly."
+      : "Stop deliberating. Give your concise, direct final answer now.",
+  });
+  return out;
+}
+
 async function runThinkingLoopRecovery(
   source: LLM,
   baseMessages: WireMessage[],
@@ -300,10 +275,8 @@ async function runThinkingLoopRecovery(
   options: {
     tools: Tool[];
     isReadOnlyPlanMode: boolean;
-    scopeId: string;
     workspaceRoot?: string;
-    pinnedExternalTools?: SchemaPinnedEntry[];
-    toolRegistry?: Map<string, Tool>;
+    allowedMcpTools?: string[];
     recordToolBlock?: (
       callId: number,
       block: ReturnType<typeof ctl.createContentBlock>,
@@ -316,20 +289,12 @@ async function runThinkingLoopRecovery(
 
   const recStatus = ctl.createStatus({
     status: "loading",
-    text: `⚡ Thinking loop broken (${trip.detail}) — ${options.tools.length > 0 ? "executing next step directly..." : "generating final answer directly..."}`,
+    text: `⚡ Thinking loop broken (${trip.detail}) — ${options.tools.length > 0 ? "executing next step..." : "generating answer..."}`,
   });
 
   const excerpt = watchdog.extractUsefulExcerpt(1600);
-  const recoveryChat = buildChatFromWire(baseMessages);
-  recoveryChat.append(
-    "user",
-    `[ANTI-LOOP RECOVERY — DO NOT OVERTHINK OR REPEAT YOURSELF]\n` +
-      `Your previous internal reasoning got stuck in a loop and was interrupted.\n` +
-      `Useful notes already established:\n${excerpt}\n\n` +
-      (options.tools.length > 0
-        ? `Execute your next tool call immediately OR output your concise final answer right now with zero further <think> loops.`
-        : `Output your concise, direct final answer right now with zero meta-commentary or further self-doubt.`),
-  );
+  const recoveryWire = buildLoopRecoveryMessages(baseMessages, excerpt, options.tools.length > 0);
+  const recoveryChat = buildChatFromWire(recoveryWire);
 
   let activeBlock: ReturnType<typeof ctl.createContentBlock> | undefined;
   const mainBlock = () => (activeBlock ??= ctl.createContentBlock());
@@ -354,29 +319,21 @@ async function runThinkingLoopRecovery(
                 req.arguments as Record<string, unknown> | undefined,
                 {
                   workspaceRoot: options.workspaceRoot,
-                  pinnedExternalTools: options.pinnedExternalTools,
-                  toolRegistry: options.toolRegistry,
+                  allowedMcpTools: options.allowedMcpTools,
                 },
               );
-              appendPolicyAudit({
-                scopeId: options.scopeId,
-                event: "plan_guard_recovery",
-                tool: req.name,
-                capability: verdict.capability ?? "unknown",
-                verdict: verdict.allowed ? "ALLOW" : "DENY",
-                reason: verdict.reason ?? "allowed",
-              });
-              if (verdict.allowed) {
-                controller.allow();
-              } else {
-                ctl.createStatus({
-                  status: "error",
-                  text: `🔒 ${verdict.reason}`,
-                });
+              if (verdict.allowed) controller.allow();
+              else {
+                ctl.createStatus({ status: "error", text: `🔒 ${verdict.reason}` });
                 controller.deny(verdict.reason ?? "Blocked in read-only /plan mode.");
               }
             }
           : undefined,
+        handleInvalidToolRequest: (error, request) => {
+          const firstLine = (error.message || String(error)).split(/\r?\n/)[0].slice(0, 200);
+          if (!request) return undefined;
+          return `Tool call error (${request.name}): ${firstLine}. Fix arguments and retry.`;
+        },
         onRoundStart: (roundIndex) => {
           if (roundIndex > 0) activeBlock = undefined;
         },
@@ -390,11 +347,9 @@ async function runThinkingLoopRecovery(
             finalText += frag.content;
             mainBlock().appendText(frag.content, { tokensCount: frag.tokensCount });
           } else if (frag.reasoningType === "reasoning") {
-            const tripped = recoveryWatchdog.feed(
-              cleanStreamReasoningChunk(frag.content),
-              frag.tokensCount,
-            );
-            if (tripped) recoveryAbort.abort();
+            if (recoveryWatchdog.feed(cleanStreamReasoningChunk(frag.content), frag.tokensCount)) {
+              recoveryAbort.abort();
+            }
           }
         },
         onToolCallRequestFinalized: (_roundIndex, callId, info) => {
@@ -423,11 +378,7 @@ async function runThinkingLoopRecovery(
           finalText += frag.content;
           mainBlock().appendText(frag.content, { tokensCount: frag.tokensCount });
         } else if (frag.reasoningType === "reasoning") {
-          const tripped = recoveryWatchdog.feed(
-            cleanStreamReasoningChunk(frag.content),
-            frag.tokensCount,
-          );
-          if (tripped) {
+          if (recoveryWatchdog.feed(cleanStreamReasoningChunk(frag.content), frag.tokensCount)) {
             recoveryAbort.abort();
             void pred.cancel();
           }
@@ -446,7 +397,7 @@ async function runThinkingLoopRecovery(
     recStatus.setState({
       status: "done",
       text: recoveryWatchdog.trip
-        ? `⚡ Recovery stopped at secondary thinking cap (${recoveryWatchdog.trip.detail})`
+        ? `⚡ Recovery stopped at secondary cap (${recoveryWatchdog.trip.detail})`
         : `⚡ Recovered from thinking loop (${trip.detail})`,
     });
   } catch {
@@ -463,14 +414,14 @@ export async function predictionLoopHandler(
   } catch (error) {
     if (ctl.abortSignal.aborted) return;
     try {
-      const block = ctl.createContentBlock({
+      const msg = error instanceof Error ? error.message : String(error);
+      const errBlock = ctl.createContentBlock({
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-harness" },
       });
-      const msg = error instanceof Error ? error.message : String(error);
-      block.appendText(`silicon-harness error: ${msg.split(/\r?\n/)[0].slice(0, 300)}`);
+      errBlock.appendText(`Silicon Harness error: ${msg}`);
     } catch {
-      // Controller already closed
+      // Ignore
     }
   }
 }
@@ -481,16 +432,13 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   const history = await ctl.pullHistory();
   const wireMessages = toWireMessages(history);
   const workspaceRoot = safeGetWorkingDirectory(ctl);
-  const persistedPin = loadExplicitScopePin(workspaceRoot);
   const resolvedScope = resolveChatScope(
     wireMessages,
     workspaceRoot,
-    path.join(os.homedir(), ".lmstudio", "conversations"),
-    persistedPin,
+    loadExplicitScopePin(workspaceRoot),
   );
   const scopeId = resolvedScope.scopeId;
-  const parsedAllowlist = parseAllowedMcpList(cfg.get("planAllowedMcpTools"));
-  const pinnedExternalPlanTools = parsedAllowlist.pinned;
+  const allowedMcpTools = parseAllowedMcpList(cfg.get("planAllowedMcpTools"));
 
   let contextLength = 32768;
   let modelId = "";
@@ -500,7 +448,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const len = await source.getContextLength();
       if (len > 0) contextLength = len;
     } catch {
-      // Fallback to 32768
+      // Fallback
     }
   }
 
@@ -525,22 +473,6 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       effectiveUserText = lastText.replace(/^\/(?:fast|deep)\b/i, "").trim() || "continue";
     }
 
-    if (cmd === "/audit") {
-      const verifyRes = verifyPolicyAuditChain(scopeId);
-      const block = ctl.createContentBlock({
-        includeInContext: false,
-        style: { type: "customLabel", label: "silicon-audit" },
-      });
-      block.appendText(
-        `Tamper-Evident Policy Audit Chain (scope: ${scopeId}):\n` +
-          `• Status: ${verifyRes.valid ? "✅ VALID (cryptographic chain intact)" : `❌ TAMPERED at seq ${verifyRes.brokenAtSeq} (${verifyRes.error})`}\n` +
-          `• Entries: ${verifyRes.entries}\n` +
-          `• Head SHA-256: \`${verifyRes.headHash}\`\n` +
-          `• File: ${getAuditLogPath(scopeId)}`,
-      );
-      return;
-    }
-
     if (cmd === "/scope") {
       const targetScope = parts[1]?.trim();
       const block = ctl.createContentBlock({
@@ -549,34 +481,24 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       });
       if (targetScope && /^(?:unpin|reset|clear)$/i.test(targetScope)) {
         clearExplicitScopePin(workspaceRoot);
-        block.appendText(
-          `🔓 Cleared persisted explicit scope pin for ${workspaceRoot ?? "(global default)"}.`,
-        );
+        block.appendText(`🔓 Cleared explicit scope pin.`);
       } else if (targetScope) {
         const clean = saveExplicitScopePin(targetScope, workspaceRoot);
         block.appendText(
-          `✅ Explicit scope pinned to \`${clean}\` (persisted across restarts & compaction).\n` +
-            `• Future \`/plan\`, \`/learn\`, and \`/skill\` turns will stay pinned to \`${clean}\`.\n` +
-            `• Run \`/scope unpin\` to clear the persisted pin.\n` +
-            `• Active workspace root: ${workspaceRoot ?? "(none set in LM Studio)"}`,
+          `✅ Explicit scope pinned to \`${clean}\` (persisted across restarts).\n• Run \`/scope unpin\` to clear.`,
         );
       } else {
         const scopes = listScopedPlanIds();
         const listText =
           scopes.length > 0
             ? scopes
-                .map(
-                  (s) =>
-                    `• ${s.scopeId}${s.scopeId === scopeId ? " (THIS CHAT)" : ""} [${s.status.toUpperCase()}] — ${s.goal}`,
-                )
+                .map((s) => `• ${s.scopeId}${s.scopeId === scopeId ? " (THIS CHAT)" : ""} [${s.status.toUpperCase()}] — ${s.goal}`)
                 .join("\n")
-            : "(no scoped plans on disk yet)";
+            : "(no scoped plans yet)";
         block.appendText(
-          `Active Scope: \`${scopeId}\` (source: ${resolvedScope.source})\n` +
-            `• Workspace root: ${workspaceRoot ?? "(none set in LM Studio)"}\n` +
-            (resolvedScope.warning ? `• ⚠️ ${resolvedScope.warning}\n` : "") +
-            `• Run \`/scope <project-name>\` to pin an explicit scope ID for this chat.\n\n` +
-            `Saved Scoped Plans:\n${listText}`,
+          `Active Scope: \`${scopeId}\` (${resolvedScope.source})\n` +
+            `• Workspace: ${workspaceRoot ?? "(none)"}\n` +
+            `• Pin anytime: \`/scope <project-name>\`\n\nSaved Plans:\n${listText}`,
         );
       }
       return;
@@ -593,29 +515,22 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         block.appendText(
           skills.length > 0
             ? `Learned Skills (${skills.length}, scope: ${scopeId}):\n` +
-                skills
-                  .map((s) => `• ${s.slug} [${s.scope}] — ${s.description || s.filePath}`)
-                  .join("\n") +
-                `\n\nRun \`/skill <name>\` to load a bounded skill body into this turn (or the model can call \`sh_skill\`).`
-            : `No learned skills yet in ${getSkillsDirPath(scopeId, false)} or ${getSkillsDirPath(undefined, true)}. Run \`/learn\` to extract reusable skills.`,
+                skills.map((s) => `• ${s.slug} [${s.scope}] — ${s.description || s.filePath}`).join("\n")
+            : `No learned skills yet. Run \`/learn\` to extract reusable workflows.`,
         );
         return;
       }
-      const res = await readLearnedSkillAsync(skillName, scopeId);
+      const res = readLearnedSkill(skillName, scopeId);
       if (!res.ok) {
         const block = ctl.createContentBlock({
           includeInContext: false,
           style: { type: "customLabel", label: "silicon-skill" },
         });
-        block.appendText(`Skill not found: ${res.error}`);
+        block.appendText(`⚠️ ${res.error}`);
         return;
       }
       loadedSkillBody = { slug: res.slug, body: res.body };
-      ctl.createStatus({
-        status: "done",
-        text: `📚 Loaded ${res.scope} skill '${res.slug}' (~${Math.ceil(res.body.length / 4)} tok) for this turn`,
-      });
-      effectiveUserText = `Apply the loaded skill '${res.slug}' to our current task.`;
+      effectiveUserText = `Follow the loaded skill '${res.slug}' for the current task.`;
     }
 
     if (cmd === "/help") {
@@ -624,207 +539,85 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         style: { type: "customLabel", label: "silicon-harness" },
       });
       block.appendText(
-        `Silicon Harness v3.1.0 — Slash Command Palette (scope: ${scopeId} · ${resolvedScope.source}):\n` +
-          `• /scope [name]          — Inspect or pin an explicit scope ID for this chat\n` +
-          `• /plan <goal>           — Capability + schema-pinned blueprint (requires workspaceRoot; fail-closed)\n` +
-          `• /plan show|scope|hashes— Show plan, list scopes, or print MCP tool@sha256 schema digests\n` +
-          `• /plan approve          — Unlock execution tools for this chat (alias: /approve)\n` +
-          `• /plan clear            — Clear this chat's plan\n` +
-          `• /audit [verify]        — Verify hash-chained tamper-evident policy audit log for this chat\n` +
-          `• /learn                 — Extract Rules & Skills proposal (scoped to this chat)\n` +
-          `• /learn [--global] <r>  — Save a rule immediately (scoped by default, --global for all chats)\n` +
-          `• /learn save [--global] — Persist pending rules & skills (injection-scanned + quota-checked)\n` +
-          `• /learn revoke-global <id|N> — Revoke a single global rule for this chat (/learn restore-global <id|N>)\n` +
-          `• /learn mute-global     — Revoke all global rules & skills for this chat (/learn unmute-global)\n` +
-          `• /learn list | remove | clear\n` +
-          `• /skill <name|list>     — Load bounded (16 KB) skill body on demand (also via sh_skill tool)\n` +
-          `• /compact [--deep]      — Prune old tool bloat (or --deep native summary)\n` +
-          `• /rescue [--deep]       — Reset a 100%-stuck UI context ring in a fresh session\n` +
-          `• /fast | /deep <prompt> — Override thinking budget for this turn\n` +
-          `• /status                — Tokenizer count, scope, OS sandbox, plan, memory & audit status`,
+        `Silicon Harness v${HARNESS_VERSION} (scope: ${scopeId} · ${resolvedScope.source}):\n\n` +
+          `• /plan <goal>           — Read-only planning mode (blocks mutating tools)\n` +
+          `• /plan approve          — Unlock execution tools & pin plan\n` +
+          `• /plan show | clear     — Inspect or clear this chat's plan\n` +
+          `• /scope [name|unpin]    — Inspect or pin scope ID for this workspace\n` +
+          `• /learn <rule>          — Save scoped rule instantly (add --global for all chats)\n` +
+          `• /learn                 — Auto-extract rules & skills for review (/learn save)\n` +
+          `• /learn list|remove|clear|mute-global|unmute-global\n` +
+          `• /skill <name|list>     — Load a learned skill body\n` +
+          `• /compact [--deep]      — Compact context (0-LLM prune or deep summary)\n` +
+          `• /rescue [--deep]       — Open fresh low-context LM Studio session\n` +
+          `• /fast | /deep <prompt> — Override thinking cap for this turn\n` +
+          `• /status                — Live engine, context & memory status`,
       );
       return;
     }
 
-    if (cmd === "/approve" || (cmd === "/plan" && sub === "approve")) {
-      const approved = await approveActivePlanAsync(scopeId);
-      const block = ctl.createContentBlock({
-        includeInContext: false,
-        style: { type: "customLabel", label: "silicon-plan" },
-      });
-      if (!approved) {
-        block.appendText(
-          `No active draft plan found in scope \`${scopeId}\`. Run \`/plan <goal>\` first.`,
-        );
-      } else {
-        block.appendText(
-          `✅ Plan APPROVED for scope \`${scopeId}\` — execution tools unlocked!\n` +
-            `• Goal: ${approved.goal}\n` +
-            `• File: ${approved.filePath}\n` +
-            `• Pinned in Frozen KV Prefix (survives /compact & /rescue).`,
-        );
-      }
-      return;
-    }
-
-    if (cmd === "/plan" && sub === "scope") {
-      const scopes = listScopedPlanIds();
-      const block = ctl.createContentBlock({
-        includeInContext: false,
-        style: { type: "customLabel", label: "silicon-plan" },
-      });
-      const listText =
-        scopes.length > 0
-          ? scopes
-              .map(
-                (s) =>
-                  `• ${s.scopeId}${s.scopeId === scopeId ? " (THIS CHAT)" : ""} [${s.status.toUpperCase()}] — ${s.goal}`,
-              )
-              .join("\n")
-          : "(no scoped plans on disk yet)";
-      block.appendText(`Active chat scope: \`${scopeId}\`\n\nSaved Scoped Plans:\n${listText}`);
-      return;
-    }
-
-    if (cmd === "/plan" && sub === "show") {
-      const active = await loadActivePlanAsync(scopeId);
-      const block = ctl.createContentBlock({
-        includeInContext: false,
-        style: { type: "customLabel", label: "silicon-plan" },
-      });
-      if (!active) {
-        block.appendText(
-          `No active pinned plan in scope \`${scopeId}\`. Run \`/plan <goal>\` to draft a read-only blueprint.`,
-        );
-      } else {
-        const badge =
-          active.status === "approved"
-            ? "APPROVED (Execution Unlocked)"
-            : "DRAFT (Read-Only Mode — run /plan approve to unlock tools)";
-        block.appendText(
-          `Pinned Plan [${badge}] (scope: ${scopeId})\n` +
-            `• File: ${active.filePath}\n\n` +
-            `${active.markdown}`,
-        );
-      }
-      return;
-    }
-
-    if (cmd === "/plan" && sub === "hashes") {
-      let tmpSession: { tools: Tool[]; [Symbol.dispose](): void } | undefined;
-      try {
-        if (isRealModel(source)) {
-          tmpSession = (await ctl.startToolUseSession()) as unknown as {
-            tools: Tool[];
-            [Symbol.dispose](): void;
-          };
-        }
-        const mcpTools = tmpSession?.tools ?? [];
-        const lines = mcpTools.map(
-          (t) => `• ${t.name}@${computeToolSchemaHash(t).slice(0, 16)}`,
-        );
+    if (cmd === "/plan" || cmd === "/approve") {
+      if (cmd === "/approve" || sub === "approve" || sub === "go" || sub === "execute") {
+        const approved = approveActivePlan(scopeId);
         const block = ctl.createContentBlock({
           includeInContext: false,
           style: { type: "customLabel", label: "silicon-plan" },
         });
         block.appendText(
-          lines.length > 0
-            ? `Connected MCP Tool Schema Hashes (paste into \`planAllowedMcpTools\` to pin):\n${lines.join("\n")}`
-            : "No external MCP tools connected in this chat.",
+          approved
+            ? `✅ Plan APPROVED [${scopeId}] — execution tools unlocked!\n• Goal: ${approved.goal}\n• Saved: ${approved.filePath}`
+            : `No active plan in scope \`${scopeId}\`. Create one with \`/plan <goal>\`.`,
         );
-      } finally {
-        try {
-          tmpSession?.[Symbol.dispose]();
-        } catch {
-          // Ignore
-        }
+        return;
       }
-      return;
-    }
 
-    if (cmd === "/plan" && sub === "clear") {
-      const cleared = await clearActivePlanAsync(scopeId);
-      const block = ctl.createContentBlock({
-        includeInContext: false,
-        style: { type: "customLabel", label: "silicon-plan" },
-      });
-      block.appendText(
-        cleared
-          ? `Cleared active pinned plan for scope \`${scopeId}\` and returned to normal mode.`
-          : `No active pinned plan in scope \`${scopeId}\` to clear.`,
-      );
-      return;
+      if (sub === "clear" || sub === "cancel" || sub === "reset") {
+        const cleared = clearActivePlan(scopeId);
+        const block = ctl.createContentBlock({
+          includeInContext: false,
+          style: { type: "customLabel", label: "silicon-plan" },
+        });
+        block.appendText(cleared ? `Cleared active plan for \`${scopeId}\`.` : `No active plan in \`${scopeId}\`.`);
+        return;
+      }
+
+      if (sub === "show" || sub === "status" || (!sub && cmd === "/plan")) {
+        const active = loadActivePlan(scopeId);
+        const block = ctl.createContentBlock({
+          includeInContext: false,
+          style: { type: "customLabel", label: "silicon-plan" },
+        });
+        block.appendText(
+          active
+            ? `Active Plan [${active.status.toUpperCase()} · ${scopeId}] (${active.filePath}):\n\n${active.markdown}`
+            : `No active plan in \`${scopeId}\`. Start one with \`/plan <goal>\`.`,
+        );
+        return;
+      }
+
+      isPlanCreationTurn = true;
+      planGoal = lastText.replace(/^\/plan\s*/i, "").trim();
     }
 
     if (cmd === "/learn") {
       const isGlobal = parts.includes("--global");
-      const filteredParts = parts.filter((p) => p !== "--global");
-      const cleanSub = (filteredParts[1] ?? "").toLowerCase();
-      const restText = filteredParts.slice(1).join(" ").trim();
-
-      if (cleanSub === "revoke-global" || cleanSub === "restore-global") {
-        const targetArg = (filteredParts[2] ?? "").trim();
-        const globalRecs = loadGlobalRuleRecords();
-        const block = ctl.createContentBlock({
-          includeInContext: false,
-          style: { type: "customLabel", label: "silicon-learn" },
-        });
-        if (!targetArg) {
-          block.appendText(
-            `Usage: \`/learn ${cleanSub} <g-id | number>\` (see IDs via \`/learn list\`).`,
-          );
-          return;
-        }
-        let targetId = targetArg.toLowerCase();
-        const asNum = Number.parseInt(targetArg, 10);
-        if (Number.isFinite(asNum) && asNum >= 1 && asNum <= globalRecs.length) {
-          targetId = globalRecs[asNum - 1].id;
-        }
-        const updated =
-          cleanSub === "revoke-global"
-            ? revokeGlobalRuleForScope(scopeId, targetId)
-            : restoreGlobalRuleForScope(scopeId, targetId);
-        appendPolicyAudit({
-          scopeId,
-          event: "global_rule_revocation",
-          tool: "silicon-learn",
-          capability: "policy",
-          verdict: "INFO",
-          reason: `${cleanSub} ${targetId} (revoked=${updated.revokedGlobalRuleIds.length})`,
-        });
-        block.appendText(
-          cleanSub === "revoke-global"
-            ? `🔇 Revoked global rule \`${targetId}\` for scope \`${scopeId}\` (${updated.revokedGlobalRuleIds.length} revoked).`
-            : `🔊 Restored global rule \`${targetId}\` for scope \`${scopeId}\` (${updated.revokedGlobalRuleIds.length} revoked).`,
-        );
-        return;
-      }
+      const filtered = parts.filter((p) => p !== "--global");
+      const cleanSub = (filtered[1] ?? "").toLowerCase();
+      const restText = filtered.slice(1).join(" ").trim();
 
       if (cleanSub === "mute-global" || cleanSub === "unmute-global") {
         const mute = cleanSub === "mute-global";
         saveScopePolicy(scopeId, { muteGlobalRules: mute, muteGlobalSkills: mute });
-        appendPolicyAudit({
-          scopeId,
-          event: "global_memory_policy",
-          tool: "silicon-learn",
-          capability: "policy",
-          verdict: "INFO",
-          reason: mute ? "muted global rules & skills for this scope" : "unmuted global rules & skills",
-        });
         const block = ctl.createContentBlock({
           includeInContext: false,
           style: { type: "customLabel", label: "silicon-learn" },
         });
-        block.appendText(
-          mute
-            ? `🔇 Global rules & skills REVOKED for scope \`${scopeId}\`. Only this chat's scoped rules/skills will be injected.`
-            : `🔊 Global rules & skills RE-ENABLED for scope \`${scopeId}\`.`,
-        );
+        block.appendText(mute ? `🔇 Global rules muted for \`${scopeId}\`.` : `🔊 Global rules enabled for \`${scopeId}\`.`);
         return;
       }
 
       if (cleanSub === "list" || cleanSub === "show") {
-        const globalRecs = loadGlobalRuleRecords();
+        const globalRules = loadRules(undefined, true);
         const scopedRules = scopeId !== "default" ? loadRules(scopeId, false) : [];
         const skills = listLearnedSkills(scopeId);
         const pending = loadPendingProposal(scopeId);
@@ -832,36 +625,12 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           includeInContext: false,
           style: { type: "customLabel", label: "silicon-learn" },
         });
-        const scopedText =
-          scopedRules.length > 0
-            ? scopedRules.map((r, i) => `  ${i + 1}. ${r}`).join("\n")
-            : "  (none yet for this chat)";
-        const policy = loadScopePolicy(scopeId);
-        const revokedSet = new Set(policy.revokedGlobalRuleIds);
-        const globalText =
-          globalRecs.length > 0
-            ? globalRecs
-                .map((rec, i) => {
-                  const revTag = revokedSet.has(rec.id) ? " [REVOKED IN THIS CHAT]" : "";
-                  const modelTag = rec.originModel ? ` | model:${rec.originModel}` : "";
-                  return `  ${i + 1}. [${rec.id} | origin:${rec.originScope}${modelTag} | ${rec.addedAt}] ${rec.text}${revTag}`;
-                })
-                .join("\n")
-            : "  (none yet — use `/learn --global <rule>`)";
-        const skillsText =
-          skills.length > 0
-            ? skills
-                .map((s) => `  • ${s.slug} [${s.scope}]${s.description ? ` — ${s.description}` : ""}`)
-                .join("\n")
-            : "  (none yet)";
-        const pendingNote = pending
-          ? `\n• Pending proposal (${scopeId}): ${pending.rules.length} rule(s), ${pending.skills.length} skill(s) — run \`/learn save\` (or \`/learn save --global\`).`
-          : "";
         block.appendText(
-          `Silicon Learned Memory (scope: ${scopeId} · ${resolvedScope.source}):\n` +
-            `• Project/Chat Rules (${scopedRules.length}) [${getRulesFilePath(scopeId, false)}]:\n${scopedText}\n` +
-            `• Global Rules (${globalRecs.length}) [${getRulesFilePath(undefined, true)}]:\n${globalText}\n` +
-            `• Skills (${skills.length}) [scoped: ${getSkillsDirPath(scopeId, false)} | global: ${getSkillsDirPath(undefined, true)}]:\n${skillsText}${pendingNote}`,
+          `Learned Memory (scope: ${scopeId}):\n` +
+            `• Scoped Rules (${scopedRules.length}):\n${scopedRules.length ? scopedRules.map((r, i) => `  ${i + 1}. ${r}`).join("\n") : "  (none)"}\n` +
+            `• Global Rules (${globalRules.length}):\n${globalRules.length ? globalRules.map((r, i) => `  ${i + 1}. ${r}`).join("\n") : "  (none)"}\n` +
+            `• Skills (${skills.length}):\n${skills.length ? skills.map((s) => `  • ${s.slug} [${s.scope}] — ${s.description}`).join("\n") : "  (none)"}` +
+            (pending ? `\n• Pending proposal: ${pending.rules.length} rule(s), ${pending.skills.length} skill(s) — run \`/learn save\`.` : ""),
         );
         return;
       }
@@ -873,89 +642,61 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           style: { type: "customLabel", label: "silicon-learn" },
         });
         if (!pending || (pending.rules.length === 0 && pending.skills.length === 0)) {
-          block.appendText(
-            `No pending \`/learn\` proposal in scope \`${scopeId}\`. Run \`/learn\` or \`/learn <rule>\`.`,
-          );
+          block.appendText(`No pending \`/learn\` proposal in \`${scopeId}\`.`);
           return;
         }
-        let addedRules = 0;
+        let added = 0;
         let targetFile = getRulesFilePath(scopeId, isGlobal);
         for (const r of pending.rules) {
-          const res = await addRuleAsync(r, scopeId, isGlobal, {
-            originScope: scopeId,
-            originChat: resolvedScope.scopeId,
-            originModel: modelId || undefined,
-            source: "extracted",
-          });
+          const res = addRule(r, scopeId, isGlobal);
           targetFile = res.filePath;
-          if (res.added) addedRules++;
+          if (res.added) added++;
         }
-        const savedSkills: string[] = [];
-        for (const s of pending.skills) {
-          const saved = saveLearnedSkill(s.name, s.description, s.body, scopeId, isGlobal);
-          savedSkills.push(
-            saved.backupPath ? `${saved.filePath} (backup: ${saved.backupPath})` : saved.filePath,
-          );
-        }
+        const savedSkills = pending.skills.map((s) => saveLearnedSkill(s.name, s.description, s.body, scopeId, isGlobal).filePath);
         clearPendingProposal(scopeId);
-        const scopeLabel = isGlobal ? "GLOBAL (all chats)" : `SCOPED (${scopeId})`;
-        const skillLine =
-          savedSkills.length > 0 ? `\n• Saved ${savedSkills.length} skill(s): ${savedSkills.join(", ")}` : "";
         block.appendText(
-          `✅ Learned memory persisted [${scopeLabel}]!\n` +
-            `• Added ${addedRules} rule(s) to ${targetFile}${skillLine}`,
+          `✅ Saved ${added} rule(s) to ${targetFile}` +
+            (savedSkills.length ? `\n• Skills: ${savedSkills.join(", ")}` : ""),
         );
         return;
       }
 
       if (cleanSub === "remove" || cleanSub === "delete" || cleanSub === "rm") {
-        const idx = Number.parseInt(filteredParts[2] ?? "", 10);
+        const idx = Number.parseInt(filtered[2] ?? "", 10);
         const block = ctl.createContentBlock({
           includeInContext: false,
           style: { type: "customLabel", label: "silicon-learn" },
         });
         if (!Number.isFinite(idx) || idx < 1) {
-          block.appendText("Usage: `/learn remove [--global] <number>` (see numbers via `/learn list`).");
+          block.appendText("Usage: `/learn remove [--global] <number>`");
           return;
         }
-        const res = await removeRuleByIndexAsync(idx, scopeId, isGlobal);
-        block.appendText(
-          res.removed
-            ? `Removed ${isGlobal ? "global" : "scoped"} rule #${idx}: "${res.removed}" (${res.remaining} remaining).`
-            : `No rule found at #${idx} (${res.remaining} total).`,
-        );
+        const res = removeRuleByIndex(idx, scopeId, isGlobal);
+        block.appendText(res.removed ? `Removed #${idx}: "${res.removed}" (${res.remaining} left).` : `No rule at #${idx}.`);
         return;
       }
 
       if (cleanSub === "clear") {
-        const removedCount = await clearAllRulesAsync(scopeId, isGlobal);
+        const count = clearAllRules(scopeId, isGlobal);
         clearPendingProposal(scopeId);
         const block = ctl.createContentBlock({
           includeInContext: false,
           style: { type: "customLabel", label: "silicon-learn" },
         });
-        block.appendText(
-          `Cleared ${removedCount} ${isGlobal ? "global" : "scoped"} rule(s) from ${getRulesFilePath(scopeId, isGlobal)}.`,
-        );
+        block.appendText(`Cleared ${count} rule(s).`);
         return;
       }
 
       if (restText.length > 0) {
-        const res = await addRuleAsync(restText, scopeId, isGlobal, {
-          originScope: scopeId,
-          originChat: resolvedScope.scopeId,
-          originModel: modelId || undefined,
-          source: "manual",
-        });
+        const res = addRule(restText, scopeId, isGlobal);
         const block = ctl.createContentBlock({
           includeInContext: false,
           style: { type: "customLabel", label: "silicon-learn" },
         });
-        const label = isGlobal ? "GLOBAL (all chats)" : `SCOPED (${scopeId})`;
         block.appendText(
           res.added
-            ? `✅ Rule learned [${label}] (${res.total} total) in ${res.filePath}:\n• ${restText}`
-            : `Rule already exists in ${res.filePath} (${res.total} total).`,
+            ? `✅ Learned [${isGlobal ? "GLOBAL" : scopeId}] (${res.total} total): ${restText}`
+            : `Rule already saved (${res.total} total).`,
         );
         return;
       }
@@ -965,126 +706,75 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           includeInContext: false,
           style: { type: "customLabel", label: "silicon-learn" },
         });
-        block.appendText(
-          "Auto-extraction requires a loaded LLM. Use `/learn <rule>` to save a rule directly with 0 LLM calls.",
-        );
+        block.appendText("Load a model for auto-extraction, or use `/learn <rule>` directly.");
         return;
       }
 
-      const status = ctl.createStatus({
-        status: "loading",
-        text: "Analyzing conversation for reusable rules & skills...",
-      });
-
-      const prePrune = await compactMessages({
-        messages: priorMessages,
-        context_length: contextLength,
-        auto_compact: true,
-        trigger_percent: cfg.get("triggerPercent"),
-        keep_recent_tokens: cfg.get("keepRecentTokens"),
-        force: true,
-        force_deep: false,
-        model: modelId,
-      });
-
-      const learnChat = buildChatFromWire(prePrune.messages);
-      learnChat.append("user", buildLearnExtractionPrompt());
-
-      const pred = source.respond(learnChat, {
-        maxTokens: 1000,
+      const status = ctl.createStatus({ status: "loading", text: "Extracting reusable rules & skills..." });
+      const extractChat = buildChatFromWire(priorMessages);
+      extractChat.append("user", buildLearnExtractionPrompt());
+      const pred = source.respond(extractChat, {
+        maxTokens: 900,
         contextOverflowPolicy: "truncateMiddle",
       });
       ctl.onAborted(() => void pred.cancel());
       const res = await pred;
-      const rawOutput = (res.nonReasoningContent || res.content || "").trim();
-      const proposal = parseLearnExtraction(rawOutput);
+      const rawOut = (res.nonReasoningContent || res.content || "").trim();
+      const proposal = parseLearnExtraction(rawOut);
       savePendingProposal(proposal, scopeId);
-
-      status.setState({
-        status: "done",
-        text: `Proposed ${proposal.rules.length} rule(s) & ${proposal.skills.length} skill(s) for scope ${scopeId}`,
-      });
-
+      status.setState({ status: "done", text: `Proposed ${proposal.rules.length} rule(s) & ${proposal.skills.length} skill(s)` });
       const block = ctl.createContentBlock({
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-learn" },
       });
       block.appendText(
-        `Learning Proposal [scope: ${scopeId}] (NOT saved yet — review first):\n\n` +
-          `${proposal.rawMarkdown || "(No reusable rules or skills detected in this chat.)"}\n\n` +
-          `---\n` +
-          `Run \`/learn save\` (scoped to this chat) or \`/learn save --global\` (all chats), or ignore to discard.`,
+        `Proposed Memory (${scopeId}) — NOT saved yet:\n\n${rawOut || "(none)"}\n\n` +
+          `• \`/learn save\` to save for this chat, or \`/learn save --global\` for all chats.`,
       );
       return;
     }
 
-    if (cmd === "/plan") {
-      isPlanCreationTurn = true;
-      planGoal = lastText.replace(/^\/plan\b/i, "").trim();
-    }
-
     if (cmd === "/status" || cmd === "/usage") {
-      const activePlan = await loadActivePlanAsync(scopeId);
+      const activePlan = loadActivePlan(scopeId);
       const mem = injectLearnedMemory(priorMessages, scopeId);
-      const messagesWithPlan = injectPinnedPlan(mem.messages, activePlan);
+      const baseWithPlan = injectPinnedPlan(mem.messages, activePlan);
       const resp = await compactMessages({
-        messages: messagesWithPlan,
+        messages: baseWithPlan,
         context_length: contextLength,
-        auto_compact: false,
+        auto_compact: cfg.get("autoCompact"),
         trigger_percent: cfg.get("triggerPercent"),
         keep_recent_tokens: cfg.get("keepRecentTokens"),
         force: false,
         model: modelId,
       });
 
-      const exactRaw = await countExactTokens(source, buildChatFromWire(priorMessages));
-      const exactNormalized = await countExactTokens(source, buildChatFromWire(resp.messages));
+      const [exactRaw, exactSent] = await Promise.all([
+        countExactTokens(source, buildChatFromWire(priorMessages)),
+        countExactTokens(source, buildChatFromWire(resp.messages)),
+      ]);
       const rawTok = exactRaw ?? resp.tokens_before;
-      const normTok = exactNormalized ?? resp.tokens_after;
-      const isExact = exactNormalized !== undefined;
+      const sentTok = exactSent ?? resp.tokens_after;
       const rawPct = Math.round((rawTok / contextLength) * 100);
-      const normPct = Math.round((normTok / contextLength) * 100);
-      const engineLabel =
+      const sentPct = Math.round((sentTok / contextLength) * 100);
+      const dInfo = getRustDaemonInfo();
+      const engineLine =
         resp.engine === "rust"
-          ? "Pure Rust Tokio daemon (v3.1.0, SHA-256 verified, env-scrubbed)"
+          ? `Rust Tokio daemon (v${dInfo.version || HARNESS_VERSION}, proto ${dInfo.protocol || 4}, warm ~0.15ms RPC)`
           : "TypeScript built-in fallback";
-      const sandboxRes = await callRustDaemon<{ backend?: string; osEnforced?: boolean }>({
-        op: "sandbox_status",
-      });
-      const sandboxLine = sandboxRes?.backend
-        ? `${sandboxRes.backend} (OS-enforced: ${sandboxRes.osEnforced ? "YES" : "NO"})`
-        : "in_process_confined (TS fallback)";
-      const auditRes = verifyPolicyAuditChain(scopeId);
-      const scopePolicy = loadScopePolicy(scopeId);
-      const planLine = activePlan
-        ? `${activePlan.status.toUpperCase()} (${activePlan.status === "draft" ? "Read-Only" : "Execution"}) — ${activePlan.filePath}`
-        : "none";
-      const loopCap = cfg.get("maxThinkingTokens");
-      const bridgeWarn = getRustBridgeWarning();
-
-      const driftLine =
-        rawPct >= 80 && rawPct - normPct >= 10 ? `\n• ${buildRingDriftNote(rawPct, normPct)}` : "";
-      const warnLine = bridgeWarn ? `\n• ⚠️ ${bridgeWarn}` : "";
-      const scopeWarnLine = resolvedScope.warning ? `\n• ⚠️ ${resolvedScope.warning}` : "";
 
       const block = ctl.createContentBlock({
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-harness" },
       });
       block.appendText(
-        `Silicon Harness v3.1.0 Status (scope: ${scopeId} · ${resolvedScope.source}):\n` +
-          `• Model: ${modelId || "unknown"} (context: ${contextLength.toLocaleString()} tok)\n` +
-          `• Workspace root: ${workspaceRoot ?? "(none set — /plan path reads fail-closed)"}\n` +
-          `• Engine: ${engineLabel}\n` +
-          `• OS Sandbox: ${sandboxLine}\n` +
-          `• Audit Chain: ${auditRes.valid ? `VALID (${auditRes.entries} entries, head ${auditRes.headHash.slice(0, 12)}…)` : `TAMPERED at seq ${auditRes.brokenAtSeq}`}\n` +
-          `• Active Plan (scoped): ${planLine}\n` +
-          `• Learned Memory: ${mem.scopedCount} chat rule(s), ${mem.globalCount} global rule(s)${scopePolicy.muteGlobalRules ? " [MUTED]" : ""}, ${mem.skillCount} skill(s)${mem.truncated ? " [TRUNCATED at 6K chars]" : ""}${mem.conflicts.length > 0 ? ` [${mem.conflicts.length} conflict(s)]` : ""}\n` +
-          `• Loop Guard: ${loopCap > 0 ? `ON (cap ${loopCap.toLocaleString()} reasoning tok + phrase/dither/MCP timeout shield)` : "OFF (MCP timeout shield still ON)"}\n` +
-          `• Visible transcript: ${formatTok(rawTok, exactRaw !== undefined)} tok (${rawPct}%)\n` +
-          `• Prompt sent to model (excl. tool schemas): ${formatTok(normTok, isExact)} tok ${renderBar(normTok / contextLength)} ${normPct}%${isExact ? " (tokenizer counted)" : ""}\n` +
-          `• Knobs: auto=${cfg.get("autoCompact")} | trigger=${cfg.get("triggerPercent")}% | keep_recent=${cfg.get("keepRecentTokens")} tok${driftLine}${scopeWarnLine}${warnLine}\n` +
-          `• Type /help for all slash commands.`,
+        `Silicon Harness v${HARNESS_VERSION} (scope: ${scopeId} · ${resolvedScope.source}):\n` +
+          `• Model: ${modelId || "unknown"} (${contextLength.toLocaleString()} tok)\n` +
+          `• Engine: ${engineLine}\n` +
+          `• Workspace: ${workspaceRoot ?? "(none)"}\n` +
+          `• Active Plan: ${activePlan ? `${activePlan.status.toUpperCase()} — ${activePlan.goal}` : "none"}\n` +
+          `• Memory: ${mem.scopedCount} scoped, ${mem.globalCount} global${mem.globalMuted ? " [MUTED]" : ""}, ${mem.skillCount} skill(s)\n` +
+          `• Context: ${formatTok(sentTok, exactSent !== undefined)} / ${contextLength.toLocaleString()} tok ${renderBar(sentTok / contextLength)} ${sentPct}%` +
+          (rawPct >= 80 && rawPct - sentPct >= 10 ? `\n• ${buildRingDriftNote(rawPct, sentPct)}` : ""),
       );
       return;
     }
@@ -1092,17 +782,17 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     if (cmd === "/compact" || cmd === "/compress" || cmd === "/rescue") {
       const forceDeep = parts.includes("--deep");
       const isRescue = cmd === "/rescue";
-      const activePlan = await loadActivePlanAsync(scopeId);
+      const activePlan = loadActivePlan(scopeId);
       const mem = injectLearnedMemory(priorMessages, scopeId);
       const baseWithPlan = injectPinnedPlan(mem.messages, activePlan);
 
       const status = ctl.createStatus({
         status: "loading",
         text: forceDeep
-          ? "Running native SDK deep summary (collapsing to ~6K tok)..."
+          ? "Generating deep summary..."
           : isRescue
-            ? "Rescuing chat into a fresh low-context LM Studio session..."
-            : "Running HybridThreeTier compaction...",
+            ? "Creating rescued low-context LM Studio session..."
+            : "Compacting context...",
       });
 
       let prebuiltSummary: string | undefined;
@@ -1121,9 +811,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         sumChat.append(
           "user",
           "[COMPACTION REQUEST — DO NOT CALL TOOLS]\n" +
-            "Produce ONE concise technical handoff summarizing everything accomplished so far so we can reset the context window cleanly.\n" +
-            "Preserve ALL exact file paths, URLs, SHA-256 hashes, ports, commands, numbers, and negative constraints.\n" +
-            "Use these exact Markdown sections:\n" +
+            "Produce ONE concise technical handoff preserving all exact file paths, URLs, commands, hashes, ports, and constraints:\n" +
             "## Objective\n## Constraints & Rules\n## Verified Facts & Artifacts\n## Work State & Next Move",
         );
         const pred = source.respond(sumChat, {
@@ -1151,21 +839,15 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         model: modelId,
       });
 
-      const activeToolSchemas = buildNativeWorkspaceTools({ defaultCwd: workspaceRoot, scopeId }).map(
-        (t) => ({ name: t.name, description: t.description }),
-      );
-      const tokenAudit = await measureCompactionTokens(baseWithPlan, resp.messages, {
-        toolSchemas: activeToolSchemas,
-        nativeModelTokenizer: (msgs, tools) =>
-          countExactTokens(source, buildChatFromWire(msgs), tools),
-      });
-      const tokBefore = tokenAudit.tokensBefore;
-      const tokAfter = tokenAudit.tokensAfter;
-      const isExact = tokenAudit.exact;
-      const rawPct = Math.round((tokBefore / contextLength) * 100);
+      const [exactBefore, exactAfter] = await Promise.all([
+        countExactTokens(source, buildChatFromWire(baseWithPlan)),
+        countExactTokens(source, buildChatFromWire(resp.messages)),
+      ]);
+      const tokBefore = exactBefore ?? resp.tokens_before;
+      const tokAfter = exactAfter ?? resp.tokens_after;
+      const isExact = exactBefore !== undefined && exactAfter !== undefined;
       const afterPct = Math.round((tokAfter / contextLength) * 100);
-      const savedTok = Math.max(0, tokBefore - tokAfter);
-      const savedPct = tokBefore > 0 ? Math.round((savedTok / tokBefore) * 100) : 0;
+      const savedPct = tokBefore > 0 ? Math.round(((tokBefore - tokAfter) / tokBefore) * 100) : 0;
 
       status.setState({
         status: "done",
@@ -1176,34 +858,18 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-harness" },
       });
-      const accountingParts: string[] = [];
-      if (resp.report?.pruned_messages) accountingParts.push(`pruned=${resp.report.pruned_messages}`);
-      if (resp.report?.summarized_messages) accountingParts.push(`summarized=${resp.report.summarized_messages}`);
-      if (resp.report?.dropped_messages) accountingParts.push(`dropped=${resp.report.dropped_messages}`);
-      const droppedNote =
-        accountingParts.length > 0
-          ? `\n• Message accounting: ${accountingParts.join(", ")}${resp.report?.used_emergency_rescue ? " (emergency cap active; original objective preserved)" : ""}.`
-          : "";
-      const planPreservedLine = activePlan
-        ? `\n• Scoped plan (${activePlan.status.toUpperCase()}, ${scopeId}) preserved in Frozen KV Prefix.`
-        : "";
-      const rescueNote = resp.rescued_conversation_path
-        ? `\n• Fresh low-context LM Studio session created: ${resp.rescued_conversation_path}\n  (Switch to it in the left sidebar — original goal & scope \`${scopeId}\` carry over!)`
-        : rawPct >= 80 && rawPct - afterPct >= 10
-          ? `\n• ${buildRingDriftNote(rawPct, afterPct)}`
-          : "";
-
       block.appendText(
-        `Silicon Harness Compact (${resp.report?.strategy ?? "hybrid_three_tier"}):\n` +
-          `• Tokens${isExact ? " (tokenizer counted, excl. tool schemas)" : ""}: ${formatTok(tokBefore, isExact)} → ${formatTok(tokAfter, isExact)} tok ${renderBar(tokAfter / contextLength)} ${afterPct}% (saved ${savedTok.toLocaleString()} tok, ${Math.round(resp.report?.latency_ms ?? 0)}ms, llm_calls=${resp.report?.llm_calls ?? 0})` +
-          droppedNote +
-          planPreservedLine +
-          rescueNote,
+        `Compaction complete (${resp.engine === "rust" ? "Rust Tokio daemon" : "TS fallback"}):\n` +
+          `• ${formatTok(tokBefore, isExact)} → ${formatTok(tokAfter, isExact)} tok (${afterPct}%, -${savedPct}%)` +
+          (resp.rescued_conversation_path
+            ? `\n• Rescued session saved: ${resp.rescued_conversation_path}\n  Open it from the left Chats sidebar to reset the UI ring.`
+            : `\n• Run \`/rescue\` anytime to reset LM Studio's visible context ring in a fresh session.`),
       );
       return;
     }
   }
 
+  // === MAIN HOT PATH (Zero pre-turn IPC tokenizers, Zero KV-busting user mutations!) ===
   let toolSession: { tools: Tool[]; [Symbol.dispose](): void } | undefined;
   if (isRealModel(source)) {
     try {
@@ -1217,580 +883,333 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   }
 
   try {
-    const activePlan = await loadActivePlanAsync(scopeId);
+    const activePlan = loadActivePlan(scopeId);
     const isReadOnlyPlanMode = isPlanCreationTurn || activePlan?.status === "draft";
 
     const mcpTools = toolSession?.tools ?? [];
     const nativeTools = cfg.get("nativeWorkspaceTools")
       ? buildNativeWorkspaceTools({ defaultCwd: workspaceRoot, scopeId })
       : [];
-    const rawTools = [...nativeTools, ...mcpTools];
-    const toolRegistry = new Map<string, Tool>(rawTools.map((t) => [t.name, t]));
-    let effectiveTools = rawTools;
-    let blockedToolNames: string[] = [];
+    const seenNames = new Set(nativeTools.map((t) => t.name).filter(Boolean));
+    const connectedTools = [
+      ...nativeTools,
+      ...mcpTools.filter((t) => !t.name || !seenNames.has(t.name)),
+    ];
 
-    if (isReadOnlyPlanMode) {
-      if (parsedAllowlist.rejectedUnhashed.length > 0) {
-        ctl.createStatus({
-          status: "error",
-          text: `🔒 Rejected unhashed planAllowedMcpTools entries (${parsedAllowlist.rejectedUnhashed.join(", ")}). Run /plan hashes to pin '<name>@<sha256>'.`,
-        });
-      }
-      const gated = filterReadOnlyTools(rawTools, pinnedExternalPlanTools);
-      effectiveTools = gated.allowed;
-      blockedToolNames = gated.blockedNames;
+  let effectiveTools = connectedTools;
+  let blockedToolNames: string[] = [];
+  if (isReadOnlyPlanMode) {
+    const gated = filterReadOnlyTools(connectedTools, allowedMcpTools);
+    effectiveTools = gated.allowed;
+    blockedToolNames = gated.blockedNames;
+    ctl.createStatus({
+      status: "done",
+      text: `🔒 PLAN MODE [${scopeId}]: ${effectiveTools.length} read-only tools · ${blockedToolNames.length} blocked`,
+    });
+  }
 
-      const blockedPreview =
-        blockedToolNames.length > 0
-          ? ` (${blockedToolNames.slice(0, 4).join(", ")}${blockedToolNames.length > 4 ? ", …" : ""})`
-          : "";
-      const wsBadge = workspaceRoot
-        ? ` · confined to ${path.basename(workspaceRoot)}`
-        : " · NO WORKSPACE (path reads fail-closed)";
+  const toolBlocks = new Map<
+    number,
+    { block: ReturnType<typeof ctl.createContentBlock>; reqId?: string }
+  >();
+  const recordToolBlock = (
+    callId: number,
+    block: ReturnType<typeof ctl.createContentBlock>,
+    reqId?: string,
+  ) => {
+    toolBlocks.set(callId, { block, reqId });
+  };
+
+  const phase = selectAdaptivePhase(effectiveUserText, cfg.get("maxThinkingTokens"), {
+    isPlanTurn: isPlanCreationTurn,
+    hasActiveApprovedPlan: activePlan?.status === "approved",
+    forcePhase: forcedPhase,
+  });
+
+  let hudStatus: ReturnType<typeof ctl.createStatus> | undefined;
+  const setHudText = (status: "loading" | "done" | "error", text: string) => {
+    try {
+      if (!hudStatus) hudStatus = ctl.createStatus({ status, text });
+      else hudStatus.setState({ status, text });
+    } catch {
+      // Ignore
+    }
+  };
+
+  const toolPluginMap = buildToolPluginMap(effectiveTools);
+  const resilientTools = wrapToolsForResilience(effectiveTools, ctl, {
+    maxIdenticalCalls: 3,
+    maxToolOutputChars: DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+    onToolStatus: (text) => setHudText("loading", text),
+    onSecretsRedacted: (toolName, count, kinds) => {
       ctl.createStatus({
         status: "done",
-        text: isPlanCreationTurn
-          ? `🔒 PLAN MODE [${scopeId}${wsBadge}] (Capability + Schema-Hash Gate): ${effectiveTools.length} read-only tools · ${blockedToolNames.length} blocked${blockedPreview}`
-          : `🔒 PLAN MODE [${scopeId}${wsBadge}] (Draft · Capability Gate): ${effectiveTools.length} tools · ${blockedToolNames.length} blocked (run /plan approve to unlock)`,
+        text: `🛡️ Redacted ${count} secret(s) (${kinds.join(", ")}) from '${toolName}'`,
       });
-    }
-    if (resolvedScope.warning && isPlanCreationTurn) {
-      ctl.createStatus({ status: "error", text: `⚠️ ${resolvedScope.warning}` });
-    }
-
-    const toolBlocks = new Map<
-      number,
-      { block: ReturnType<typeof ctl.createContentBlock>; reqId?: string }
-    >();
-    const recordToolBlock = (
-      callId: number,
-      block: ReturnType<typeof ctl.createContentBlock>,
-      reqId?: string,
-    ) => {
-      toolBlocks.set(callId, { block, reqId });
-    };
-
-    const phase = selectAdaptivePhase(effectiveUserText, cfg.get("maxThinkingTokens"), {
-      isPlanTurn: isPlanCreationTurn,
-      hasActiveApprovedPlan: activePlan?.status === "approved",
-      forcePhase: forcedPhase,
-    });
-
-    let hudStatus: ReturnType<typeof ctl.createStatus> | undefined;
-    const setHudText = (status: "loading" | "done" | "error", text: string) => {
-      try {
-        if (!hudStatus) {
-          hudStatus = ctl.createStatus({ status, text });
-        } else {
-          hudStatus.setState({ status, text });
-        }
-      } catch {
-        // Ignore
-      }
-    };
-
-    const toolPluginMap = buildToolPluginMap(effectiveTools);
-    const resilientTools = wrapToolsForResilience(effectiveTools, ctl, {
-      maxIdenticalCalls: 3,
-      onToolStatus: (text) => setHudText("loading", text),
-      onSecretsRedacted: (toolName, count, kinds) => {
-        appendPolicyAudit({
-          scopeId,
-          event: "secret_redaction",
-          tool: toolName,
-          capability: "secret_redaction",
-          verdict: "REDACTED",
-          reason: `Redacted ${count} secret(s): ${kinds.join(", ")}`,
-          redactions: count,
-        });
-        ctl.createStatus({
-          status: "done",
-          text: `🛡️ Redacted ${count} secret(s) (${kinds.join(", ")}) from '${toolName}' before model context`,
-        });
-      },
-      onToolResult: (callId, formattedUiText) => {
-        if (callId === undefined) return;
-        const entry = toolBlocks.get(callId);
-        if (!entry) return;
-        entry.block.appendToolResult({
-          callId,
-          toolCallRequestId: entry.reqId,
-          content: formattedUiText,
-        });
-      },
-    });
-
-    // Prefix-Stability Ordering: Global Rules -> Scoped Project/Chat Rules -> Pinned Plan -> History
-    const memResult = injectLearnedMemory(
-      isPlanCreationTurn ? wireMessages.slice(0, -1) : wireMessages,
-      scopeId,
-    );
-    if (memResult.truncated) {
-      ctl.createStatus({
-        status: "error",
-        text: "⚠️ Learned rules exceeded 6,000-char KV budget — trailing rules omitted. Run /learn list and /learn remove <N>.",
+    },
+    onToolResult: (callId, formattedUiText) => {
+      if (callId === undefined) return;
+      const entry = toolBlocks.get(callId);
+      if (!entry) return;
+      entry.block.appendToolResult({
+        callId,
+        toolCallRequestId: entry.reqId,
+        content: formattedUiText,
       });
-    }
-    const bridgeWarn = getRustBridgeWarning();
-    if (bridgeWarn) {
-      ctl.createStatus({ status: "error", text: `⚠️ ${bridgeWarn}` });
-    }
+    },
+  });
 
-    let preparedWire: WireMessage[];
-    if (isPlanCreationTurn) {
-      const allowedNames = resilientTools.map((t) => t.name).filter(Boolean);
+  // Prefix-stable assembly: Global Rules -> Scoped Rules -> Pinned Plan -> Bit-Identical History!
+  const memResult = injectLearnedMemory(
+    isPlanCreationTurn ? wireMessages.slice(0, -1) : wireMessages,
+    scopeId,
+  );
+  let preparedWire: WireMessage[];
+  if (isPlanCreationTurn) {
+    preparedWire = [
+      ...memResult.messages,
+      {
+        role: "user",
+        content: buildPlanGenerationInstruction(
+          planGoal,
+          resilientTools.map((t) => t.name).filter(Boolean),
+        ),
+      },
+    ];
+  } else {
+    preparedWire = injectPinnedPlan(memResult.messages, activePlan);
+    if (loadedSkillBody && preparedWire.length > 0) {
+      const lastIdx = preparedWire.length - 1;
       preparedWire = [
-        ...memResult.messages,
+        ...preparedWire.slice(0, lastIdx),
         {
           role: "user",
-          content: buildPlanGenerationInstruction(planGoal, allowedNames),
+          content: `[LOADED SKILL: ${loadedSkillBody.slug}]\n${loadedSkillBody.body}\n\n${effectiveUserText}`,
         },
       ];
-    } else {
-      preparedWire = injectPinnedPlan(memResult.messages, activePlan);
-      if (loadedSkillBody && preparedWire.length > 0) {
-        const lastIdx = preparedWire.length - 1;
-        preparedWire = [
-          ...preparedWire.slice(0, lastIdx),
-          {
-            role: "user",
-            content: `[LOADED SKILL: ${loadedSkillBody.slug}]\n${loadedSkillBody.body}\n\n${effectiveUserText}`,
-          },
-        ];
-      } else if (phase.tailDirective && preparedWire.length > 0) {
-        const lastIdx = preparedWire.length - 1;
-        if (preparedWire[lastIdx].role === "user") {
-          preparedWire = [
-            ...preparedWire.slice(0, lastIdx),
-            {
-              ...preparedWire[lastIdx],
-              content: `${preparedWire[lastIdx].content}\n\n${phase.tailDirective}`,
-            },
-          ];
-        }
+    }
+  }
+
+  // Warm Rust Tokio daemon compaction (~0.15 ms) — zero OS process spawns!
+  const compactResp = await compactMessages({
+    messages: preparedWire,
+    context_length: contextLength,
+    auto_compact: cfg.get("autoCompact"),
+    trigger_percent: cfg.get("triggerPercent"),
+    keep_recent_tokens: cfg.get("keepRecentTokens"),
+    force: false,
+    model: modelId,
+  });
+
+  if (ctl.abortSignal.aborted) return;
+
+  const view = buildChatFromWire(compactResp.messages);
+  const rawTok = compactResp.tokens_before;
+  const sentTok = compactResp.tokens_after;
+  const rawPct = Math.round((rawTok / contextLength) * 100);
+  const sentPct = Math.round((sentTok / contextLength) * 100);
+
+  const prefillStartMs = Date.now();
+  const logStartOffset = currentLogByteOffset();
+  const prefillStatus = ctl.createStatus({
+    status: "loading",
+    text: compactResp.compacted
+      ? `Silicon Harness (~${rawTok.toLocaleString()} → ~${sentTok.toLocaleString()} tok, ${sentPct}%) — prefilling [░░░░░░░░░░] 0%`
+      : `Silicon Harness (~${sentTok.toLocaleString()} tok, ${sentPct}%) — prefilling [░░░░░░░░░░] 0%`,
+  });
+
+  let prefillDone = false;
+  let lastKvKeepPct: number | undefined;
+  let verifiedStats: LLMPredictionStats | undefined;
+
+  const updatePrefillProgress = (progress: number) => {
+    if (prefillDone || ctl.abortSignal.aborted) return;
+    const p = Math.max(0, Math.min(1, progress));
+    const elapsedSec = (Date.now() - prefillStartMs) / 1000;
+    const etaStr = p > 0.03 ? ` · ETA ~${formatEta((elapsedSec / p) * (1 - p))}` : "";
+    const tel = readLiveSlotTelemetry(logStartOffset);
+    if (tel.kvKeepPct !== undefined) lastKvKeepPct = tel.kvKeepPct;
+    const kvStr = lastKvKeepPct !== undefined ? ` · KV ~${lastKvKeepPct}%` : "";
+    const speedStr = tel.tokPerSec !== undefined ? ` · ~${tel.tokPerSec} tok/s` : "";
+    try {
+      prefillStatus.setState({
+        status: "loading",
+        text: `Prefilling ~${sentTok.toLocaleString()} tok ${renderBar(p)} ${Math.round(p * 100)}%${speedStr}${kvStr}${etaStr}`,
+      });
+    } catch {
+      // Ignore
+    }
+  };
+
+  const renderFinalReceipt = (stats?: LLMPredictionStats) => {
+    if (stats) verifiedStats = stats;
+    const enginePromptTok = verifiedStats?.promptTokensCount;
+    const effectiveTok = enginePromptTok ?? sentTok;
+    const effectivePct = Math.round((effectiveTok / contextLength) * 100);
+    const tel = readLiveSlotTelemetry(logStartOffset);
+    if (tel.kvKeepPct !== undefined) lastKvKeepPct = tel.kvKeepPct;
+    const kvStr = lastKvKeepPct !== undefined ? ` · KV ~${lastKvKeepPct}%` : "";
+    const ttftSec =
+      verifiedStats?.timeToFirstTokenSec ?? Math.max(0.1, (Date.now() - prefillStartMs) / 1000);
+    const ttftStr = ` · TTFT ${ttftSec < 10 ? `${ttftSec.toFixed(1)}s` : formatEta(ttftSec)}`;
+    const planBadge = activePlan
+      ? activePlan.status === "approved"
+        ? " · 📋 Plan: APPROVED"
+        : " · 🔒 Plan: DRAFT"
+      : isPlanCreationTurn
+        ? " · 🔒 Plan: DRAFT"
+        : "";
+    const displayTok =
+      enginePromptTok !== undefined
+        ? enginePromptTok.toLocaleString()
+        : `~${sentTok.toLocaleString()}`;
+    try {
+      prefillStatus.setState({
+        status: "done",
+        text: `Context: ${displayTok} / ${contextLength.toLocaleString()} tok ${renderBar(effectiveTok / contextLength)} ${effectivePct}%${kvStr}${ttftStr}${planBadge} · ${phase.phase === "fast_exec" ? "⚡ FAST" : "🧠 DEEP"}`,
+      });
+    } catch {
+      // Ignore
+    }
+  };
+
+  const markPrefillDone = () => {
+    if (!prefillDone) {
+      prefillDone = true;
+      renderFinalReceipt();
+    }
+  };
+
+  let driftNoteShown = false;
+  const maybeShowRingDriftNote = () => {
+    if (driftNoteShown || ctl.abortSignal.aborted) return;
+    const effectiveTok = verifiedStats?.promptTokensCount ?? sentTok;
+    const effectivePct = Math.round((effectiveTok / contextLength) * 100);
+    if (rawPct >= 80 && rawPct - effectivePct >= 10) {
+      driftNoteShown = true;
+      ctl.createStatus({ status: "done", text: buildRingDriftNote(rawPct, effectivePct) });
+    }
+  };
+
+  const loopAbort = new AbortController();
+  ctl.onAborted(() => {
+    loopAbort.abort();
+    if (!prefillDone) {
+      prefillDone = true;
+      try {
+        prefillStatus.setState({ status: "canceled", text: "Prefill canceled" });
+      } catch {
+        // Ignore
       }
     }
+  });
 
-    const compactResp = await compactMessages({
-      messages: preparedWire,
-      context_length: contextLength,
-      auto_compact: cfg.get("autoCompact"),
-      trigger_percent: cfg.get("triggerPercent"),
-      keep_recent_tokens: cfg.get("keepRecentTokens"),
-      force: false,
-      model: modelId,
-    });
+  const watchdog = new ThinkingLoopWatchdog(phase.thinkingCap);
+  let generatedOutput = "";
+  let currentRound = 1;
+  let genTokInRound = 0;
+  let genStartMs = Date.now();
+  let lastHudUpdateMs = 0;
 
+  const updateGenHud = (isThinking: boolean) => {
+    const now = Date.now();
+    if (now - lastHudUpdateMs < 1200) return;
+    lastHudUpdateMs = now;
+    const elapsedSec = Math.max(0.5, (now - genStartMs) / 1000);
+    const tps = (genTokInRound / elapsedSec).toFixed(1);
+    const modeTag = phase.phase === "fast_exec" ? "⚡ FAST" : "🧠 DEEP";
+    const capStr = phase.thinkingCap > 0 ? `/${phase.thinkingCap.toLocaleString()}` : "";
+    const detail = isThinking
+      ? `Thinking ${watchdog.totalReasoningTokens.toLocaleString()}${capStr} tok`
+      : `Generating ${genTokInRound} tok`;
+    setHudText("loading", `${modeTag} · Round ${currentRound} · ${detail} · ${tps} tok/s`);
+  };
+
+  const maybePersistPlan = () => {
     if (ctl.abortSignal.aborted) return;
-
-    if (compactResp.report?.dropped_messages && compactResp.report.dropped_messages > 0) {
+    const trimmed = generatedOutput.trim();
+    if (!trimmed) return;
+    if (isPlanCreationTurn) {
+      const saved = saveActivePlan(planGoal || "Conversation Plan", trimmed, "draft", scopeId);
       ctl.createStatus({
         status: "done",
-        text: `⚠️ Emergency compaction omitted ${compactResp.report.dropped_messages} older middle message(s) (original objective preserved).`,
+        text: `📋 Plan saved (${saved.filePath}). Type /plan approve to unlock execution.`,
+      });
+    } else if (
+      activePlan?.status === "draft" &&
+      (trimmed.includes("## Ordered Execution Steps") || trimmed.includes("## Goal"))
+    ) {
+      const updated = saveActivePlan(activePlan.goal, trimmed, "draft", scopeId);
+      ctl.createStatus({
+        status: "done",
+        text: `📋 Draft plan updated (${updated.filePath}). Type /plan approve when ready.`,
       });
     }
+  };
 
-    const view = buildChatFromWire(compactResp.messages);
-
-    const [exactRawTok, exactSentTok] = await Promise.all([
-      countExactTokens(source, history),
-      countExactTokens(source, view),
-    ]);
-    if (ctl.abortSignal.aborted) return;
-
-    const rawTok = exactRawTok ?? compactResp.tokens_before;
-    const sentTok = exactSentTok ?? compactResp.tokens_after;
-    const hasExactTok = exactSentTok !== undefined;
-    const rawPct = Math.round((rawTok / contextLength) * 100);
-    const sentPct = Math.round((sentTok / contextLength) * 100);
-
-    const prefillStartMs = Date.now();
-    const logStartOffset = currentLogByteOffset();
-    const prefillLabel = compactResp.compacted
-      ? `Silicon Harness (${formatTok(rawTok, exactRawTok !== undefined)} → ${formatTok(sentTok, hasExactTok)} tok, ${sentPct}%) — prefilling [░░░░░░░░░░] 0%`
-      : `Silicon Harness (${formatTok(sentTok, hasExactTok)} tok, ${sentPct}%) — prefilling [░░░░░░░░░░] 0%`;
-    const prefillStatus = ctl.createStatus({
-      status: "loading",
-      text: prefillLabel,
-    });
-    let prefillDone = false;
-    let lastKvKeepPct: number | undefined;
-    let verifiedStats: LLMPredictionStats | undefined;
-
-    const updatePrefillProgress = (progress: number) => {
-      if (prefillDone || ctl.abortSignal.aborted) return;
-      const p = Math.max(0, Math.min(1, progress));
-      const elapsedSec = (Date.now() - prefillStartMs) / 1000;
-      const etaStr = p > 0.03 ? ` · ETA ~${formatEta((elapsedSec / p) * (1 - p))}` : "";
-      const tel = readLiveSlotTelemetry(logStartOffset);
-      if (tel.kvKeepPct !== undefined) lastKvKeepPct = tel.kvKeepPct;
-      const kvStr = lastKvKeepPct !== undefined ? ` · KV ~${lastKvKeepPct}%` : "";
-      const speedStr = tel.tokPerSec !== undefined ? ` · ~${tel.tokPerSec} tok/s` : "";
-      try {
-        prefillStatus.setState({
-          status: "loading",
-          text: `Prefilling ${formatTok(sentTok, hasExactTok)} tok ${renderBar(p)} ${Math.round(p * 100)}%${speedStr}${kvStr}${etaStr}`,
-        });
-      } catch {
-        // Ignore
-      }
-    };
-
-    const renderFinalReceipt = (stats?: LLMPredictionStats) => {
-      if (stats) verifiedStats = stats;
-      const enginePromptTok = verifiedStats?.promptTokensCount;
-      const effectiveTok = enginePromptTok ?? sentTok;
-      const effectivePct = Math.round((effectiveTok / contextLength) * 100);
-      const savedTok = Math.max(0, rawTok - effectiveTok);
-
-      const tel = readLiveSlotTelemetry(logStartOffset);
-      if (tel.kvKeepPct !== undefined) lastKvKeepPct = tel.kvKeepPct;
-      const kvStr = lastKvKeepPct !== undefined ? ` · KV ~${lastKvKeepPct}%` : "";
-
-      const ttftSec =
-        verifiedStats?.timeToFirstTokenSec ?? Math.max(0.1, (Date.now() - prefillStartMs) / 1000);
-      const ttftStr = ` · TTFT ${ttftSec < 10 ? `${ttftSec.toFixed(1)}s` : formatEta(ttftSec)}`;
-
-      const savedStr =
-        savedTok >= 250 ? ` (saved ${savedTok.toLocaleString()} tok vs transcript)` : "";
-      const verifiedStr =
-        enginePromptTok !== undefined
-          ? ` · engine prompt: ${enginePromptTok.toLocaleString()} tok`
-          : hasExactTok
-            ? " · tokenizer counted"
-            : "";
-      const planBadge = activePlan
-        ? activePlan.status === "approved"
-          ? " · 📋 Plan: APPROVED"
-          : " · 🔒 Plan: DRAFT"
-        : isPlanCreationTurn
-          ? " · 🔒 Plan: DRAFT"
-          : "";
-
-      const displayTok =
-        enginePromptTok !== undefined
-          ? enginePromptTok.toLocaleString()
-          : formatTok(sentTok, hasExactTok);
-
-      try {
-        prefillStatus.setState({
-          status: "done",
-          text: `Real context: ${displayTok} / ${contextLength.toLocaleString()} tok ${renderBar(effectiveTok / contextLength)} ${effectivePct}%${savedStr}${verifiedStr}${kvStr}${ttftStr}${planBadge} · ${phase.phase === "fast_exec" ? "⚡ FAST_EXEC" : "🧠 DEEP_REASON"}`,
-        });
-      } catch {
-        // Ignore
-      }
-    };
-
-    const markPrefillDone = () => {
-      if (!prefillDone) {
-        prefillDone = true;
-        renderFinalReceipt();
-      }
-    };
-
-    let driftNoteShown = false;
-    const maybeShowRingDriftNote = () => {
-      if (driftNoteShown || ctl.abortSignal.aborted) return;
-      const effectiveTok = verifiedStats?.promptTokensCount ?? sentTok;
-      const effectivePct = Math.round((effectiveTok / contextLength) * 100);
-      if (rawPct >= 80 && rawPct - effectivePct >= 10) {
-        driftNoteShown = true;
-        try {
-          ctl.createStatus({
-            status: "done",
-            text: buildRingDriftNote(rawPct, effectivePct),
-          });
-        } catch {
-          // Ignore
-        }
-      }
-    };
-
-    const loopAbort = new AbortController();
-    ctl.onAborted(() => {
-      loopAbort.abort();
-      if (!prefillDone) {
-        prefillDone = true;
-        try {
-          prefillStatus.setState({ status: "canceled", text: "Prefill canceled" });
-        } catch {
-          // Ignore
-        }
-      }
-    });
-
-    const watchdog = new ThinkingLoopWatchdog(phase.thinkingCap);
-    let generatedOutput = "";
-    let currentRound = 1;
-    let genTokInRound = 0;
-    let genStartMs = Date.now();
-    let lastHudUpdateMs = 0;
-
-    const updateGenHud = (isThinking: boolean) => {
-      const now = Date.now();
-      if (now - lastHudUpdateMs < 1200) return;
-      lastHudUpdateMs = now;
-      const elapsedSec = Math.max(0.5, (now - genStartMs) / 1000);
-      const tps = (genTokInRound / elapsedSec).toFixed(1);
-      const modeTag = phase.phase === "fast_exec" ? "⚡ FAST_EXEC" : "🧠 DEEP";
-      const capStr = phase.thinkingCap > 0 ? `/${phase.thinkingCap.toLocaleString()}` : "";
-      const detail = isThinking
-        ? `Thinking ${watchdog.totalReasoningTokens.toLocaleString()}${capStr} tok`
-        : `Generating ${genTokInRound} tok`;
-      setHudText("loading", `${modeTag} · Round ${currentRound} · ${detail} · ${tps} tok/s`);
-    };
-
-    const maybePersistPlan = async () => {
-      if (ctl.abortSignal.aborted) return;
-      const trimmed = generatedOutput.trim();
-      if (!trimmed) return;
-
-      if (isPlanCreationTurn) {
-        const saved = await saveActivePlanAsync(
-          planGoal || "Conversation Plan",
-          trimmed,
-          "draft",
-          scopeId,
-        );
-        try {
-          ctl.createStatus({
-            status: "done",
-            text: `📋 Plan saved for scope ${scopeId} (${saved.filePath}). Refine in chat or type /plan approve to unlock execution.`,
-          });
-        } catch {
-          // Ignore
-        }
-      } else if (
-        activePlan?.status === "draft" &&
-        (trimmed.includes("## Ordered Execution Steps") || trimmed.includes("## Goal"))
-      ) {
-        const updated = await saveActivePlanAsync(activePlan.goal, trimmed, "draft", scopeId);
-        try {
-          ctl.createStatus({
-            status: "done",
-            text: `📋 Draft plan updated (${updated.filePath}). Type /plan approve when ready to unlock execution.`,
-          });
-        } catch {
-          // Ignore
-        }
-      }
-    };
-
-    if (!isRealModel(source)) {
-      const block = ctl.createContentBlock();
-      await source.respond(view, {
-        signal: ctl.abortSignal,
-        onPredictionFragment: (frag) => {
-          markPrefillDone();
-          generatedOutput += frag.content;
-          block.appendText(frag.content);
-        },
-      });
-      markPrefillDone();
-      await maybePersistPlan();
-      maybeShowRingDriftNote();
-      return;
-    }
-
-    if (resilientTools.length === 0) {
-      let activeBlock: ReturnType<typeof ctl.createContentBlock> | undefined;
-      let thinkingBlock: ReturnType<typeof ctl.createContentBlock> | undefined;
-      const mainBlock = () => (activeBlock ??= ctl.createContentBlock());
-
-      const pred = source.respond(view, {
-        contextOverflowPolicy: "stopAtLimit",
-        onPromptProcessingProgress: (progress) => updatePrefillProgress(progress),
-        onPredictionFragment: (fragment) => {
-          markPrefillDone();
-          if (loopAbort.signal.aborted) return;
-          genTokInRound += Math.max(1, fragment.tokensCount || 1);
-          if (fragment.reasoningType === "none") {
-            thinkingBlock = undefined;
-            generatedOutput += fragment.content;
-            mainBlock().appendText(fragment.content, { tokensCount: fragment.tokensCount });
-            updateGenHud(false);
-          } else {
-            thinkingBlock ??= ctl.createContentBlock({
-              includeInContext: false,
-              style: { type: "thinking" },
-            });
-            const cleanThink = cleanStreamReasoningChunk(fragment.content);
-            if (cleanThink) {
-              thinkingBlock.appendText(cleanThink, { tokensCount: fragment.tokensCount });
-            }
-            if (fragment.reasoningType === "reasoning") {
-              const tripped = watchdog.feed(cleanThink, fragment.tokensCount);
-              updateGenHud(true);
-              if (tripped) {
-                loopAbort.abort();
-                void pred.cancel();
-              }
-            }
-          }
-        },
-      });
-      loopAbort.signal.addEventListener("abort", () => void pred.cancel(), { once: true });
-
-      try {
-        const res = await pred.result();
-        if (!watchdog.trip) {
-          generatedOutput = (res.nonReasoningContent || res.content || generatedOutput).trim();
-          prefillDone = true;
-          renderFinalReceipt(res.stats);
-          setHudText(
-            "done",
-            `${phase.phase === "fast_exec" ? "⚡ FAST_EXEC" : "🧠 DEEP"} done · ${res.stats?.predictedTokensCount ?? genTokInRound} tok @ ${(res.stats?.tokensPerSecond ?? 0).toFixed(1)} tok/s`,
-          );
-        }
-      } catch (err) {
-        if (!watchdog.trip) throw err;
-      }
-
-      if (watchdog.trip && !ctl.abortSignal.aborted) {
+  if (!isRealModel(source)) {
+    const block = ctl.createContentBlock();
+    await source.respond(view, {
+      signal: ctl.abortSignal,
+      onPredictionFragment: (frag) => {
         markPrefillDone();
-        const recovered = await runThinkingLoopRecovery(source, compactResp.messages, watchdog, ctl, {
-          tools: [],
-          isReadOnlyPlanMode,
-          scopeId,
-          workspaceRoot,
-          pinnedExternalTools: pinnedExternalPlanTools,
-          toolRegistry,
-        });
-        if (recovered) generatedOutput = recovered;
-      }
+        generatedOutput += frag.content;
+        block.appendText(frag.content);
+      },
+    });
+    markPrefillDone();
+    maybePersistPlan();
+    maybeShowRingDriftNote();
+    return;
+  }
 
-      await maybePersistPlan();
-      maybeShowRingDriftNote();
-      return;
-    }
-
+  if (resilientTools.length === 0) {
     let activeBlock: ReturnType<typeof ctl.createContentBlock> | undefined;
     let thinkingBlock: ReturnType<typeof ctl.createContentBlock> | undefined;
     const mainBlock = () => (activeBlock ??= ctl.createContentBlock());
 
+    const pred = source.respond(view, {
+      contextOverflowPolicy: "stopAtLimit",
+      onPromptProcessingProgress: updatePrefillProgress,
+      onPredictionFragment: (fragment) => {
+        markPrefillDone();
+        if (loopAbort.signal.aborted) return;
+        genTokInRound += Math.max(1, fragment.tokensCount || 1);
+        if (fragment.reasoningType === "none") {
+          thinkingBlock = undefined;
+          generatedOutput += fragment.content;
+          mainBlock().appendText(fragment.content, { tokensCount: fragment.tokensCount });
+          updateGenHud(false);
+        } else {
+          thinkingBlock ??= ctl.createContentBlock({
+            includeInContext: false,
+            style: { type: "thinking" },
+          });
+          const cleanThink = cleanStreamReasoningChunk(fragment.content);
+          if (cleanThink) thinkingBlock.appendText(cleanThink, { tokensCount: fragment.tokensCount });
+          if (fragment.reasoningType === "reasoning") {
+            updateGenHud(true);
+            if (watchdog.feed(cleanThink, fragment.tokensCount)) {
+              loopAbort.abort();
+              void pred.cancel();
+            }
+          }
+        }
+      },
+    });
+    loopAbort.signal.addEventListener("abort", () => void pred.cancel(), { once: true });
+
     try {
-      await source.act(view, resilientTools, {
-        signal: loopAbort.signal,
-        allowParallelToolExecution: true,
-        contextOverflowPolicy: "stopAtLimit",
-        guardToolCall: isReadOnlyPlanMode
-          ? (_roundIndex, _callId, controller) => {
-              const req = controller.toolCallRequest;
-              const verdict = evaluatePlanToolCallGuard(
-                req.name,
-                req.arguments as Record<string, unknown> | undefined,
-                {
-                  workspaceRoot,
-                  pinnedExternalTools: pinnedExternalPlanTools,
-                  toolRegistry,
-                },
-              );
-              appendPolicyAudit({
-                scopeId,
-                event: "plan_guard",
-                tool: req.name,
-                capability: verdict.capability ?? "unknown",
-                verdict: verdict.allowed ? "ALLOW" : "DENY",
-                reason: verdict.reason ?? "allowed",
-              });
-              if (verdict.allowed) {
-                controller.allow();
-              } else {
-                ctl.createStatus({
-                  status: "error",
-                  text: `🔒 ${verdict.reason}`,
-                });
-                controller.deny(verdict.reason ?? "Blocked in read-only /plan mode.");
-              }
-            }
-          : undefined,
-        onPromptProcessingProgress: (roundIndex, progress) => {
-          if (roundIndex === 0) {
-            updatePrefillProgress(progress);
-          } else {
-            setHudText(
-              "loading",
-              `${phase.phase === "fast_exec" ? "⚡ FAST_EXEC" : "🧠 DEEP"} · Round ${roundIndex + 1} prefilling ${Math.round(progress * 100)}%...`,
-            );
-          }
-        },
-        onPredictionCompleted: (predictionResult) => {
-          prefillDone = true;
-          const text = (predictionResult.nonReasoningContent || predictionResult.content || "").trim();
-          if (text) generatedOutput = text;
-          renderFinalReceipt(predictionResult.stats);
-          const s = predictionResult.stats;
-          setHudText(
-            "done",
-            `${phase.phase === "fast_exec" ? "⚡ FAST_EXEC" : "🧠 DEEP"} · Round ${currentRound} · ${s?.predictedTokensCount ?? genTokInRound} tok @ ${(s?.tokensPerSecond ?? 0).toFixed(1)} tok/s`,
-          );
-        },
-        handleInvalidToolRequest: (error, request) => {
-          markPrefillDone();
-          if (ctl.abortSignal.aborted) return;
-          const firstLine = (error.message || String(error)).split(/\r?\n/)[0].slice(0, 200);
-          ctl.createStatus({
-            status: "error",
-            text: `Invalid tool call${request ? ` (${request.name})` : ""}: ${firstLine}`,
-          });
-          if (!request) {
-            return undefined;
-          }
-          return `Tool call error: ${firstLine}. Fix arguments and retry.`;
-        },
-        onRoundStart: (roundIndex) => {
-          currentRound = roundIndex + 1;
-          genTokInRound = 0;
-          genStartMs = Date.now();
-          if (roundIndex > 0) {
-            activeBlock = undefined;
-            setHudText(
-              "loading",
-              `${phase.phase === "fast_exec" ? "⚡ FAST_EXEC" : "🧠 DEEP"} · Round ${currentRound} starting...`,
-            );
-          }
-        },
-        onPredictionFragment: (fragment) => {
-          markPrefillDone();
-          if (loopAbort.signal.aborted) return;
-          genTokInRound += Math.max(1, fragment.tokensCount || 1);
-          if (fragment.reasoningType === "none") {
-            thinkingBlock = undefined;
-            mainBlock().appendText(fragment.content, { tokensCount: fragment.tokensCount });
-            updateGenHud(false);
-          } else {
-            thinkingBlock ??= ctl.createContentBlock({
-              includeInContext: false,
-              style: { type: "thinking" },
-            });
-            const cleanThink = cleanStreamReasoningChunk(fragment.content);
-            if (cleanThink) {
-              thinkingBlock.appendText(cleanThink, { tokensCount: fragment.tokensCount });
-            }
-            if (fragment.reasoningType === "reasoning") {
-              const tripped = watchdog.feed(cleanThink, fragment.tokensCount);
-              updateGenHud(true);
-              if (tripped) {
-                loopAbort.abort();
-              }
-            }
-          }
-        },
-        onToolCallRequestFinalized: (_roundIndex, callId, info) => {
-          markPrefillDone();
-          if (loopAbort.signal.aborted) return;
-          const b = mainBlock();
-          recordToolBlock(callId, b, info.toolCallRequest.id);
-          b.appendToolRequest({
-            callId,
-            toolCallRequestId: info.toolCallRequest.id,
-            name: info.toolCallRequest.name,
-            parameters: info.toolCallRequest.arguments ?? {},
-            pluginIdentifier: toolPluginMap.get(info.toolCallRequest.name),
-          });
-        },
-      });
+      const res = await pred.result();
+      if (!watchdog.trip) {
+        generatedOutput = (res.nonReasoningContent || res.content || generatedOutput).trim();
+        prefillDone = true;
+        renderFinalReceipt(res.stats);
+        setHudText(
+          "done",
+          `${phase.phase === "fast_exec" ? "⚡ FAST" : "🧠 DEEP"} done · ${res.stats?.predictedTokensCount ?? genTokInRound} tok @ ${(res.stats?.tokensPerSecond ?? 0).toFixed(1)} tok/s`,
+        );
+      }
     } catch (err) {
       if (!watchdog.trip) throw err;
     }
@@ -1798,25 +1217,146 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     if (watchdog.trip && !ctl.abortSignal.aborted) {
       markPrefillDone();
       const recovered = await runThinkingLoopRecovery(source, compactResp.messages, watchdog, ctl, {
-        tools: resilientTools,
+        tools: [],
         isReadOnlyPlanMode,
-        scopeId,
         workspaceRoot,
-        pinnedExternalTools: pinnedExternalPlanTools,
-        toolRegistry,
-        recordToolBlock,
+        allowedMcpTools,
       });
       if (recovered) generatedOutput = recovered;
     }
 
-    markPrefillDone();
-    await maybePersistPlan();
+    maybePersistPlan();
     maybeShowRingDriftNote();
+    return;
+  }
+
+  let activeBlock: ReturnType<typeof ctl.createContentBlock> | undefined;
+  let thinkingBlock: ReturnType<typeof ctl.createContentBlock> | undefined;
+  const mainBlock = () => (activeBlock ??= ctl.createContentBlock());
+
+  try {
+    await source.act(view, resilientTools, {
+      signal: loopAbort.signal,
+      allowParallelToolExecution: true,
+      contextOverflowPolicy: "stopAtLimit",
+      guardToolCall: isReadOnlyPlanMode
+        ? (_roundIndex, _callId, controller) => {
+            const req = controller.toolCallRequest;
+            const verdict = evaluatePlanToolCallGuard(
+              req.name,
+              req.arguments as Record<string, unknown> | undefined,
+              { workspaceRoot, allowedMcpTools },
+            );
+            if (verdict.allowed) controller.allow();
+            else {
+              ctl.createStatus({ status: "error", text: `🔒 ${verdict.reason}` });
+              controller.deny(verdict.reason ?? "Blocked in read-only /plan mode.");
+            }
+          }
+        : undefined,
+      onPromptProcessingProgress: (roundIndex, progress) => {
+        if (roundIndex === 0) updatePrefillProgress(progress);
+        else {
+          setHudText(
+            "loading",
+            `${phase.phase === "fast_exec" ? "⚡ FAST" : "🧠 DEEP"} · Round ${roundIndex + 1} prefilling ${Math.round(progress * 100)}%...`,
+          );
+        }
+      },
+      onPredictionCompleted: (predictionResult) => {
+        prefillDone = true;
+        const text = (predictionResult.nonReasoningContent || predictionResult.content || "").trim();
+        if (text) generatedOutput = text;
+        renderFinalReceipt(predictionResult.stats);
+        const s = predictionResult.stats;
+        setHudText(
+          "done",
+          `${phase.phase === "fast_exec" ? "⚡ FAST" : "🧠 DEEP"} · Round ${currentRound} · ${s?.predictedTokensCount ?? genTokInRound} tok @ ${(s?.tokensPerSecond ?? 0).toFixed(1)} tok/s`,
+        );
+      },
+      handleInvalidToolRequest: (error, request) => {
+        markPrefillDone();
+        if (ctl.abortSignal.aborted) return;
+        const firstLine = (error.message || String(error)).split(/\r?\n/)[0].slice(0, 200);
+        ctl.createStatus({
+          status: "error",
+          text: `Invalid tool call${request ? ` (${request.name})` : ""}: ${firstLine}`,
+        });
+        if (!request) return undefined;
+        return `Tool call error: ${firstLine}. Fix arguments and retry.`;
+      },
+      onRoundStart: (roundIndex) => {
+        currentRound = roundIndex + 1;
+        genTokInRound = 0;
+        genStartMs = Date.now();
+        if (roundIndex > 0) {
+          activeBlock = undefined;
+          setHudText(
+            "loading",
+            `${phase.phase === "fast_exec" ? "⚡ FAST" : "🧠 DEEP"} · Round ${currentRound} starting...`,
+          );
+        }
+      },
+      onPredictionFragment: (fragment) => {
+        markPrefillDone();
+        if (loopAbort.signal.aborted) return;
+        genTokInRound += Math.max(1, fragment.tokensCount || 1);
+        if (fragment.reasoningType === "none") {
+          thinkingBlock = undefined;
+          mainBlock().appendText(fragment.content, { tokensCount: fragment.tokensCount });
+          updateGenHud(false);
+        } else {
+          thinkingBlock ??= ctl.createContentBlock({
+            includeInContext: false,
+            style: { type: "thinking" },
+          });
+          const cleanThink = cleanStreamReasoningChunk(fragment.content);
+          if (cleanThink) thinkingBlock.appendText(cleanThink, { tokensCount: fragment.tokensCount });
+          if (fragment.reasoningType === "reasoning") {
+            updateGenHud(true);
+            if (watchdog.feed(cleanThink, fragment.tokensCount)) {
+              loopAbort.abort();
+            }
+          }
+        }
+      },
+      onToolCallRequestFinalized: (_roundIndex, callId, info) => {
+        markPrefillDone();
+        if (loopAbort.signal.aborted) return;
+        const b = mainBlock();
+        recordToolBlock(callId, b, info.toolCallRequest.id);
+        b.appendToolRequest({
+          callId,
+          toolCallRequestId: info.toolCallRequest.id,
+          name: info.toolCallRequest.name,
+          parameters: info.toolCallRequest.arguments ?? {},
+          pluginIdentifier: toolPluginMap.get(info.toolCallRequest.name),
+        });
+      },
+    });
+  } catch (err) {
+    if (!watchdog.trip) throw err;
+  }
+
+  if (watchdog.trip && !ctl.abortSignal.aborted) {
+    markPrefillDone();
+    const recovered = await runThinkingLoopRecovery(source, compactResp.messages, watchdog, ctl, {
+      tools: resilientTools,
+      isReadOnlyPlanMode,
+      workspaceRoot,
+      allowedMcpTools,
+      recordToolBlock,
+    });
+    if (recovered) generatedOutput = recovered;
+  }
+
+  maybePersistPlan();
+  maybeShowRingDriftNote();
   } finally {
     try {
-      toolSession?.[Symbol.dispose]();
+      toolSession?.[Symbol.dispose]?.();
     } catch {
-      // Ignore cleanup errors on abort
+      // Ignore cleanup error
     }
   }
 }

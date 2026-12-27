@@ -4,9 +4,8 @@ import * as path from "node:path";
 import * as readline from "node:readline";
 import { type Tool, tool } from "@lmstudio/sdk";
 import { z } from "zod";
-import { markNativeAuditedTool } from "./capabilities";
-import { listLearnedSkills, readLearnedSkillAsync } from "./learn";
-import { callRustDaemon, hasRustEngineAsync } from "./rustBridge";
+import { listLearnedSkills, readLearnedSkill } from "./learn";
+import { callRustDaemon, hasRustEngine } from "./rustBridge";
 
 export interface NativeToolsOptions {
   defaultCwd?: string;
@@ -67,7 +66,7 @@ async function requireRustOrFallback<T>(
   rpcPayload: Record<string, unknown>,
   fallbackFn: () => Promise<T> | T,
 ): Promise<T> {
-  if (await hasRustEngineAsync()) {
+  if (hasRustEngine()) {
     const res = await callRustDaemon<T>(rpcPayload);
     if (res !== null) return res;
   }
@@ -119,7 +118,7 @@ export function buildNativeWorkspaceTools(options: NativeToolsOptions = {}): Too
       if (res) return res;
       return {
         error:
-          "Verified Rust silicon-harness daemon unavailable. Build harness-compact and run `npm run trust-rust` (or set SILICON_HARNESS_SHA256).",
+          "Rust silicon-harness binary not found. Build `harness-compact` (`cargo build --release --bin silicon-harness`) or set SILICON_HARNESS_BIN.",
       };
     },
   });
@@ -284,9 +283,9 @@ export function buildNativeWorkspaceTools(options: NativeToolsOptions = {}): Too
       if (!name?.trim()) {
         return { ok: false, error: "Skill 'name' is required when action='read'." };
       }
-      return readLearnedSkillAsync(name.trim(), scopeId);
+      return readLearnedSkill(name.trim(), scopeId);
     },
   });
 
-  return [shExec, shJob, shRead, shGrep, shEdit, shFs, shSkill].map(markNativeAuditedTool);
+  return [shExec, shJob, shRead, shGrep, shEdit, shFs, shSkill];
 }
