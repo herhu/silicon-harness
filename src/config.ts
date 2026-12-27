@@ -72,4 +72,14 @@ export const configSchematics = createConfigSchematics()
     },
     "",
   )
+  .field(
+    "proactiveCommandTips",
+    "boolean",
+    {
+      displayName: "Proactive command suggestions",
+      subtitle:
+        "Suggests /plan, /learn, /compact, /rescue, or /fast automatically when needed. Commands: /plan, /approve, /learn, /skill, /compact, /rescue, /fast, /deep, /scope, /status, /help.",
+    },
+    true,
+  )
   .build();

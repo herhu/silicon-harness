@@ -47,6 +47,7 @@ import {
   saveExplicitScopePin,
   saveScopePolicy,
 } from "../src/scope";
+import { matchSlashTypo, predictProactiveTip } from "../src/suggestions";
 
 const TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "silicon-harness-v4-test-"));
 const TEST_WS = path.join(TEST_HOME, "workspace");
@@ -102,6 +103,32 @@ describe("Core harness: /plan read-only gating, /learn memory, and sub-ms scope"
     const pinned = resolveChatScope([{ role: "user", content: "hi" }], TEST_WS, loadExplicitScopePin(TEST_WS));
     assert.equal(pinned.scopeId, "magis-re");
     assert.equal(clearExplicitScopePin(TEST_WS), true);
+
+    // Proactive command tips & slash typo matching
+    assert.ok(matchSlashTypo("/plna inspect")?.includes("/plan"));
+    assert.equal(matchSlashTypo("/Users/hernan/project"), null);
+    assert.ok(
+      predictProactiveTip({
+        userText: "Never use grep -rn again, always use sh_grep",
+        isSlash: false,
+        hasActivePlan: false,
+        contextPct: 20,
+        compacted: false,
+        loopTripped: false,
+        ringDriftShown: false,
+      })?.includes("/learn"),
+    );
+    assert.ok(
+      predictProactiveTip({
+        userText: "Refactor the entire codebase",
+        isSlash: false,
+        hasActivePlan: false,
+        contextPct: 20,
+        compacted: false,
+        loopTripped: false,
+        ringDriftShown: false,
+      })?.includes("/plan"),
+    );
   });
 
   it("persists scoped/global /learn rules, skills, and /plan cleanly", () => {

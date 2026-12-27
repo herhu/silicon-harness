@@ -58,6 +58,7 @@ import {
   saveExplicitScopePin,
   saveScopePolicy,
 } from "./scope";
+import { matchSlashTypo, predictProactiveTip } from "./suggestions";
 
 const HARNESS_VERSION = "4.0.0";
 
@@ -867,6 +868,22 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       );
       return;
     }
+
+    if (
+      cmd !== "/fast" &&
+      cmd !== "/deep" &&
+      cmd !== "/plan"
+    ) {
+      const typoHint = matchSlashTypo(lastText);
+      if (typoHint) {
+        const block = ctl.createContentBlock({
+          includeInContext: false,
+          style: { type: "customLabel", label: "silicon-harness" },
+        });
+        block.appendText(typoHint);
+        return;
+      }
+    }
   }
 
   // === MAIN HOT PATH (Zero pre-turn IPC tokenizers, Zero KV-busting user mutations!) ===
@@ -1091,6 +1108,28 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     }
   };
 
+  const maybeShowProactiveTip = () => {
+    if (ctl.abortSignal.aborted || !cfg.get("proactiveCommandTips")) return;
+    const effectiveTok = verifiedStats?.promptTokensCount ?? sentTok;
+    const effectivePct = Math.round((effectiveTok / contextLength) * 100);
+    const tip = predictProactiveTip({
+      userText: effectiveUserText,
+      isSlash,
+      hasActivePlan: Boolean(activePlan) || isPlanCreationTurn,
+      contextPct: effectivePct,
+      compacted: compactResp.compacted,
+      loopTripped: Boolean(watchdog.trip),
+      ringDriftShown: driftNoteShown,
+    });
+    if (tip) {
+      try {
+        ctl.createStatus({ status: "done", text: tip });
+      } catch {
+        // Ignore
+      }
+    }
+  };
+
   const loopAbort = new AbortController();
   ctl.onAborted(() => {
     loopAbort.abort();
@@ -1160,6 +1199,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     markPrefillDone();
     maybePersistPlan();
     maybeShowRingDriftNote();
+    maybeShowProactiveTip();
     return;
   }
 
@@ -1227,6 +1267,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
     maybePersistPlan();
     maybeShowRingDriftNote();
+    maybeShowProactiveTip();
     return;
   }
 
@@ -1352,6 +1393,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
   maybePersistPlan();
   maybeShowRingDriftNote();
+  maybeShowProactiveTip();
   } finally {
     try {
       toolSession?.[Symbol.dispose]?.();
