@@ -3,16 +3,19 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 APP_DIR="$ROOT/build/SiliconNotch.app"
-MACOS_DIR="$APP_DIR/Contents/MacOS"
-BIN_PATH="$MACOS_DIR/SiliconNotch"
-
 UNIVERSAL=0
-for arg in "$@"; do
-  case "$arg" in
-    --universal) UNIVERSAL=1 ;;
-    *) echo "Unknown flag: $arg" >&2; exit 1 ;;
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --universal) UNIVERSAL=1; shift ;;
+    --out) APP_DIR="$2"; shift 2 ;;
+    *) echo "Unknown flag: $1" >&2; exit 1 ;;
   esac
 done
+
+MACOS_DIR="$APP_DIR/Contents/MacOS"
+RES_DIR="$APP_DIR/Contents/Resources"
+BIN_PATH="$MACOS_DIR/SiliconNotch"
 
 VERSION="${NOTCH_VERSION:-}"
 if [[ -z "$VERSION" && -f "$ROOT/../../package.json" ]]; then
@@ -29,8 +32,11 @@ SOURCES=(
   "$ROOT/Sources/AppMain.swift"
 )
 
+TMP_BUILD="$(mktemp -d)"
+trap 'rm -rf "$TMP_BUILD"' EXIT
+
 rm -rf "$APP_DIR"
-mkdir -p "$MACOS_DIR"
+mkdir -p "$MACOS_DIR" "$RES_DIR"
 
 compile_slice() {
   local arch="$1"
@@ -42,8 +48,6 @@ compile_slice() {
 }
 
 if [[ "$UNIVERSAL" -eq 1 ]]; then
-  TMP_BUILD="$(mktemp -d)"
-  trap 'rm -rf "$TMP_BUILD"' EXIT
   compile_slice "arm64" "$TMP_BUILD/SiliconNotch-arm64"
   compile_slice "x86_64" "$TMP_BUILD/SiliconNotch-x86_64"
   lipo -create "$TMP_BUILD/SiliconNotch-arm64" "$TMP_BUILD/SiliconNotch-x86_64" -output "$BIN_PATH"
@@ -56,6 +60,25 @@ else
 fi
 
 chmod +x "$BIN_PATH"
+
+# Generate native macOS AppIcon.icns with zero external dependencies
+if [[ -f "$ROOT/generate_icon.swift" ]] && command -v iconutil >/dev/null 2>&1 && command -v sips >/dev/null 2>&1; then
+  ICON_PNG="$TMP_BUILD/icon_1024.png"
+  ICONSET="$TMP_BUILD/AppIcon.iconset"
+  mkdir -p "$ICONSET"
+  swift "$ROOT/generate_icon.swift" "$ICON_PNG" >/dev/null
+  sips -z 16 16     "$ICON_PNG" --out "$ICONSET/icon_16x16.png"      >/dev/null
+  sips -z 32 32     "$ICON_PNG" --out "$ICONSET/icon_16x16@2x.png"   >/dev/null
+  sips -z 32 32     "$ICON_PNG" --out "$ICONSET/icon_32x32.png"      >/dev/null
+  sips -z 64 64     "$ICON_PNG" --out "$ICONSET/icon_32x32@2x.png"   >/dev/null
+  sips -z 128 128   "$ICON_PNG" --out "$ICONSET/icon_128x128.png"    >/dev/null
+  sips -z 256 256   "$ICON_PNG" --out "$ICONSET/icon_128x128@2x.png" >/dev/null
+  sips -z 256 256   "$ICON_PNG" --out "$ICONSET/icon_256x256.png"    >/dev/null
+  sips -z 512 512   "$ICON_PNG" --out "$ICONSET/icon_256x256@2x.png" >/dev/null
+  sips -z 512 512   "$ICON_PNG" --out "$ICONSET/icon_512x512.png"    >/dev/null
+  cp "$ICON_PNG" "$ICONSET/icon_512x512@2x.png"
+  iconutil -c icns "$ICONSET" -o "$RES_DIR/AppIcon.icns"
+fi
 
 cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -70,6 +93,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <string>SiliconNotch</string>
   <key>CFBundleDisplayName</key>
   <string>Silicon Notch</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
