@@ -35,13 +35,14 @@ export interface CompactBridgeResponse {
     latency_ms: number;
     llm_calls: number;
     used_emergency_rescue: boolean;
+    dropped_messages?: number;
   };
   rescued_conversation_path?: string;
 }
 
 const THINK_BLOCK_RE = /<think>[\s\S]*?<\/think>/gi;
 const SYNTHETIC_REASONING_RE = /__LM_STUDIO_INTERNAL_LSEP_SYNTHETIC_REASONING_END_[0-9a-fA-F]+__/g;
-const SLASH_CMD_RE = /^\/(?:status|usage|compact|compress|rescue|plan|approve|learn|help)\b/i;
+const SLASH_CMD_RE = /^\/(?:status|usage|compact|compress|rescue|plan|approve|learn|help|fast|deep|skill)\b/i;
 
 export function stripReasoningMarkers(text: string): string {
   let cleaned = text.replace(THINK_BLOCK_RE, "");
@@ -222,6 +223,7 @@ export function runTsFallbackCompact(payload: CompactBridgePayload): CompactBrid
   let compacted = false;
   let strategy = "ts_hybrid_three_tier";
   let usedEmergency = false;
+  let droppedMessages = 0;
 
   const afterStripTokens = estimateTokens(working);
   const shouldCompact =
@@ -267,22 +269,53 @@ export function runTsFallbackCompact(payload: CompactBridgePayload): CompactBrid
       compacted = true;
       const systems = working.filter((m) => m.role === "system");
       const rest = working.filter((m) => m.role !== "system");
+
+      // Always preserve the original non-slash user objective so compaction never silently drops the goal
+      const objectiveIdx = rest.findIndex(
+        (m) => m.role === "user" && !SLASH_CMD_RE.test(m.content.trim()),
+      );
+      const pinnedObjective =
+        objectiveIdx >= 0
+          ? {
+              ...rest[objectiveIdx],
+              content: pruneToolContent(rest[objectiveIdx].content, 1600),
+            }
+          : undefined;
+      const objectiveCost = pinnedObjective
+        ? Math.ceil(pinnedObjective.content.length / 4) + 4
+        : 0;
+
       const kept: WireMessage[] = [];
-      let budget = Math.max(1024, hardCap - estimateTokens(systems));
+      let budget = Math.max(1024, hardCap - estimateTokens(systems) - objectiveCost - 32);
       for (let i = rest.length - 1; i >= 0; i--) {
+        if (i === objectiveIdx) continue;
         const msg = rest[i];
         const cost = Math.ceil(msg.content.length / 4) + 4;
         if (cost <= budget) {
           kept.unshift(msg);
           budget -= cost;
         } else if (kept.length === 0) {
-          kept.unshift({ ...msg, content: pruneToolContent(msg.content, Math.max(512, budget * 3)) });
+          kept.unshift({
+            ...msg,
+            content: pruneToolContent(msg.content, Math.max(512, budget * 3)),
+          });
           break;
         } else {
           break;
         }
       }
-      working = [...systems, ...kept];
+      const keptCount = kept.length + (pinnedObjective ? 1 : 0);
+      droppedMessages = Math.max(0, rest.length - keptCount);
+      const marker: WireMessage[] =
+        droppedMessages > 0
+          ? [
+              {
+                role: "assistant",
+                content: `[EMERGENCY COMPACTION: ${droppedMessages} older middle message(s) omitted to stay within context budget; original user objective preserved above.]`,
+              },
+            ]
+          : [];
+      working = [...systems, ...(pinnedObjective ? [pinnedObjective] : []), ...marker, ...kept];
     }
   }
 
@@ -308,6 +341,7 @@ export function runTsFallbackCompact(payload: CompactBridgePayload): CompactBrid
       latency_ms: Math.max(1, Date.now() - t0),
       llm_calls: 0,
       used_emergency_rescue: usedEmergency,
+      dropped_messages: droppedMessages,
     },
     rescued_conversation_path: rescuedPath,
   };

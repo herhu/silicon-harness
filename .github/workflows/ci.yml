@@ -7,7 +7,7 @@ on:
     branches: [main]
 
 jobs:
-  typecheck-and-test:
+  typescript-unit-and-bench:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,5 +16,39 @@ jobs:
           node-version: "22"
           cache: "npm"
       - run: npm ci
+      - run: npm run verify-versions
       - run: npm run typecheck
       - run: npm test
+      - run: npm run bench -- --ci
+
+  rust-daemon-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: silicon-harness
+      - uses: actions/checkout@v4
+        with:
+          repository: herhu/harness-compact
+          path: harness-compact
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Build & test Rust engine
+        working-directory: harness-compact
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          cargo build --release --workspace
+      - name: Run TS E2E tests & benchmarks with SHA-256 pinned Rust daemon
+        working-directory: silicon-harness
+        run: |
+          npm ci
+          BIN_PATH="${{ github.workspace }}/harness-compact/target/release/silicon-harness"
+          SHA="$(sha256sum "$BIN_PATH" | awk '{print $1}')"
+          echo "Verified Rust binary SHA-256: $SHA"
+          SILICON_HARNESS_BIN="$BIN_PATH" SILICON_HARNESS_SHA256="$SHA" npm test
+          SILICON_HARNESS_BIN="$BIN_PATH" SILICON_HARNESS_SHA256="$SHA" npm run bench -- --ci

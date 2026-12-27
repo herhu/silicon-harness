@@ -16,11 +16,10 @@ import {
   type WireMessage,
   runTsFallbackCompact,
 } from "./fallback";
-import { callRustCompactAsync, hasRustEngine } from "./rustBridge";
 import {
-  addRule,
+  addRuleAsync,
   buildLearnExtractionPrompt,
-  clearAllRules,
+  clearAllRulesAsync,
   clearPendingProposal,
   getRulesFilePath,
   getSkillsDirPath,
@@ -29,21 +28,25 @@ import {
   loadPendingProposal,
   loadRules,
   parseLearnExtraction,
-  removeRuleByIndex,
+  readLearnedSkillAsync,
+  removeRuleByIndexAsync,
   saveLearnedSkill,
   savePendingProposal,
 } from "./learn";
 import { ThinkingLoopWatchdog, wrapToolsForResilience } from "./loopGuard";
 import { buildNativeWorkspaceTools } from "./nativeTools";
 import {
-  approveActivePlan,
+  approveActivePlanAsync,
   buildPlanGenerationInstruction,
-  clearActivePlan,
+  clearActivePlanAsync,
+  evaluatePlanToolCallGuard,
   filterReadOnlyTools,
   injectPinnedPlan,
-  loadActivePlan,
-  saveActivePlan,
+  loadActivePlanAsync,
+  saveActivePlanAsync,
 } from "./plan";
+import { callRustCompactAsync, getRustBridgeWarning, hasRustEngine } from "./rustBridge";
+import { computeChatScopeId, listScopedPlanIds } from "./scope";
 
 async function compactMessages(payload: CompactBridgePayload): Promise<CompactBridgeResponse> {
   if (hasRustEngine()) {
@@ -240,34 +243,41 @@ function buildToolPluginMap(tools: Tool[]): Map<string, string> {
 }
 
 /**
- * Runs a fast anti-loop recovery pass after the ThinkingLoopWatchdog breaks a runaway `<think>` loop.
- * When tools are available, uses `source.act(...)` so the model executes real blue tool cards
- * instead of printing raw `<tool_call>` XML as plain text!
+ * Bounded anti-loop recovery pass:
+ * - Preserves tools (blue UI cards) AND enforces argument-aware `guardToolCall` in `/plan` mode.
+ * - Watches recovery itself with a tight `ThinkingLoopWatchdog` cap (max 768 tok) so recovery never spins.
  */
 async function runThinkingLoopRecovery(
   source: LLM,
   baseMessages: WireMessage[],
   watchdog: ThinkingLoopWatchdog,
   ctl: PredictionLoopHandlerController,
-  tools: Tool[] = [],
-  recordToolBlock?: (callId: number, block: ReturnType<typeof ctl.createContentBlock>, reqId?: string) => void,
+  options: {
+    tools: Tool[];
+    isReadOnlyPlanMode: boolean;
+    recordToolBlock?: (
+      callId: number,
+      block: ReturnType<typeof ctl.createContentBlock>,
+      reqId?: string,
+    ) => void;
+  },
 ): Promise<string> {
   const trip = watchdog.trip;
   if (!trip || ctl.abortSignal.aborted) return "";
 
   const recStatus = ctl.createStatus({
     status: "loading",
-    text: `⚡ Thinking loop broken (${trip.detail}) — ${tools.length > 0 ? "executing next step directly..." : "generating final answer directly..."}`,
+    text: `⚡ Thinking loop broken (${trip.detail}) — ${options.tools.length > 0 ? "executing next step directly..." : "generating final answer directly..."}`,
   });
 
-  const excerpt = watchdog.extractUsefulExcerpt(1400);
+  const excerpt = watchdog.extractUsefulExcerpt(1600);
   const recoveryChat = buildChatFromWire(baseMessages);
   recoveryChat.append(
     "user",
     `[ANTI-LOOP RECOVERY — DO NOT OVERTHINK OR REPEAT YOURSELF]\n` +
       `Your previous internal reasoning got stuck in a loop and was interrupted.\n` +
       `Useful notes already established:\n${excerpt}\n\n` +
-      (tools.length > 0
+      (options.tools.length > 0
         ? `Execute your next tool call immediately OR output your concise final answer right now with zero further <think> loops.`
         : `Output your concise, direct final answer right now with zero meta-commentary or further self-doubt.`),
   );
@@ -276,62 +286,106 @@ async function runThinkingLoopRecovery(
   const mainBlock = () => (activeBlock ??= ctl.createContentBlock());
   let finalText = "";
 
-  if (tools.length > 0) {
-    const toolPluginMap = buildToolPluginMap(tools);
-    await source.act(recoveryChat, tools, {
-      signal: ctl.abortSignal,
-      repeatPenalty: 1.15,
-      temperature: 0.6,
-      contextOverflowPolicy: "stopAtLimit",
-      onRoundStart: (roundIndex) => {
-        if (roundIndex > 0) activeBlock = undefined;
-      },
-      onPredictionCompleted: (res) => {
-        const text = (res.nonReasoningContent || res.content || "").trim();
-        if (text) finalText = text;
-      },
-      onPredictionFragment: (frag) => {
-        if (ctl.abortSignal.aborted) return;
-        if (frag.reasoningType === "none") {
-          finalText += frag.content;
-          mainBlock().appendText(frag.content, { tokensCount: frag.tokensCount });
-        }
-      },
-      onToolCallRequestFinalized: (_roundIndex, callId, info) => {
-        if (ctl.abortSignal.aborted) return;
-        const b = mainBlock();
-        recordToolBlock?.(callId, b, info.toolCallRequest.id);
-        b.appendToolRequest({
-          callId,
-          toolCallRequestId: info.toolCallRequest.id,
-          name: info.toolCallRequest.name,
-          parameters: info.toolCallRequest.arguments ?? {},
-          pluginIdentifier: toolPluginMap.get(info.toolCallRequest.name),
-        });
-      },
-    });
+  const recoveryAbort = new AbortController();
+  ctl.onAborted(() => recoveryAbort.abort());
+  const recoveryWatchdog = new ThinkingLoopWatchdog(768);
+
+  if (options.tools.length > 0) {
+    const toolPluginMap = buildToolPluginMap(options.tools);
+    try {
+      await source.act(recoveryChat, options.tools, {
+        signal: recoveryAbort.signal,
+        allowParallelToolExecution: true,
+        contextOverflowPolicy: "stopAtLimit",
+        guardToolCall: options.isReadOnlyPlanMode
+          ? (_roundIndex, _callId, controller) => {
+              const req = controller.toolCallRequest;
+              const verdict = evaluatePlanToolCallGuard(
+                req.name,
+                req.arguments as Record<string, unknown> | undefined,
+              );
+              if (verdict.allowed) {
+                controller.allow();
+              } else {
+                ctl.createStatus({
+                  status: "error",
+                  text: `🔒 ${verdict.reason}`,
+                });
+                controller.deny(verdict.reason ?? "Blocked in read-only /plan mode.");
+              }
+            }
+          : undefined,
+        onRoundStart: (roundIndex) => {
+          if (roundIndex > 0) activeBlock = undefined;
+        },
+        onPredictionCompleted: (res) => {
+          const text = (res.nonReasoningContent || res.content || "").trim();
+          if (text) finalText = text;
+        },
+        onPredictionFragment: (frag) => {
+          if (recoveryAbort.signal.aborted) return;
+          if (frag.reasoningType === "none") {
+            finalText += frag.content;
+            mainBlock().appendText(frag.content, { tokensCount: frag.tokensCount });
+          } else if (frag.reasoningType === "reasoning") {
+            const tripped = recoveryWatchdog.feed(
+              cleanStreamReasoningChunk(frag.content),
+              frag.tokensCount,
+            );
+            if (tripped) recoveryAbort.abort();
+          }
+        },
+        onToolCallRequestFinalized: (_roundIndex, callId, info) => {
+          if (recoveryAbort.signal.aborted) return;
+          const b = mainBlock();
+          options.recordToolBlock?.(callId, b, info.toolCallRequest.id);
+          b.appendToolRequest({
+            callId,
+            toolCallRequestId: info.toolCallRequest.id,
+            name: info.toolCallRequest.name,
+            parameters: info.toolCallRequest.arguments ?? {},
+            pluginIdentifier: toolPluginMap.get(info.toolCallRequest.name),
+          });
+        },
+      });
+    } catch (err) {
+      if (!recoveryWatchdog.trip) throw err;
+    }
   } else {
     const pred = source.respond(recoveryChat, {
-      repeatPenalty: 1.15,
-      temperature: 0.6,
       maxTokens: 2048,
       contextOverflowPolicy: "stopAtLimit",
       onPredictionFragment: (frag) => {
-        if (ctl.abortSignal.aborted) return;
+        if (recoveryAbort.signal.aborted) return;
         if (frag.reasoningType === "none") {
           finalText += frag.content;
           mainBlock().appendText(frag.content, { tokensCount: frag.tokensCount });
+        } else if (frag.reasoningType === "reasoning") {
+          const tripped = recoveryWatchdog.feed(
+            cleanStreamReasoningChunk(frag.content),
+            frag.tokensCount,
+          );
+          if (tripped) {
+            recoveryAbort.abort();
+            void pred.cancel();
+          }
         }
       },
     });
-    ctl.onAborted(() => void pred.cancel());
-    await pred.result();
+    recoveryAbort.signal.addEventListener("abort", () => void pred.cancel(), { once: true });
+    try {
+      await pred.result();
+    } catch (err) {
+      if (!recoveryWatchdog.trip) throw err;
+    }
   }
 
   try {
     recStatus.setState({
       status: "done",
-      text: `⚡ Recovered from thinking loop (${trip.detail})`,
+      text: recoveryWatchdog.trip
+        ? `⚡ Recovery stopped at secondary thinking cap (${recoveryWatchdog.trip.detail})`
+        : `⚡ Recovered from thinking loop (${trip.detail})`,
     });
   } catch {
     // Ignore
@@ -364,6 +418,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   const source = await ctl.tokenSource();
   const history = await ctl.pullHistory();
   const wireMessages = toWireMessages(history);
+  const scopeId = computeChatScopeId(wireMessages);
 
   let contextLength = 32768;
   let modelId = "";
@@ -385,6 +440,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   let planGoal = "";
   let forcedPhase: ExecutionPhase | undefined;
   let effectiveUserText = lastText;
+  let loadedSkillBody: { slug: string; body: string } | undefined;
 
   if (isSlash) {
     const parts = lastText.split(/\s+/);
@@ -397,62 +453,114 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       effectiveUserText = lastText.replace(/^\/(?:fast|deep)\b/i, "").trim() || "continue";
     }
 
+    if (cmd === "/skill") {
+      const skillName = parts.slice(1).join(" ").trim();
+      if (!skillName || skillName === "list") {
+        const skills = listLearnedSkills();
+        const block = ctl.createContentBlock({
+          includeInContext: false,
+          style: { type: "customLabel", label: "silicon-skill" },
+        });
+        block.appendText(
+          skills.length > 0
+            ? `Learned Skills (${skills.length}):\n` +
+                skills.map((s) => `• ${s.slug} — ${s.description || s.filePath}`).join("\n") +
+                `\n\nRun \`/skill <name>\` to load a skill body into this turn (or the model can call \`sh_skill\`).`
+            : `No learned skills yet in ${getSkillsDirPath()}. Run \`/learn\` to extract reusable skills.`,
+        );
+        return;
+      }
+      const res = await readLearnedSkillAsync(skillName);
+      if (!res.ok) {
+        const block = ctl.createContentBlock({
+          includeInContext: false,
+          style: { type: "customLabel", label: "silicon-skill" },
+        });
+        block.appendText(`Skill not found: ${res.error}`);
+        return;
+      }
+      loadedSkillBody = { slug: res.slug, body: res.body };
+      ctl.createStatus({
+        status: "done",
+        text: `📚 Loaded skill '${res.slug}' (~${Math.ceil(res.body.length / 4)} tok) for this turn`,
+      });
+      effectiveUserText = `Apply the loaded skill '${res.slug}' to our current task.`;
+    }
+
     if (cmd === "/help") {
       const block = ctl.createContentBlock({
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-harness" },
       });
       block.appendText(
-        `Silicon Harness — Slash Command Palette (0 token cost):\n` +
-          `• /plan <goal>        — Read-only blueprint mode (blocks mutating tools, pins plan across /compact & /rescue)\n` +
-          `• /plan show          — Show active pinned plan & file path\n` +
-          `• /plan approve       — Unlock execution tools while keeping plan pinned (alias: /approve)\n` +
-          `• /plan clear         — Clear active pinned plan\n` +
-          `• /learn              — Extract reusable Rules & Skills from this chat (review before saving)\n` +
-          `• /learn <rule>       — Save a permanent rule immediately (0 LLM calls, pinned across all chats)\n` +
-          `• /learn save         — Persist the pending /learn proposal\n` +
-          `• /learn list         — Show all learned Rules & Skills\n` +
-          `• /learn remove <N>   — Remove rule #N  |  /learn clear — Clear all rules\n` +
-          `• /compact [--deep]   — Tier-1 prune (or --deep native summary)\n` +
-          `• /rescue [--deep]    — Reset a 100%-stuck UI context ring in a fresh LM Studio session\n` +
-          `• /fast <prompt>      — Force FAST_EXEC (384-tok thinking cap) for this turn\n` +
-          `• /deep <prompt>      — Force DEEP_REASON (full thinking cap) for this turn\n` +
-          `• /status             — Exact model-tokenizer usage, plan, learned memory & loop guard status`,
+        `Silicon Harness v2.0 — Slash Command Palette (scope: ${scopeId}):\n` +
+          `• /plan <goal>           — Read-only blueprint (blocks mutating, network, sh_job kill, & secret paths)\n` +
+          `• /plan show | scope     — Show this chat's plan or list all chat scopes\n` +
+          `• /plan approve          — Unlock execution tools for this chat (alias: /approve)\n` +
+          `• /plan clear            — Clear this chat's plan\n` +
+          `• /learn                 — Extract Rules & Skills proposal (scoped to this chat)\n` +
+          `• /learn [--global] <r>  — Save a rule immediately (scoped by default, --global for all chats)\n` +
+          `• /learn save [--global] — Persist the pending proposal\n` +
+          `• /learn list            — List global + scoped rules & skills\n` +
+          `• /learn remove [--global] <N> | clear [--global]\n` +
+          `• /skill <name|list>     — Load full skill body on demand (also available via sh_skill tool)\n` +
+          `• /compact [--deep]      — Prune old tool bloat (or --deep native summary)\n` +
+          `• /rescue [--deep]       — Reset a 100%-stuck UI context ring in a fresh session\n` +
+          `• /fast | /deep <prompt> — Override thinking budget for this turn\n` +
+          `• /status                — Tokenizer count, scope, plan, memory & loop guard status`,
       );
       return;
     }
 
     if (cmd === "/approve" || (cmd === "/plan" && sub === "approve")) {
-      const approved = approveActivePlan();
+      const approved = await approveActivePlanAsync(scopeId);
       const block = ctl.createContentBlock({
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-plan" },
       });
       if (!approved) {
         block.appendText(
-          "No active draft plan found. Run `/plan <goal>` first to generate a read-only blueprint.",
+          `No active draft plan found in scope \`${scopeId}\`. Run \`/plan <goal>\` first.`,
         );
       } else {
         block.appendText(
-          `✅ Plan APPROVED — execution tools are now unlocked!\n` +
+          `✅ Plan APPROVED for scope \`${scopeId}\` — execution tools unlocked!\n` +
             `• Goal: ${approved.goal}\n` +
             `• File: ${approved.filePath}\n` +
-            `• Pinned in Frozen KV Prefix (survives /compact & /rescue automatically).\n` +
-            `Send your next message (e.g. "execute step 1") to begin.`,
+            `• Pinned in Frozen KV Prefix (survives /compact & /rescue).`,
         );
       }
       return;
     }
 
+    if (cmd === "/plan" && sub === "scope") {
+      const scopes = listScopedPlanIds();
+      const block = ctl.createContentBlock({
+        includeInContext: false,
+        style: { type: "customLabel", label: "silicon-plan" },
+      });
+      const listText =
+        scopes.length > 0
+          ? scopes
+              .map(
+                (s) =>
+                  `• ${s.scopeId}${s.scopeId === scopeId ? " (THIS CHAT)" : ""} [${s.status.toUpperCase()}] — ${s.goal}`,
+              )
+              .join("\n")
+          : "(no scoped plans on disk yet)";
+      block.appendText(`Active chat scope: \`${scopeId}\`\n\nSaved Scoped Plans:\n${listText}`);
+      return;
+    }
+
     if (cmd === "/plan" && sub === "show") {
-      const active = loadActivePlan();
+      const active = await loadActivePlanAsync(scopeId);
       const block = ctl.createContentBlock({
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-plan" },
       });
       if (!active) {
         block.appendText(
-          "No active pinned plan. Run `/plan <goal>` to create a read-only architectural plan.",
+          `No active pinned plan in scope \`${scopeId}\`. Run \`/plan <goal>\` to draft a read-only blueprint.`,
         );
       } else {
         const badge =
@@ -460,133 +568,148 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
             ? "APPROVED (Execution Unlocked)"
             : "DRAFT (Read-Only Mode — run /plan approve to unlock tools)";
         block.appendText(
-          `Pinned Plan [${badge}]\n` + `• File: ${active.filePath}\n\n` + `${active.markdown}`,
+          `Pinned Plan [${badge}] (scope: ${scopeId})\n` +
+            `• File: ${active.filePath}\n\n` +
+            `${active.markdown}`,
         );
       }
       return;
     }
 
     if (cmd === "/plan" && sub === "clear") {
-      const cleared = clearActivePlan();
+      const cleared = await clearActivePlanAsync(scopeId);
       const block = ctl.createContentBlock({
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-plan" },
       });
       block.appendText(
         cleared
-          ? "Cleared active pinned plan and returned to normal execution mode."
-          : "No active pinned plan to clear.",
+          ? `Cleared active pinned plan for scope \`${scopeId}\` and returned to normal mode.`
+          : `No active pinned plan in scope \`${scopeId}\` to clear.`,
       );
       return;
     }
 
     if (cmd === "/learn") {
-      const restText = lastText.replace(/^\/learn\b/i, "").trim();
+      const isGlobal = parts.includes("--global");
+      const filteredParts = parts.filter((p) => p !== "--global");
+      const cleanSub = (filteredParts[1] ?? "").toLowerCase();
+      const restText = filteredParts.slice(1).join(" ").trim();
 
-      if (sub === "list" || sub === "show") {
-        const rules = loadRules();
+      if (cleanSub === "list" || cleanSub === "show") {
+        const globalRules = loadRules(undefined, true);
+        const scopedRules = scopeId !== "default" ? loadRules(scopeId, false) : [];
         const skills = listLearnedSkills();
-        const pending = loadPendingProposal();
+        const pending = loadPendingProposal(scopeId);
         const block = ctl.createContentBlock({
           includeInContext: false,
           style: { type: "customLabel", label: "silicon-learn" },
         });
-        const rulesText =
-          rules.length > 0
-            ? rules.map((r, i) => `  ${i + 1}. ${r}`).join("\n")
-            : "  (none yet — run `/learn` or `/learn <rule>`)";
+        const scopedText =
+          scopedRules.length > 0
+            ? scopedRules.map((r, i) => `  ${i + 1}. ${r}`).join("\n")
+            : "  (none yet for this chat)";
+        const globalText =
+          globalRules.length > 0
+            ? globalRules.map((r, i) => `  ${i + 1}. ${r}`).join("\n")
+            : "  (none yet — use `/learn --global <rule>`)";
         const skillsText =
           skills.length > 0
             ? skills
-                .map((s) => `  • ${s.name}${s.description ? ` — ${s.description}` : ""} (${s.filePath})`)
+                .map((s) => `  • ${s.slug}${s.description ? ` — ${s.description}` : ""}`)
                 .join("\n")
             : "  (none yet)";
         const pendingNote = pending
-          ? `\n• Pending proposal waiting: ${pending.rules.length} rule(s), ${pending.skills.length} skill(s) — run \`/learn save\` to persist.`
+          ? `\n• Pending proposal (${scopeId}): ${pending.rules.length} rule(s), ${pending.skills.length} skill(s) — run \`/learn save\` (or \`/learn save --global\`).`
           : "";
         block.appendText(
-          `Silicon Learned Memory:\n` +
-            `• Rules (${rules.length}) [${getRulesFilePath()}]:\n${rulesText}\n` +
-            `• Skills (${skills.length}) [${getSkillsDirPath()}]:\n${skillsText}${pendingNote}\n` +
-            `• Commands: /learn, /learn <rule>, /learn save, /learn list, /learn remove <N>, /learn clear`,
+          `Silicon Learned Memory (scope: ${scopeId}):\n` +
+            `• Project/Chat Rules (${scopedRules.length}) [${getRulesFilePath(scopeId, false)}]:\n${scopedText}\n` +
+            `• Global Rules (${globalRules.length}) [${getRulesFilePath(undefined, true)}]:\n${globalText}\n` +
+            `• Skills (${skills.length}) [${getSkillsDirPath()}]:\n${skillsText}${pendingNote}`,
         );
         return;
       }
 
-      if (sub === "save" || sub === "approve") {
-        const pending = loadPendingProposal();
+      if (cleanSub === "save" || cleanSub === "approve") {
+        const pending = loadPendingProposal(scopeId);
         const block = ctl.createContentBlock({
           includeInContext: false,
           style: { type: "customLabel", label: "silicon-learn" },
         });
         if (!pending || (pending.rules.length === 0 && pending.skills.length === 0)) {
           block.appendText(
-            "No pending `/learn` proposal to save. Run `/learn` to extract lessons from this chat, or `/learn <rule>` to save a rule directly.",
+            `No pending \`/learn\` proposal in scope \`${scopeId}\`. Run \`/learn\` or \`/learn <rule>\`.`,
           );
           return;
         }
         let addedRules = 0;
+        let targetFile = getRulesFilePath(scopeId, isGlobal);
         for (const r of pending.rules) {
-          if (addRule(r).added) addedRules++;
+          const res = await addRuleAsync(r, scopeId, isGlobal);
+          targetFile = res.filePath;
+          if (res.added) addedRules++;
         }
-        const savedSkillPaths: string[] = [];
+        const savedSkills: string[] = [];
         for (const s of pending.skills) {
-          savedSkillPaths.push(saveLearnedSkill(s.name, s.description, s.body));
+          const saved = saveLearnedSkill(s.name, s.description, s.body);
+          savedSkills.push(
+            saved.backupPath ? `${saved.filePath} (backup: ${saved.backupPath})` : saved.filePath,
+          );
         }
-        clearPendingProposal();
+        clearPendingProposal(scopeId);
+        const scopeLabel = isGlobal ? "GLOBAL (all chats)" : `SCOPED (${scopeId})`;
         const skillLine =
-          savedSkillPaths.length > 0
-            ? `\n• Saved ${savedSkillPaths.length} skill(s): ${savedSkillPaths.join(", ")}`
-            : "";
+          savedSkills.length > 0 ? `\n• Saved ${savedSkills.length} skill(s): ${savedSkills.join(", ")}` : "";
         block.appendText(
-          `✅ Learned memory persisted!\n` +
-            `• Added ${addedRules} new rule(s) to ${getRulesFilePath()} (total: ${loadRules().length})${skillLine}\n` +
-            `• Permanent rules are now pinned in the Frozen KV Prefix across all chats, /compact, and /rescue.`,
+          `✅ Learned memory persisted [${scopeLabel}]!\n` +
+            `• Added ${addedRules} rule(s) to ${targetFile}${skillLine}`,
         );
         return;
       }
 
-      if (sub === "remove" || sub === "delete" || sub === "rm") {
-        const idx = Number.parseInt(parts[2] ?? "", 10);
+      if (cleanSub === "remove" || cleanSub === "delete" || cleanSub === "rm") {
+        const idx = Number.parseInt(filteredParts[2] ?? "", 10);
         const block = ctl.createContentBlock({
           includeInContext: false,
           style: { type: "customLabel", label: "silicon-learn" },
         });
         if (!Number.isFinite(idx) || idx < 1) {
-          block.appendText("Usage: `/learn remove <number>` (see numbers via `/learn list`).");
+          block.appendText("Usage: `/learn remove [--global] <number>` (see numbers via `/learn list`).");
           return;
         }
-        const res = removeRuleByIndex(idx);
+        const res = await removeRuleByIndexAsync(idx, scopeId, isGlobal);
         block.appendText(
           res.removed
-            ? `Removed rule #${idx}: "${res.removed}" (${res.remaining} rule(s) remaining).`
-            : `No rule found at #${idx} (currently ${res.remaining} rule(s)).`,
+            ? `Removed ${isGlobal ? "global" : "scoped"} rule #${idx}: "${res.removed}" (${res.remaining} remaining).`
+            : `No rule found at #${idx} (${res.remaining} total).`,
         );
         return;
       }
 
-      if (sub === "clear") {
-        const removedCount = clearAllRules();
-        clearPendingProposal();
+      if (cleanSub === "clear") {
+        const removedCount = await clearAllRulesAsync(scopeId, isGlobal);
+        clearPendingProposal(scopeId);
         const block = ctl.createContentBlock({
           includeInContext: false,
           style: { type: "customLabel", label: "silicon-learn" },
         });
         block.appendText(
-          `Cleared ${removedCount} learned rule(s) from ${getRulesFilePath()}. (Saved skill files in ${getSkillsDirPath()} were kept.)`,
+          `Cleared ${removedCount} ${isGlobal ? "global" : "scoped"} rule(s) from ${getRulesFilePath(scopeId, isGlobal)}.`,
         );
         return;
       }
 
       if (restText.length > 0) {
-        const res = addRule(restText);
+        const res = await addRuleAsync(restText, scopeId, isGlobal);
         const block = ctl.createContentBlock({
           includeInContext: false,
           style: { type: "customLabel", label: "silicon-learn" },
         });
+        const label = isGlobal ? "GLOBAL (all chats)" : `SCOPED (${scopeId})`;
         block.appendText(
           res.added
-            ? `✅ Rule learned & pinned (${res.total} total) in ${res.filePath}:\n• ${restText}\n(Active across all chats, /compact, and /rescue.)`
+            ? `✅ Rule learned [${label}] (${res.total} total) in ${res.filePath}:\n• ${restText}`
             : `Rule already exists in ${res.filePath} (${res.total} total).`,
         );
         return;
@@ -624,19 +747,17 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
       const pred = source.respond(learnChat, {
         maxTokens: 1000,
-        temperature: 0.2,
-        repeatPenalty: 1.12,
         contextOverflowPolicy: "truncateMiddle",
       });
       ctl.onAborted(() => void pred.cancel());
       const res = await pred;
       const rawOutput = (res.nonReasoningContent || res.content || "").trim();
       const proposal = parseLearnExtraction(rawOutput);
-      savePendingProposal(proposal);
+      savePendingProposal(proposal, scopeId);
 
       status.setState({
         status: "done",
-        text: `Proposed ${proposal.rules.length} rule(s) & ${proposal.skills.length} skill(s) — review & run /learn save`,
+        text: `Proposed ${proposal.rules.length} rule(s) & ${proposal.skills.length} skill(s) for scope ${scopeId}`,
       });
 
       const block = ctl.createContentBlock({
@@ -644,10 +765,10 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         style: { type: "customLabel", label: "silicon-learn" },
       });
       block.appendText(
-        `Learning Proposal (NOT saved yet — review first):\n\n` +
+        `Learning Proposal [scope: ${scopeId}] (NOT saved yet — review first):\n\n` +
           `${proposal.rawMarkdown || "(No reusable rules or skills detected in this chat.)"}\n\n` +
           `---\n` +
-          `Run \`/learn save\` to persist into ${getRulesFilePath()} (and ~/.silicon-harness/memory/skills/), or ignore to discard.`,
+          `Run \`/learn save\` (scoped to this chat) or \`/learn save --global\` (all chats), or ignore to discard.`,
       );
       return;
     }
@@ -658,10 +779,9 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     }
 
     if (cmd === "/status" || cmd === "/usage") {
-      const activePlan = loadActivePlan();
-      const learnedRulesCount = loadRules().length;
-      const learnedSkillsCount = listLearnedSkills().length;
-      const messagesWithPlan = injectPinnedPlan(injectLearnedMemory(priorMessages), activePlan);
+      const activePlan = await loadActivePlanAsync(scopeId);
+      const mem = injectLearnedMemory(priorMessages, scopeId);
+      const messagesWithPlan = injectPinnedPlan(mem.messages, activePlan);
       const resp = await compactMessages({
         messages: messagesWithPlan,
         context_length: contextLength,
@@ -681,32 +801,32 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const normPct = Math.round((normTok / contextLength) * 100);
       const engineLabel =
         resp.engine === "rust"
-          ? "Rust silicon-harness (native)"
-          : "TypeScript built-in (zero-dependency)";
+          ? "Pure Rust Tokio kqueue daemon (v2.0)"
+          : "TypeScript built-in fallback";
       const planLine = activePlan
         ? `${activePlan.status.toUpperCase()} (${activePlan.status === "draft" ? "Read-Only" : "Execution"}) — ${activePlan.filePath}`
         : "none";
       const loopCap = cfg.get("maxThinkingTokens");
+      const bridgeWarn = getRustBridgeWarning();
 
       const driftLine =
-        rawPct >= 80 && rawPct - normPct >= 10
-          ? `\n• ${buildRingDriftNote(rawPct, normPct)}`
-          : "";
+        rawPct >= 80 && rawPct - normPct >= 10 ? `\n• ${buildRingDriftNote(rawPct, normPct)}` : "";
+      const warnLine = bridgeWarn ? `\n• ⚠️ ${bridgeWarn}` : "";
 
       const block = ctl.createContentBlock({
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-harness" },
       });
       block.appendText(
-        `Silicon Harness Status:\n` +
+        `Silicon Harness v2.0 Status (scope: ${scopeId}):\n` +
           `• Model: ${modelId || "unknown"} (context: ${contextLength.toLocaleString()} tok)\n` +
           `• Engine: ${engineLabel}\n` +
-          `• Active Plan: ${planLine}\n` +
-          `• Learned Memory: ${learnedRulesCount} rule(s), ${learnedSkillsCount} skill(s) (${getRulesFilePath()})\n` +
+          `• Active Plan (scoped): ${planLine}\n` +
+          `• Learned Memory: ${mem.scopedCount} chat rule(s), ${mem.globalCount} global rule(s), ${mem.skillCount} skill(s)${mem.truncated ? " [TRUNCATED at 6K chars]" : ""}\n` +
           `• Loop Guard: ${loopCap > 0 ? `ON (cap ${loopCap.toLocaleString()} reasoning tok + phrase/dither/MCP timeout shield)` : "OFF (MCP timeout shield still ON)"}\n` +
           `• Visible transcript: ${formatTok(rawTok, exactRaw !== undefined)} tok (${rawPct}%)\n` +
-          `• Real prompt (sent to model): ${formatTok(normTok, isExact)} tok ${renderBar(normTok / contextLength)} ${normPct}%${isExact ? " (model tokenizer verified)" : ""}\n` +
-          `• Knobs: auto=${cfg.get("autoCompact")} | trigger=${cfg.get("triggerPercent")}% | keep_recent=${cfg.get("keepRecentTokens")} tok${driftLine}\n` +
+          `• Prompt sent to model (excl. tool schemas): ${formatTok(normTok, isExact)} tok ${renderBar(normTok / contextLength)} ${normPct}%${isExact ? " (tokenizer counted)" : ""}\n` +
+          `• Knobs: auto=${cfg.get("autoCompact")} | trigger=${cfg.get("triggerPercent")}% | keep_recent=${cfg.get("keepRecentTokens")} tok${driftLine}${warnLine}\n` +
           `• Type /help for all slash commands.`,
       );
       return;
@@ -715,8 +835,9 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     if (cmd === "/compact" || cmd === "/compress" || cmd === "/rescue") {
       const forceDeep = parts.includes("--deep");
       const isRescue = cmd === "/rescue";
-      const activePlan = loadActivePlan();
-      const baseWithPlan = injectPinnedPlan(injectLearnedMemory(priorMessages), activePlan);
+      const activePlan = await loadActivePlanAsync(scopeId);
+      const mem = injectLearnedMemory(priorMessages, scopeId);
+      const baseWithPlan = injectPinnedPlan(mem.messages, activePlan);
 
       const status = ctl.createStatus({
         status: "loading",
@@ -750,8 +871,6 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         );
         const pred = source.respond(sumChat, {
           maxTokens: 1200,
-          temperature: 0.15,
-          repeatPenalty: 1.12,
           contextOverflowPolicy: "truncateMiddle",
         });
         ctl.onAborted(() => void pred.cancel());
@@ -794,23 +913,23 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-harness" },
       });
-      const archiveLine =
-        resp.engine === "rust"
-          ? `\n• Verbatim history archived in ~/.harness-compact/lineage.sqlite`
-          : `\n• Engine: built-in TypeScript fallback (install Rust silicon-harness for SQLite FTS5 archive)`;
+      const droppedNote =
+        resp.report?.dropped_messages && resp.report.dropped_messages > 0
+          ? `\n• Emergency compaction omitted ${resp.report.dropped_messages} older middle message(s) while preserving original objective.`
+          : "";
       const planPreservedLine = activePlan
-        ? `\n• Pinned plan (${activePlan.status.toUpperCase()}) preserved in Frozen KV Prefix.`
+        ? `\n• Scoped plan (${activePlan.status.toUpperCase()}, ${scopeId}) preserved in Frozen KV Prefix.`
         : "";
       const rescueNote = resp.rescued_conversation_path
-        ? `\n• Fresh low-context LM Studio session created: ${resp.rescued_conversation_path}\n  (Switch to it in the left sidebar — your model, plugins, learned rules & pinned plan carry over!)`
+        ? `\n• Fresh low-context LM Studio session created: ${resp.rescued_conversation_path}\n  (Switch to it in the left sidebar — original goal & scope \`${scopeId}\` carry over!)`
         : rawPct >= 80 && rawPct - afterPct >= 10
           ? `\n• ${buildRingDriftNote(rawPct, afterPct)}`
           : "";
 
       block.appendText(
         `Silicon Harness Compact (${resp.report?.strategy ?? "hybrid_three_tier"}):\n` +
-          `• Tokens${isExact ? " (model tokenizer verified)" : ""}: ${formatTok(tokBefore, isExact)} → ${formatTok(tokAfter, isExact)} tok ${renderBar(tokAfter / contextLength)} ${afterPct}% (saved ${savedTok.toLocaleString()} tok, ${Math.round(resp.report?.latency_ms ?? 0)}ms, llm_calls=${resp.report?.llm_calls ?? 0})` +
-          archiveLine +
+          `• Tokens${isExact ? " (tokenizer counted, excl. tool schemas)" : ""}: ${formatTok(tokBefore, isExact)} → ${formatTok(tokAfter, isExact)} tok ${renderBar(tokAfter / contextLength)} ${afterPct}% (saved ${savedTok.toLocaleString()} tok, ${Math.round(resp.report?.latency_ms ?? 0)}ms, llm_calls=${resp.report?.llm_calls ?? 0})` +
+          droppedNote +
           planPreservedLine +
           rescueNote,
       );
@@ -831,7 +950,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   }
 
   try {
-    const activePlan = loadActivePlan();
+    const activePlan = await loadActivePlanAsync(scopeId);
     const isReadOnlyPlanMode = isPlanCreationTurn || activePlan?.status === "draft";
 
     const mcpTools = toolSession?.tools ?? [];
@@ -852,12 +971,11 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       ctl.createStatus({
         status: "done",
         text: isPlanCreationTurn
-          ? `🔒 PLAN MODE (Read-Only): ${effectiveTools.length} read-only tools enabled · ${blockedToolNames.length} mutating tools blocked${blockedPreview}`
-          : `🔒 PLAN MODE (Draft · Read-Only): ${effectiveTools.length} read-only tools · ${blockedToolNames.length} mutating blocked (run /plan approve to unlock)`,
+          ? `🔒 PLAN MODE [${scopeId}] (Read-Only + Arg Guard): ${effectiveTools.length} local read-only tools · ${blockedToolNames.length} blocked${blockedPreview}`
+          : `🔒 PLAN MODE [${scopeId}] (Draft · Read-Only + Arg Guard): ${effectiveTools.length} tools · ${blockedToolNames.length} blocked (run /plan approve to unlock)`,
       });
     }
 
-    // Track active tool-call blocks by callId so we can populate their blue UI Result card cleanly
     const toolBlocks = new Map<
       number,
       { block: ReturnType<typeof ctl.createContentBlock>; reqId?: string }
@@ -870,15 +988,12 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       toolBlocks.set(callId, { block, reqId });
     };
 
-    // Adaptive 2-Phase Router: FAST_EXEC (384 thinking cap) vs DEEP_REASON (full cap)
-    // Respects user preset sampling (`temperature` / `repeatPenalty`) and supports /fast & /deep overrides.
     const phase = selectAdaptivePhase(effectiveUserText, cfg.get("maxThinkingTokens"), {
       isPlanTurn: isPlanCreationTurn,
       hasActiveApprovedPlan: activePlan?.status === "approved",
       forcePhase: forcedPhase,
     });
 
-    // Live Under-the-Hood Telemetry HUD (shows phase, round, tok/s, thinking progress, and tool timer)
     let hudStatus: ReturnType<typeof ctl.createStatus> | undefined;
     const setHudText = (status: "loading" | "done" | "error", text: string) => {
       try {
@@ -888,11 +1003,10 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           hudStatus.setState({ status, text });
         }
       } catch {
-        // Ignore if controller closed
+        // Ignore
       }
     };
 
-    // Wrap every tool with Identical Tool-Call Loop Guard + Live Tool Timer + Device-Reconnect Pause + MCP Shield + Pretty Result Card
     const toolPluginMap = buildToolPluginMap(effectiveTools);
     const resilientTools = wrapToolsForResilience(effectiveTools, ctl, {
       maxIdenticalCalls: 3,
@@ -909,21 +1023,44 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       },
     });
 
-    // Prefix-Stability Ordering: Learned Permanent Rules → Pinned Plan → Conversation History
+    // Prefix-Stability Ordering: Global Rules -> Scoped Project/Chat Rules -> Pinned Plan -> History
+    const memResult = injectLearnedMemory(
+      isPlanCreationTurn ? wireMessages.slice(0, -1) : wireMessages,
+      scopeId,
+    );
+    if (memResult.truncated) {
+      ctl.createStatus({
+        status: "error",
+        text: "⚠️ Learned rules exceeded 6,000-char KV budget — trailing rules omitted. Run /learn list and /learn remove <N>.",
+      });
+    }
+    const bridgeWarn = getRustBridgeWarning();
+    if (bridgeWarn) {
+      ctl.createStatus({ status: "error", text: `⚠️ ${bridgeWarn}` });
+    }
+
     let preparedWire: WireMessage[];
     if (isPlanCreationTurn) {
-      const priorOnly = injectLearnedMemory(wireMessages.slice(0, -1));
       const allowedNames = resilientTools.map((t) => t.name).filter(Boolean);
       preparedWire = [
-        ...priorOnly,
+        ...memResult.messages,
         {
           role: "user",
           content: buildPlanGenerationInstruction(planGoal, allowedNames),
         },
       ];
     } else {
-      preparedWire = injectPinnedPlan(injectLearnedMemory(wireMessages), activePlan);
-      if (phase.tailDirective && preparedWire.length > 0) {
+      preparedWire = injectPinnedPlan(memResult.messages, activePlan);
+      if (loadedSkillBody && preparedWire.length > 0) {
+        const lastIdx = preparedWire.length - 1;
+        preparedWire = [
+          ...preparedWire.slice(0, lastIdx),
+          {
+            role: "user",
+            content: `[LOADED SKILL: ${loadedSkillBody.slug}]\n${loadedSkillBody.body}\n\n${effectiveUserText}`,
+          },
+        ];
+      } else if (phase.tailDirective && preparedWire.length > 0) {
         const lastIdx = preparedWire.length - 1;
         if (preparedWire[lastIdx].role === "user") {
           preparedWire = [
@@ -948,6 +1085,13 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     });
 
     if (ctl.abortSignal.aborted) return;
+
+    if (compactResp.report?.dropped_messages && compactResp.report.dropped_messages > 0) {
+      ctl.createStatus({
+        status: "done",
+        text: `⚠️ Emergency compaction omitted ${compactResp.report.dropped_messages} older middle message(s) (original objective preserved).`,
+      });
+    }
 
     const view = buildChatFromWire(compactResp.messages);
 
@@ -983,8 +1127,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const etaStr = p > 0.03 ? ` · ETA ~${formatEta((elapsedSec / p) * (1 - p))}` : "";
       const tel = readLiveSlotTelemetry(logStartOffset);
       if (tel.kvKeepPct !== undefined) lastKvKeepPct = tel.kvKeepPct;
-      const kvStr = lastKvKeepPct !== undefined ? ` · KV reuse ${lastKvKeepPct}%` : "";
-      const speedStr = tel.tokPerSec !== undefined ? ` · ${tel.tokPerSec} tok/s` : "";
+      const kvStr = lastKvKeepPct !== undefined ? ` · KV ~${lastKvKeepPct}%` : "";
+      const speedStr = tel.tokPerSec !== undefined ? ` · ~${tel.tokPerSec} tok/s` : "";
       try {
         prefillStatus.setState({
           status: "loading",
@@ -1004,7 +1148,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
       const tel = readLiveSlotTelemetry(logStartOffset);
       if (tel.kvKeepPct !== undefined) lastKvKeepPct = tel.kvKeepPct;
-      const kvStr = lastKvKeepPct !== undefined ? ` · KV reuse ${lastKvKeepPct}%` : "";
+      const kvStr = lastKvKeepPct !== undefined ? ` · KV ~${lastKvKeepPct}%` : "";
 
       const ttftSec =
         verifiedStats?.timeToFirstTokenSec ?? Math.max(0.1, (Date.now() - prefillStartMs) / 1000);
@@ -1014,9 +1158,9 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         savedTok >= 250 ? ` (saved ${savedTok.toLocaleString()} tok vs transcript)` : "";
       const verifiedStr =
         enginePromptTok !== undefined
-          ? ` · llama.cpp verified: ${enginePromptTok.toLocaleString()} tok`
+          ? ` · engine prompt: ${enginePromptTok.toLocaleString()} tok`
           : hasExactTok
-            ? " · tokenizer verified"
+            ? " · tokenizer counted"
             : "";
       const planBadge = activePlan
         ? activePlan.status === "approved"
@@ -1100,17 +1244,22 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       setHudText("loading", `${modeTag} · Round ${currentRound} · ${detail} · ${tps} tok/s`);
     };
 
-    const maybePersistPlan = () => {
+    const maybePersistPlan = async () => {
       if (ctl.abortSignal.aborted) return;
       const trimmed = generatedOutput.trim();
       if (!trimmed) return;
 
       if (isPlanCreationTurn) {
-        const saved = saveActivePlan(planGoal || "Conversation Plan", trimmed, "draft");
+        const saved = await saveActivePlanAsync(
+          planGoal || "Conversation Plan",
+          trimmed,
+          "draft",
+          scopeId,
+        );
         try {
           ctl.createStatus({
             status: "done",
-            text: `📋 Plan saved (${saved.filePath}) & pinned to Frozen KV Prefix (survives /compact & /rescue). Refine in chat or type /plan approve to unlock execution.`,
+            text: `📋 Plan saved for scope ${scopeId} (${saved.filePath}). Refine in chat or type /plan approve to unlock execution.`,
           });
         } catch {
           // Ignore
@@ -1119,7 +1268,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         activePlan?.status === "draft" &&
         (trimmed.includes("## Ordered Execution Steps") || trimmed.includes("## Goal"))
       ) {
-        const updated = saveActivePlan(activePlan.goal, trimmed, "draft");
+        const updated = await saveActivePlanAsync(activePlan.goal, trimmed, "draft", scopeId);
         try {
           ctl.createStatus({
             status: "done",
@@ -1142,7 +1291,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         },
       });
       markPrefillDone();
-      maybePersistPlan();
+      await maybePersistPlan();
       maybeShowRingDriftNote();
       return;
     }
@@ -1203,11 +1352,14 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
       if (watchdog.trip && !ctl.abortSignal.aborted) {
         markPrefillDone();
-        const recovered = await runThinkingLoopRecovery(source, compactResp.messages, watchdog, ctl);
+        const recovered = await runThinkingLoopRecovery(source, compactResp.messages, watchdog, ctl, {
+          tools: [],
+          isReadOnlyPlanMode,
+        });
         if (recovered) generatedOutput = recovered;
       }
 
-      maybePersistPlan();
+      await maybePersistPlan();
       maybeShowRingDriftNote();
       return;
     }
@@ -1221,6 +1373,24 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         signal: loopAbort.signal,
         allowParallelToolExecution: true,
         contextOverflowPolicy: "stopAtLimit",
+        guardToolCall: isReadOnlyPlanMode
+          ? (_roundIndex, _callId, controller) => {
+              const req = controller.toolCallRequest;
+              const verdict = evaluatePlanToolCallGuard(
+                req.name,
+                req.arguments as Record<string, unknown> | undefined,
+              );
+              if (verdict.allowed) {
+                controller.allow();
+              } else {
+                ctl.createStatus({
+                  status: "error",
+                  text: `🔒 ${verdict.reason}`,
+                });
+                controller.deny(verdict.reason ?? "Blocked in read-only /plan mode.");
+              }
+            }
+          : undefined,
         onPromptProcessingProgress: (roundIndex, progress) => {
           if (roundIndex === 0) {
             updatePrefillProgress(progress);
@@ -1313,19 +1483,16 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
     if (watchdog.trip && !ctl.abortSignal.aborted) {
       markPrefillDone();
-      const recovered = await runThinkingLoopRecovery(
-        source,
-        compactResp.messages,
-        watchdog,
-        ctl,
-        resilientTools,
+      const recovered = await runThinkingLoopRecovery(source, compactResp.messages, watchdog, ctl, {
+        tools: resilientTools,
+        isReadOnlyPlanMode,
         recordToolBlock,
-      );
+      });
       if (recovered) generatedOutput = recovered;
     }
 
     markPrefillDone();
-    maybePersistPlan();
+    await maybePersistPlan();
     maybeShowRingDriftNote();
   } finally {
     try {

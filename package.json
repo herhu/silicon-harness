@@ -1,13 +1,15 @@
 {
   "name": "lms-plugin-silicon-harness",
-  "version": "1.5.0",
-  "description": "LM Studio local agent harness: read-only /plan, persistent /learn memory, /compact & /rescue, thinking-loop breaker, MCP timeout recovery, and native Rust workspace tools.",
+  "version": "2.0.0",
+  "description": "v2.0.0: Argument-aware read-only /plan, chat-scoped /learn & progressive sh_skill loading, objective-preserving /compact & /rescue, thinking-loop breaker, and SHA-256-verified Tokio kqueue Rust daemon.",
   "main": "index.js",
   "scripts": {
     "dev": "lms dev",
     "push": "lms push --write-revision",
     "typecheck": "tsc --noEmit",
-    "test": "tsc -p tsconfig.test.json && node --test dist-test/tests/harness.test.js && rm -rf dist-test"
+    "verify-versions": "node scripts/verify_versions.mjs",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/tests/harness.test.js && rm -rf dist-test",
+    "bench": "tsc -p tsconfig.test.json && node dist-test/benchmarks/run_benchmarks.js && rm -rf dist-test"
   },
   "license": "MIT",
   "dependencies": {

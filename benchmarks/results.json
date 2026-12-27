@@ -1,0 +1,41 @@
+{
+  "generatedAt": "2026-12-27T14:02:29.657Z",
+  "environment": {
+    "node": "v26.11.1",
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpus": 10
+  },
+  "planSecurityGate": {
+    "adversarialBlocked": "20/20",
+    "blockRatePct": 100,
+    "safeAllowed": "6/6",
+    "staticAllowedCount": 13
+  },
+  "thinkingLoopDetector": {
+    "traces": 12,
+    "tp": 6,
+    "fp": 0,
+    "fn": 0,
+    "tn": 6,
+    "precisionPct": 100,
+    "recallPct": 100
+  },
+  "compaction": {
+    "tokensBefore": 76888,
+    "tokensAfter": 10777,
+    "savingsPct": 86,
+    "latencyMs": 1,
+    "objectiveRetained": true,
+    "droppedMessages": 0
+  },
+  "rustDaemon": {
+    "available": true,
+    "samples": 100,
+    "p50_ms": 4.414,
+    "p95_ms": 4.946,
+    "p99_ms": 5.736,
+    "parallel_5x200ms_wall_ms": 240.3,
+    "speedup_vs_sequential": 4.16
+  }
+}

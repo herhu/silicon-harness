@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { type Tool, tool } from "@lmstudio/sdk";
 import { z } from "zod";
+import { listLearnedSkills, readLearnedSkillAsync } from "./learn";
 import { callRustDaemon, hasRustEngine } from "./rustBridge";
 
 async function requireRustOrFallback<T>(
@@ -213,5 +214,24 @@ export function buildNativeWorkspaceTools(): Tool[] {
     },
   });
 
-  return [shExec, shJob, shRead, shGrep, shEdit, shFs];
+  const shSkill = tool({
+    name: "sh_skill",
+    description:
+      "List available learned skills or load the full Markdown procedure body of a learned skill on demand (read-only safe, permitted in /plan mode).",
+    parameters: {
+      action: z.enum(["list", "read"]).describe("List all learned skills or read a skill body"),
+      name: z.string().optional().describe("Skill name/slug to load (required when action='read')"),
+    },
+    implementation: async ({ action, name }) => {
+      if (action === "list") {
+        return { skills: listLearnedSkills() };
+      }
+      if (!name?.trim()) {
+        return { ok: false, error: "Skill 'name' is required when action='read'." };
+      }
+      return readLearnedSkillAsync(name.trim());
+    },
+  });
+
+  return [shExec, shJob, shRead, shGrep, shEdit, shFs, shSkill];
 }

@@ -1,25 +1,95 @@
 import { type ChildProcessWithoutNullStreams, execFileSync, spawn } from "node:child_process";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { getStateRoot } from "./scope";
 
-export const RUST_BIN =
-  process.env.SILICON_HARNESS_BIN ??
-  path.join(
-    os.homedir(),
-    "projects",
-    "harness-compact",
-    "target",
-    "release",
-    "silicon-harness",
+export const EXPECTED_DAEMON_PROTOCOL = 2;
+export const EXPECTED_HARNESS_VERSION = "2.0.0";
+
+export function resolveRustBinPath(): string {
+  return (
+    process.env.SILICON_HARNESS_BIN?.trim() ||
+    path.join(
+      os.homedir(),
+      "projects",
+      "harness-compact",
+      "target",
+      "release",
+      "silicon-harness",
+    )
   );
+}
 
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 const EXEC_RPC_TIMEOUT_MS = 50_000;
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 
+export interface BinaryVerificationResult {
+  ok: boolean;
+  binPath: string;
+  sha256?: string;
+  reason?: string;
+}
+
+/**
+ * Verifies the optional Rust engine binary before spawning:
+ * 1. Exists and is a regular executable file.
+ * 2. Not world-writable (`(mode & 0o002) === 0`).
+ * 3. If `SILICON_HARNESS_SHA256` or `<stateRoot>/trusted-binary.sha256` is configured,
+ *    verifies exact SHA-256 digest match (fails closed on mismatch!).
+ */
+export function verifyRustBinarySecurity(binPath = resolveRustBinPath()): BinaryVerificationResult {
+  if (!fs.existsSync(binPath)) {
+    return { ok: false, binPath, reason: "binary_not_found" };
+  }
+  try {
+    const stat = fs.statSync(binPath);
+    if (!stat.isFile()) {
+      return { ok: false, binPath, reason: "not_a_regular_file" };
+    }
+    if ((stat.mode & 0o002) !== 0) {
+      return { ok: false, binPath, reason: "refused_world_writable_binary" };
+    }
+
+    let expectedHash = process.env.SILICON_HARNESS_SHA256?.trim().toLowerCase();
+    if (!expectedHash) {
+      const lockFile = path.join(getStateRoot(), "trusted-binary.sha256");
+      if (fs.existsSync(lockFile)) {
+        expectedHash = fs.readFileSync(lockFile, "utf8").trim().split(/\s+/)[0]?.toLowerCase();
+      }
+    }
+
+    if (expectedHash) {
+      const actualHash = crypto
+        .createHash("sha256")
+        .update(fs.readFileSync(binPath))
+        .digest("hex")
+        .toLowerCase();
+      if (actualHash !== expectedHash) {
+        return {
+          ok: false,
+          binPath,
+          sha256: actualHash,
+          reason: `sha256_mismatch (expected ${expectedHash.slice(0, 12)}…, got ${actualHash.slice(0, 12)}…)`,
+        };
+      }
+      return { ok: true, binPath, sha256: actualHash };
+    }
+
+    return { ok: true, binPath };
+  } catch (err) {
+    return {
+      ok: false,
+      binPath,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export function hasRustEngine(): boolean {
-  return fs.existsSync(RUST_BIN);
+  return verifyRustBinarySecurity().ok;
 }
 
 interface PendingDaemonCall {
@@ -30,25 +100,48 @@ interface PendingDaemonCall {
 
 /**
  * Persistent singleton client for `silicon-harness --daemon` (Tokio multi-threaded `kqueue` event loop).
- * - Eliminates per-call OS process spawns (~0.2-0.5ms warm round-trip vs ~11ms spawn).
- * - Multiplexes concurrent async requests over a single NDJSON pipe with zero event-loop blocking.
- * - Auto-restarts cleanly if the daemon ever exits.
+ * Performs binary security check + one-time `ping` protocol v2 handshake on boot.
  */
 class RustDaemonClient {
   private proc: ChildProcessWithoutNullStreams | null = null;
+  private procBinPath = "";
   private lineBuf = "";
   private nextId = 1;
   private pending = new Map<string, PendingDaemonCall>();
+  private handshakePromise: Promise<boolean> | null = null;
+  private protocolVerified = false;
+  private lastWarning: string | null = null;
+
+  get warning(): string | null {
+    return this.lastWarning;
+  }
 
   private ensureStarted(): ChildProcessWithoutNullStreams | null {
-    if (!hasRustEngine()) return null;
-    if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
+    const check = verifyRustBinarySecurity();
+    if (!check.ok) {
+      if (check.reason && check.reason !== "binary_not_found") {
+        this.lastWarning = `Rust engine rejected (${check.reason}); using TypeScript fallback.`;
+      }
+      return null;
+    }
+    this.lastWarning = null;
+
+    if (
+      this.proc &&
+      !this.proc.killed &&
+      this.proc.exitCode === null &&
+      this.procBinPath === check.binPath
+    ) {
       return this.proc;
     }
 
-    const child = spawn(RUST_BIN, ["--daemon"], {
+    if (this.proc) {
+      this.shutdown();
+    }
+
+    const child = spawn(check.binPath, ["--daemon"], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: process.env,
+      env: { ...process.env, SILICON_HARNESS_HOME: getStateRoot() },
     });
     child.unref();
 
@@ -77,13 +170,19 @@ class RustDaemonClient {
       }
       if (this.proc === child) {
         this.proc = null;
+        this.procBinPath = "";
         this.lineBuf = "";
+        this.protocolVerified = false;
+        this.handshakePromise = null;
       }
     };
 
     child.on("error", (err) => failAll(`daemon error: ${err.message}`));
     child.on("close", (code) => failAll(`daemon exited (${code ?? "signal"})`));
     this.proc = child;
+    this.procBinPath = check.binPath;
+    this.protocolVerified = false;
+    this.handshakePromise = null;
     return child;
   }
 
@@ -110,22 +209,17 @@ class RustDaemonClient {
     }
   }
 
-  async call<T = Record<string, unknown>>(
+  private rawCall<T>(
+    child: ChildProcessWithoutNullStreams,
     payload: Record<string, unknown>,
-    timeoutMs?: number,
+    timeoutMs: number,
   ): Promise<T | null> {
-    const child = this.ensureStarted();
-    if (!child) return null;
-
-    const effectiveTimeout =
-      timeoutMs ?? (payload.op === "tool_exec" ? EXEC_RPC_TIMEOUT_MS : DEFAULT_RPC_TIMEOUT_MS);
     const id = String(this.nextId++);
-
-    return await new Promise<T | null>((resolve) => {
+    return new Promise<T | null>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         resolve(null);
-      }, effectiveTimeout);
+      }, timeoutMs);
 
       this.pending.set(id, {
         resolve: (val) => resolve(val as T),
@@ -143,6 +237,44 @@ class RustDaemonClient {
     });
   }
 
+  private async ensureHandshake(child: ChildProcessWithoutNullStreams): Promise<boolean> {
+    if (this.protocolVerified) return true;
+    if (!this.handshakePromise) {
+      this.handshakePromise = (async () => {
+        const res = await this.rawCall<{ version?: string; protocol?: number }>(
+          child,
+          { op: "ping" },
+          5_000,
+        );
+        if (res && res.protocol === EXPECTED_DAEMON_PROTOCOL) {
+          this.protocolVerified = true;
+          return true;
+        }
+        this.lastWarning = `Rust daemon protocol mismatch (expected v${EXPECTED_DAEMON_PROTOCOL}, got ${res?.protocol ?? "none"}); falling back to TS.`;
+        this.shutdown();
+        return false;
+      })();
+    }
+    return this.handshakePromise;
+  }
+
+  async call<T = Record<string, unknown>>(
+    payload: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<T | null> {
+    const child = this.ensureStarted();
+    if (!child) return null;
+
+    if (payload.op !== "ping") {
+      const ok = await this.ensureHandshake(child);
+      if (!ok) return null;
+    }
+
+    const effectiveTimeout =
+      timeoutMs ?? (payload.op === "tool_exec" ? EXEC_RPC_TIMEOUT_MS : DEFAULT_RPC_TIMEOUT_MS);
+    return this.rawCall<T>(child, payload, effectiveTimeout);
+  }
+
   shutdown(): void {
     if (this.proc) {
       try {
@@ -152,16 +284,15 @@ class RustDaemonClient {
         // Ignore
       }
       this.proc = null;
+      this.procBinPath = "";
+      this.protocolVerified = false;
+      this.handshakePromise = null;
     }
   }
 }
 
 const daemonSingleton = new RustDaemonClient();
 
-/**
- * Async, non-blocking multiplexed RPC to the persistent Rust Tokio `kqueue` daemon.
- * Returns `null` if the Rust binary is missing or times out.
- */
 export async function callRustDaemon<T = Record<string, unknown>>(
   payload: Record<string, unknown>,
   timeoutMs?: number,
@@ -169,25 +300,27 @@ export async function callRustDaemon<T = Record<string, unknown>>(
   return daemonSingleton.call<T>(payload, timeoutMs);
 }
 
+export function getRustBridgeWarning(): string | null {
+  return daemonSingleton.warning;
+}
+
 export function shutdownRustDaemon(): void {
   daemonSingleton.shutdown();
 }
 
-/**
- * Synchronous bounded RPC fallback for synchronous callers (`plan_load`, `learn_list`, etc.).
- */
 export function callRustRpcSync<T = Record<string, unknown>>(
   payload: Record<string, unknown>,
   timeoutMs?: number,
 ): T | null {
-  if (!hasRustEngine()) return null;
+  const check = verifyRustBinarySecurity();
+  if (!check.ok) return null;
   const effectiveTimeout =
     timeoutMs ?? (payload.op === "tool_exec" ? EXEC_RPC_TIMEOUT_MS : DEFAULT_RPC_TIMEOUT_MS);
   try {
-    const out = execFileSync(RUST_BIN, ["--harness-rpc"], {
+    const out = execFileSync(check.binPath, ["--harness-rpc"], {
       input: JSON.stringify(payload),
       encoding: "utf8",
-      env: process.env,
+      env: { ...process.env, SILICON_HARNESS_HOME: getStateRoot() },
       timeout: effectiveTimeout,
       maxBuffer: MAX_OUTPUT_BYTES,
     });
@@ -201,10 +334,14 @@ export function callRustCompactAsync<T>(
   payload: Record<string, unknown>,
   timeoutMs = 30_000,
 ): Promise<T> {
+  const check = verifyRustBinarySecurity();
+  if (!check.ok) {
+    return Promise.reject(new Error(`Rust binary check failed: ${check.reason ?? "unavailable"}`));
+  }
   return new Promise((resolve, reject) => {
-    const child = spawn(RUST_BIN, ["--compact-stdin"], {
+    const child = spawn(check.binPath, ["--compact-stdin"], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: process.env,
+      env: { ...process.env, SILICON_HARNESS_HOME: getStateRoot() },
     });
     let stdout = "";
     let stderr = "";
@@ -256,12 +393,21 @@ export function callRustCompactAsync<T>(
 }
 
 /**
- * Atomic write helper: writes to a temporary sibling file and renames over targetPath.
+ * Crash-safe atomic write with `fsyncSync` + rename so concurrent chats never see partial files.
  */
 export function writeFileAtomic(targetPath: string, content: string): void {
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(dir, `.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`);
-  fs.writeFileSync(tmpPath, content, "utf8");
+  const tmpPath = path.join(
+    dir,
+    `.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+  );
+  const fd = fs.openSync(tmpPath, "w");
+  try {
+    fs.writeFileSync(fd, content, "utf8");
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
   fs.renameSync(tmpPath, targetPath);
 }

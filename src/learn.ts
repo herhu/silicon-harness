@@ -1,9 +1,8 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import type { WireMessage } from "./fallback";
-
-import { callRustRpcSync, writeFileAtomic } from "./rustBridge";
+import { callRustDaemon, writeFileAtomic } from "./rustBridge";
+import { getStateRoot, sanitizeScopeId } from "./scope";
 
 export interface LearnedSkillSummary {
   slug: string;
@@ -23,17 +22,37 @@ export interface PendingLearnProposal {
   rawMarkdown: string;
 }
 
-const MEMORY_DIR = path.join(os.homedir(), ".silicon-harness", "memory");
-const RULES_FILE = path.join(MEMORY_DIR, "rules.md");
-const SKILLS_DIR = path.join(MEMORY_DIR, "skills");
-const PENDING_FILE = path.join(MEMORY_DIR, "pending-learn.json");
+export interface MemoryInjectionResult {
+  messages: WireMessage[];
+  truncated: boolean;
+  globalCount: number;
+  scopedCount: number;
+  skillCount: number;
+}
 
-const PINNED_RULES_HEADER = "[LEARNED PERMANENT RULES — ALWAYS FOLLOW]";
+const PINNED_GLOBAL_RULES_HEADER = "[LEARNED GLOBAL RULES — ALWAYS FOLLOW]";
+const PINNED_SCOPED_RULES_HEADER = "[LEARNED PROJECT/CHAT RULES — ALWAYS FOLLOW]";
 const MAX_INJECTED_RULES_CHARS = 6000;
 
-function ensureMemoryDirs(): void {
-  fs.mkdirSync(MEMORY_DIR, { recursive: true });
-  fs.mkdirSync(SKILLS_DIR, { recursive: true });
+function getMemoryDir(): string {
+  return path.join(getStateRoot(), "memory");
+}
+
+export function getSkillsDirPath(): string {
+  return path.join(getMemoryDir(), "skills");
+}
+
+export function getRulesFilePath(scopeId?: string, global = false): string {
+  if (global) return path.join(getMemoryDir(), "rules.md");
+  const sid = sanitizeScopeId(scopeId);
+  if (sid === "default") return path.join(getMemoryDir(), "rules.md");
+  return path.join(getStateRoot(), "scopes", sid, "rules.md");
+}
+
+function getPendingFilePath(scopeId?: string): string {
+  const sid = sanitizeScopeId(scopeId);
+  if (sid === "default") return path.join(getMemoryDir(), "pending-learn.json");
+  return path.join(getStateRoot(), "scopes", sid, "pending-learn.json");
 }
 
 function slugify(text: string): string {
@@ -45,21 +64,17 @@ function slugify(text: string): string {
   return s || "skill";
 }
 
-export function getRulesFilePath(): string {
-  return RULES_FILE;
+function isConfinedToDir(targetPath: string, baseDir: string): boolean {
+  const resolvedBase = path.resolve(baseDir) + path.sep;
+  const resolvedTarget = path.resolve(targetPath);
+  return resolvedTarget.startsWith(resolvedBase);
 }
 
-export function getSkillsDirPath(): string {
-  return SKILLS_DIR;
-}
-
-export function loadRules(): string[] {
-  const rustRes = callRustRpcSync<{ rules: string[] }>({ op: "learn_list" });
-  if (rustRes && Array.isArray(rustRes.rules)) return rustRes.rules;
-
+export function loadRules(scopeId?: string, global = false): string[] {
+  const rulesFile = getRulesFilePath(scopeId, global);
   try {
-    if (!fs.existsSync(RULES_FILE)) return [];
-    const raw = fs.readFileSync(RULES_FILE, "utf8");
+    if (!fs.existsSync(rulesFile)) return [];
+    const raw = fs.readFileSync(rulesFile, "utf8");
     return raw
       .split(/\r?\n/)
       .map((l) => l.trim())
@@ -71,8 +86,37 @@ export function loadRules(): string[] {
   }
 }
 
-export function saveRules(rules: string[]): void {
-  ensureMemoryDirs();
+/**
+ * Preserves manual comments/notes (all non-`- ` lines) in `rules.md` while atomically updating rules.
+ */
+export function saveRules(rules: string[], scopeId?: string, global = false): void {
+  const rulesFile = getRulesFilePath(scopeId, global);
+  fs.mkdirSync(path.dirname(rulesFile), { recursive: true });
+
+  const headerLines: string[] = [];
+  if (fs.existsSync(rulesFile)) {
+    try {
+      const existing = fs.readFileSync(rulesFile, "utf8");
+      for (const line of existing.split(/\r?\n/)) {
+        if (!line.trimStart().startsWith("- ")) {
+          headerLines.push(line);
+        }
+      }
+    } catch {
+      // Ignore
+    }
+  }
+  while (headerLines.length > 0 && headerLines[headerLines.length - 1].trim() === "") {
+    headerLines.pop();
+  }
+  if (headerLines.length === 0) {
+    headerLines.push(
+      global
+        ? "# Silicon Harness — Global Learned Rules"
+        : "# Silicon Harness — Scoped Project/Chat Rules",
+    );
+  }
+
   const deduped: string[] = [];
   const seen = new Set<string>();
   for (const r of rules) {
@@ -84,83 +128,129 @@ export function saveRules(rules: string[]): void {
       deduped.push(clean);
     }
   }
+
   const content =
-    `# Silicon Harness — Learned Rules\n\n` +
+    headerLines.join("\n") +
+    "\n\n" +
     deduped.map((r) => `- ${r}`).join("\n") +
     (deduped.length > 0 ? "\n" : "");
-  writeFileAtomic(RULES_FILE, content);
+  writeFileAtomic(rulesFile, content);
 }
 
-export function addRule(ruleText: string): { added: boolean; total: number; filePath: string } {
-  const rustRes = callRustRpcSync<{ added: boolean; total: number; filePath: string }>({
-    op: "learn_add_rule",
-    rule: ruleText,
-  });
-  if (rustRes && typeof rustRes.total === "number") return rustRes;
-
+export function addRule(
+  ruleText: string,
+  scopeId?: string,
+  global = false,
+): { added: boolean; total: number; filePath: string } {
   const clean = ruleText.replace(/\s+/g, " ").trim();
-  const current = loadRules();
+  const current = loadRules(scopeId, global);
+  const filePath = getRulesFilePath(scopeId, global);
   const exists = current.some((r) => r.toLowerCase() === clean.toLowerCase());
   if (!exists && clean) {
     current.push(clean);
-    saveRules(current);
+    saveRules(current, scopeId, global);
   }
-  return { added: !exists && Boolean(clean), total: current.length, filePath: RULES_FILE };
+  return { added: !exists && Boolean(clean), total: current.length, filePath };
 }
 
-export function removeRuleByIndex(oneBasedIdx: number): { removed?: string; remaining: number } {
-  const rustRes = callRustRpcSync<{ removed?: string | null; remaining: number }>({
-    op: "learn_remove_rule",
-    index: oneBasedIdx,
+export async function addRuleAsync(
+  ruleText: string,
+  scopeId?: string,
+  global = false,
+): Promise<{ added: boolean; total: number; filePath: string }> {
+  const rustRes = await callRustDaemon<{ added: boolean; total: number; filePath: string }>({
+    op: "learn_add_rule",
+    rule: ruleText,
+    scope_id: sanitizeScopeId(scopeId),
+    global,
   });
-  if (rustRes && typeof rustRes.remaining === "number") {
-    return { removed: rustRes.removed ?? undefined, remaining: rustRes.remaining };
-  }
+  if (rustRes && typeof rustRes.total === "number") return rustRes;
+  return addRule(ruleText, scopeId, global);
+}
 
-  const current = loadRules();
+export function removeRuleByIndex(
+  oneBasedIdx: number,
+  scopeId?: string,
+  global = false,
+): { removed?: string; remaining: number } {
+  const current = loadRules(scopeId, global);
   const idx = oneBasedIdx - 1;
   if (idx < 0 || idx >= current.length) {
     return { remaining: current.length };
   }
   const [removed] = current.splice(idx, 1);
-  saveRules(current);
+  saveRules(current, scopeId, global);
   return { removed, remaining: current.length };
 }
 
-export function clearAllRules(): number {
-  const rustRes = callRustRpcSync<{ cleared: number }>({ op: "learn_clear_rules" });
-  if (rustRes && typeof rustRes.cleared === "number") return rustRes.cleared;
+export async function removeRuleByIndexAsync(
+  oneBasedIdx: number,
+  scopeId?: string,
+  global = false,
+): Promise<{ removed?: string; remaining: number }> {
+  const rustRes = await callRustDaemon<{ removed?: string | null; remaining: number }>({
+    op: "learn_remove_rule",
+    index: oneBasedIdx,
+    scope_id: sanitizeScopeId(scopeId),
+    global,
+  });
+  if (rustRes && typeof rustRes.remaining === "number") {
+    return { removed: rustRes.removed ?? undefined, remaining: rustRes.remaining };
+  }
+  return removeRuleByIndex(oneBasedIdx, scopeId, global);
+}
 
-  const count = loadRules().length;
-  saveRules([]);
+export function clearAllRules(scopeId?: string, global = false): number {
+  const count = loadRules(scopeId, global).length;
+  saveRules([], scopeId, global);
   return count;
 }
 
-export function saveLearnedSkill(name: string, description: string, body: string): string {
-  ensureMemoryDirs();
+export async function clearAllRulesAsync(scopeId?: string, global = false): Promise<number> {
+  const rustRes = await callRustDaemon<{ cleared: number }>({
+    op: "learn_clear_rules",
+    scope_id: sanitizeScopeId(scopeId),
+    global,
+  });
+  if (rustRes && typeof rustRes.cleared === "number") return rustRes.cleared;
+  return clearAllRules(scopeId, global);
+}
+
+/**
+ * Persists a learned skill into `memory/skills/<slug>.md`, creating a timestamped `.bak.md`
+ * backup if a skill with that slug already exists.
+ */
+export function saveLearnedSkill(
+  name: string,
+  description: string,
+  body: string,
+): { filePath: string; backupPath?: string } {
+  const skillsDir = getSkillsDirPath();
+  fs.mkdirSync(skillsDir, { recursive: true });
   const slug = slugify(name);
-  const filePath = path.join(SKILLS_DIR, `${slug}.md`);
+  const filePath = path.join(skillsDir, `${slug}.md`);
+  let backupPath: string | undefined;
+  if (fs.existsSync(filePath)) {
+    backupPath = path.join(skillsDir, `${slug}.${Math.floor(Date.now() / 1000)}.bak.md`);
+    fs.copyFileSync(filePath, backupPath);
+  }
   const cleanDesc = description.replace(/\r?\n/g, " ").trim();
-  const md =
-    `---\n` +
-    `name: ${slug}\n` +
-    `description: ${cleanDesc}\n` +
-    `---\n\n` +
-    `${body.trim()}\n`;
+  const md = `---\nname: ${slug}\ndescription: ${cleanDesc}\n---\n\n${body.trim()}\n`;
   writeFileAtomic(filePath, md);
-  return filePath;
+  return { filePath, backupPath };
 }
 
 export function listLearnedSkills(): LearnedSkillSummary[] {
-  const rustRes = callRustRpcSync<{ skills: LearnedSkillSummary[] }>({ op: "learn_list" });
-  if (rustRes && Array.isArray(rustRes.skills)) return rustRes.skills;
-
+  const skillsDir = getSkillsDirPath();
   try {
-    if (!fs.existsSync(SKILLS_DIR)) return [];
-    const files = fs.readdirSync(SKILLS_DIR).filter((f) => f.endsWith(".md")).sort();
+    if (!fs.existsSync(skillsDir)) return [];
+    const files = fs
+      .readdirSync(skillsDir)
+      .filter((f) => f.endsWith(".md") && !f.includes(".bak."))
+      .sort();
     const out: LearnedSkillSummary[] = [];
     for (const f of files) {
-      const full = path.join(SKILLS_DIR, f);
+      const full = path.join(skillsDir, f);
       const raw = fs.readFileSync(full, "utf8");
       const nameMatch = raw.match(/^name:\s*(.+)$/m);
       const descMatch = raw.match(/^description:\s*(.+)$/m);
@@ -177,23 +267,50 @@ export function listLearnedSkills(): LearnedSkillSummary[] {
   }
 }
 
-export function savePendingProposal(proposal: PendingLearnProposal): void {
-  ensureMemoryDirs();
-  writeFileAtomic(PENDING_FILE, JSON.stringify(proposal, null, 2));
+/**
+ * Loads the full Markdown body of a learned skill (strictly confined inside `memory/skills/`).
+ */
+export function readLearnedSkill(name: string): { ok: true; slug: string; body: string } | { ok: false; error: string } {
+  const skillsDir = getSkillsDirPath();
+  const slug = slugify(name);
+  const target = path.join(skillsDir, `${slug}.md`);
+  if (!isConfinedToDir(target, skillsDir) || !fs.existsSync(target)) {
+    return { ok: false, error: `Skill '${name}' not found in ${skillsDir}` };
+  }
+  return { ok: true, slug, body: fs.readFileSync(target, "utf8") };
 }
 
-export function loadPendingProposal(): PendingLearnProposal | undefined {
+export async function readLearnedSkillAsync(
+  name: string,
+): Promise<{ ok: true; slug: string; body: string } | { ok: false; error: string }> {
+  const rustRes = await callRustDaemon<{ name?: string; body?: string }>({
+    op: "skill_read",
+    name,
+  });
+  if (rustRes?.body) {
+    return { ok: true, slug: slugify(name), body: rustRes.body };
+  }
+  return readLearnedSkill(name);
+}
+
+export function savePendingProposal(proposal: PendingLearnProposal, scopeId?: string): void {
+  writeFileAtomic(getPendingFilePath(scopeId), JSON.stringify(proposal, null, 2));
+}
+
+export function loadPendingProposal(scopeId?: string): PendingLearnProposal | undefined {
+  const file = getPendingFilePath(scopeId);
   try {
-    if (!fs.existsSync(PENDING_FILE)) return undefined;
-    return JSON.parse(fs.readFileSync(PENDING_FILE, "utf8")) as PendingLearnProposal;
+    if (!fs.existsSync(file)) return undefined;
+    return JSON.parse(fs.readFileSync(file, "utf8")) as PendingLearnProposal;
   } catch {
     return undefined;
   }
 }
 
-export function clearPendingProposal(): void {
+export function clearPendingProposal(scopeId?: string): void {
+  const file = getPendingFilePath(scopeId);
   try {
-    if (fs.existsSync(PENDING_FILE)) fs.unlinkSync(PENDING_FILE);
+    if (fs.existsSync(file)) fs.unlinkSync(file);
   } catch {
     // Ignore
   }
@@ -234,42 +351,83 @@ export function parseLearnExtraction(rawMarkdown: string): PendingLearnProposal 
   };
 }
 
-export function injectLearnedMemory(messages: WireMessage[]): WireMessage[] {
-  const rules = loadRules();
+/**
+ * Injects Global Rules -> Scoped Project/Chat Rules -> Available Skills Index into `messages[0]`.
+ * Truncates cleanly on line boundaries and returns `truncated: true` so the UI warns the user.
+ */
+export function injectLearnedMemory(
+  messages: WireMessage[],
+  scopeId?: string,
+): MemoryInjectionResult {
+  const sid = sanitizeScopeId(scopeId);
+  const globalRules = loadRules(undefined, true);
+  const scopedRules = sid !== "default" ? loadRules(sid, false) : [];
   const skills = listLearnedSkills();
-  if (rules.length === 0 && skills.length === 0) return messages;
 
-  let block = PINNED_RULES_HEADER;
-  if (rules.length > 0) {
-    block += "\n" + rules.map((r) => `- ${r}`).join("\n");
+  if (globalRules.length === 0 && scopedRules.length === 0 && skills.length === 0) {
+    return { messages, truncated: false, globalCount: 0, scopedCount: 0, skillCount: 0 };
+  }
+
+  const parts: string[] = [];
+  if (globalRules.length > 0) {
+    parts.push(`${PINNED_GLOBAL_RULES_HEADER}\n${globalRules.map((r) => `- ${r}`).join("\n")}`);
+  }
+  if (scopedRules.length > 0) {
+    parts.push(`${PINNED_SCOPED_RULES_HEADER}\n${scopedRules.map((r) => `- ${r}`).join("\n")}`);
   }
   if (skills.length > 0) {
-    block +=
-      "\n\n[AVAILABLE LEARNED SKILLS (~/.silicon-harness/memory/skills/)]\n" +
-      skills.map((s) => `- ${s.name}: ${s.description || s.filePath}`).join("\n");
+    parts.push(
+      `[AVAILABLE LEARNED SKILLS — call sh_skill(action="read", name="...") to load full procedure]\n` +
+        skills.map((s) => `- ${s.name}: ${s.description || s.filePath}`).join("\n"),
+    );
   }
+
+  let block = parts.join("\n\n");
+  let truncated = false;
   if (block.length > MAX_INJECTED_RULES_CHARS) {
+    truncated = true;
     const cut = block.lastIndexOf("\n", MAX_INJECTED_RULES_CHARS);
     const safeEnd = cut > 0 ? cut : MAX_INJECTED_RULES_CHARS;
     block =
       block.slice(0, safeEnd) +
-      "\n...[omitted older/extra learned entries to protect 6,000-char KV budget — prune via /learn remove <N>]";
+      "\n...[omitted trailing entries beyond 6,000-char KV budget — prune via /learn remove <N>]";
   }
 
-  if (messages.some((m) => m.role === "system" && m.content.includes(PINNED_RULES_HEADER))) {
-    return messages;
+  if (
+    messages.some(
+      (m) =>
+        m.role === "system" &&
+        (m.content.includes(PINNED_GLOBAL_RULES_HEADER) ||
+          m.content.includes(PINNED_SCOPED_RULES_HEADER)),
+    )
+  ) {
+    return {
+      messages,
+      truncated,
+      globalCount: globalRules.length,
+      scopedCount: scopedRules.length,
+      skillCount: skills.length,
+    };
   }
 
-  if (messages.length > 0 && messages[0].role === "system") {
-    return [
-      {
-        ...messages[0],
-        content: `${messages[0].content.trimEnd()}\n\n${block}`,
-      },
-      ...messages.slice(1),
-    ];
-  }
-  return [{ role: "system", content: block }, ...messages];
+  const nextMessages: WireMessage[] =
+    messages.length > 0 && messages[0].role === "system"
+      ? [
+          {
+            ...messages[0],
+            content: `${messages[0].content.trimEnd()}\n\n${block}`,
+          },
+          ...messages.slice(1),
+        ]
+      : [{ role: "system", content: block }, ...messages];
+
+  return {
+    messages: nextMessages,
+    truncated,
+    globalCount: globalRules.length,
+    scopedCount: scopedRules.length,
+    skillCount: skills.length,
+  };
 }
 
 export function buildLearnExtractionPrompt(): string {
