@@ -1,6 +1,7 @@
 {
   "repo": "herhu/harness-compact",
-  "commit": "b7f1d556d645a6b8bba58667cdd48120782f6e27",
-  "harnessVersion": "2.1.1",
-  "protocolVersion": 2
+  "commit": "1554133ae9df643c01b8c31c49c5dc03e0921696",
+  "harnessVersion": "3.0.0",
+  "protocolVersion": 3,
+  "releaseDigests": {}
 }

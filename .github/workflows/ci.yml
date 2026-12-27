@@ -6,25 +6,30 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
-  typescript-unit-and-bench:
-    runs-on: ubuntu-latest
+  typescript-security-conformance-and-coverage:
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: "22"
           cache: "npm"
       - run: npm ci
       - run: npm run verify-versions
       - run: npm run typecheck
-      - run: npm test
+      - run: npm run sbom
+      - run: npm run test:coverage
+      - run: npm run conformance
       - run: npm run bench:ci
 
   rust-daemon-e2e:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           path: silicon-harness
       - name: Read pinned Rust engine commit from rust-engine.lock.json
@@ -34,28 +39,29 @@ jobs:
           COMMIT="$(node -e 'console.log(JSON.parse(require("fs").readFileSync("rust-engine.lock.json","utf8")).commit)')"
           echo "Pinned Rust commit: $COMMIT"
           echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: herhu/harness-compact
           ref: ${{ steps.lock.outputs.commit }}
           path: harness-compact
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: "22"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
+          toolchain: "1.92.0"
           components: clippy
       - name: Verify cross-repo version & protocol lock
         working-directory: silicon-harness
         run: HARNESS_COMPACT_DIR="${{ github.workspace }}/harness-compact" npm run verify-versions
-      - name: Build & test pinned Rust engine
+      - name: Build, fuzz & test pinned Rust engine
         working-directory: harness-compact
         run: |
           test "$(git rev-parse HEAD)" = "${{ steps.lock.outputs.commit }}"
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
           cargo build --release --workspace
-      - name: Run TS E2E tests & benchmarks with SHA-256 pinned Rust daemon
+      - name: Run TS E2E, conformance & held-out benchmarks with SHA-256 pinned Rust daemon
         working-directory: silicon-harness
         run: |
           npm ci
@@ -63,4 +69,5 @@ jobs:
           SHA="$(sha256sum "$BIN_PATH" | awk '{print $1}')"
           echo "Verified Rust binary SHA-256: $SHA"
           SILICON_HARNESS_BIN="$BIN_PATH" SILICON_HARNESS_SHA256="$SHA" npm test
+          SILICON_HARNESS_BIN="$BIN_PATH" SILICON_HARNESS_SHA256="$SHA" npm run conformance
           SILICON_HARNESS_BIN="$BIN_PATH" SILICON_HARNESS_SHA256="$SHA" npm run bench:ci

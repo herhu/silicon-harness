@@ -1,7 +1,7 @@
 {
   "name": "lms-plugin-silicon-harness",
-  "version": "2.1.1",
-  "description": "v2.1.1: Strict workspace-confined /plan allowlist (with secret-skipping sh_grep), multi-signal /scope, bounded scoped /learn & sh_skill, thinking-loop breaker, MCP timeout shield, objective-preserving /compact & content-matched /rescue, and fail-closed SHA-256-pinned Rust Tokio daemon.",
+  "version": "3.0.0",
+  "description": "v3.0.0: Proof-Carrying Plan Execution (capability + MCP schema-hash gate, OS sandbox, secret-content redaction, tamper-evident audit receipts), multi-signal /scope, bounded quarantined skills, and SHA-256-pinned Rust Tokio daemon.",
   "main": "index.js",
   "scripts": {
     "dev": "lms dev",
@@ -9,7 +9,10 @@
     "typecheck": "tsc --noEmit",
     "verify-versions": "node scripts/verify_versions.mjs",
     "trust-rust": "node scripts/trust_rust.mjs",
+    "sbom": "node scripts/generate_sbom.mjs",
+    "conformance": "tsc -p tsconfig.test.json && node spec/conformance_runner.mjs && rm -rf dist-test",
     "test": "tsc -p tsconfig.test.json && node --test dist-test/tests/harness.test.js && rm -rf dist-test",
+    "test:coverage": "tsc -p tsconfig.test.json && node --test --experimental-test-coverage --test-coverage-lines=70 dist-test/tests/harness.test.js && rm -rf dist-test",
     "bench": "tsc -p tsconfig.test.json && node dist-test/benchmarks/run_benchmarks.js && rm -rf dist-test",
     "bench:ci": "tsc -p tsconfig.test.json && node dist-test/benchmarks/run_benchmarks.js --ci && rm -rf dist-test"
   },

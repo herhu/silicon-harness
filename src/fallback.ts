@@ -246,136 +246,189 @@ export function runTsFallbackCompact(payload: CompactBridgePayload): CompactBrid
   const triggerRatio = Math.max(0.4, Math.min(0.95, (payload.trigger_percent || 75) / 100));
 
   const tokensBefore = estimateTokens(payload.messages);
-  let prunedMessages = 0;
-  let summarizedMessages = 0;
-  let droppedMessages = 0;
+  // Track exact per-original-index accounting (zero double-counting across phases!)
+  const prunedIdx = new Set<number>();
+  const summarizedIdx = new Set<number>();
+  const droppedIdx = new Set<number>();
 
-  const normalized: WireMessage[] = [];
-  for (const m of payload.messages) {
+  interface IndexedMsg {
+    origIdx: number;
+    msg: WireMessage;
+  }
+
+  const normalized: IndexedMsg[] = [];
+  for (let i = 0; i < payload.messages.length; i++) {
+    const m = payload.messages[i];
     if (m.role === "assistant") {
       const stripped = stripReasoningMarkers(m.content);
       if (stripped.length === 0) {
-        droppedMessages++;
+        droppedIdx.add(i);
         continue;
       }
       if (stripped.length < m.content.length) {
-        prunedMessages++;
+        prunedIdx.add(i);
       }
-      normalized.push({ ...m, content: stripped });
+      normalized.push({ origIdx: i, msg: { ...m, content: stripped } });
     } else if (m.content.trim().length > 0) {
-      normalized.push({ ...m });
+      normalized.push({ origIdx: i, msg: { ...m } });
     } else {
-      droppedMessages++;
+      droppedIdx.add(i);
     }
   }
 
-  let working = normalized;
-  let compacted = droppedMessages > 0 || prunedMessages > 0;
+  let working: IndexedMsg[] = normalized;
+  let compacted = droppedIdx.size > 0 || prunedIdx.size > 0;
   let strategy = "ts_hybrid_three_tier";
   let usedEmergency = false;
 
-  const afterStripTokens = estimateTokens(working);
+  const afterStripTokens = estimateTokens(working.map((w) => w.msg));
   const shouldCompact =
     payload.force ||
     Boolean(payload.prebuilt_summary) ||
     (payload.auto_compact && afterStripTokens >= contextLength * triggerRatio);
 
   if (payload.prebuilt_summary && payload.prebuilt_summary.trim()) {
-    const tailStart = findProtectedTailStart(working, keepRecent);
-    const systems = working.filter((m) => m.role === "system");
+    const tailStart = findProtectedTailStart(
+      working.map((w) => w.msg),
+      keepRecent,
+    );
+    const systems = working.filter((w) => w.msg.role === "system");
     const middleReplaced = working
       .slice(0, tailStart)
-      .filter((m) => m.role !== "system");
-    const tail = working.slice(tailStart).filter((m) => m.role !== "system");
-    summarizedMessages = middleReplaced.length;
-    droppedMessages += middleReplaced.length;
+      .filter((w) => w.msg.role !== "system");
+    const tail = working.slice(tailStart).filter((w) => w.msg.role !== "system");
+    for (const r of middleReplaced) {
+      summarizedIdx.add(r.origIdx);
+      droppedIdx.add(r.origIdx);
+      prunedIdx.delete(r.origIdx);
+    }
     working = [
       ...systems,
       {
-        role: "assistant",
-        content: `[COMPACTED CONTEXT SUMMARY]\n${payload.prebuilt_summary.trim()}`,
+        origIdx: -1,
+        msg: {
+          role: "assistant",
+          content: `[COMPACTED CONTEXT SUMMARY]\n${payload.prebuilt_summary.trim()}`,
+        },
       },
       ...tail,
     ];
     compacted = true;
     strategy = "ts_summarize_by_append";
   } else if (shouldCompact) {
-    const tailStart = findProtectedTailStart(working, keepRecent);
+    const tailStart = findProtectedTailStart(
+      working.map((w) => w.msg),
+      keepRecent,
+    );
     const maxOldToolChars = payload.force ? 480 : 1200;
     const maxOldAssistantChars = payload.force ? 1400 : 4000;
 
-    working = working.map((m, idx) => {
-      if (idx >= tailStart || m.role === "system") return m;
-      if (m.role === "tool" && m.content.length > maxOldToolChars) {
+    working = working.map((w, idx) => {
+      if (idx >= tailStart || w.msg.role === "system") return w;
+      if (w.msg.role === "tool" && w.msg.content.length > maxOldToolChars) {
         compacted = true;
-        prunedMessages++;
-        return { ...m, content: pruneToolContent(m.content, maxOldToolChars) };
+        prunedIdx.add(w.origIdx);
+        return { ...w, msg: { ...w.msg, content: pruneToolContent(w.msg.content, maxOldToolChars) } };
       }
-      if (m.role === "assistant" && m.content.length > maxOldAssistantChars) {
+      if (w.msg.role === "assistant" && w.msg.content.length > maxOldAssistantChars) {
         compacted = true;
-        prunedMessages++;
-        return { ...m, content: pruneToolContent(m.content, maxOldAssistantChars) };
+        prunedIdx.add(w.origIdx);
+        return {
+          ...w,
+          msg: { ...w.msg, content: pruneToolContent(w.msg.content, maxOldAssistantChars) },
+        };
       }
-      return m;
+      return w;
     });
 
     const hardCap = Math.floor(contextLength * 0.85);
-    if (estimateTokens(working) > hardCap) {
+    if (estimateTokens(working.map((w) => w.msg)) > hardCap) {
       usedEmergency = true;
       compacted = true;
-      const systems = working.filter((m) => m.role === "system");
-      const rest = working.filter((m) => m.role !== "system");
+      const systems = working.filter((w) => w.msg.role === "system");
+      const rest = working.filter((w) => w.msg.role !== "system");
 
-      // Always preserve the original non-slash user objective so compaction never silently drops the goal
-      const objectiveIdx = rest.findIndex(
-        (m) => m.role === "user" && !SLASH_CMD_RE.test(m.content.trim()),
+      const objectivePos = rest.findIndex(
+        (w) => w.msg.role === "user" && !SLASH_CMD_RE.test(w.msg.content.trim()),
       );
-      const pinnedObjective =
-        objectiveIdx >= 0
+      const pinnedObjective: IndexedMsg | undefined =
+        objectivePos >= 0
           ? {
-              ...rest[objectiveIdx],
-              content: pruneToolContent(rest[objectiveIdx].content, 1600),
+              origIdx: rest[objectivePos].origIdx,
+              msg: {
+                ...rest[objectivePos].msg,
+                content: pruneToolContent(rest[objectivePos].msg.content, 1600),
+              },
             }
           : undefined;
+      if (
+        pinnedObjective &&
+        pinnedObjective.msg.content.length < rest[objectivePos].msg.content.length
+      ) {
+        prunedIdx.add(pinnedObjective.origIdx);
+      }
       const objectiveCost = pinnedObjective
-        ? Math.ceil(pinnedObjective.content.length / 4) + 4
+        ? Math.ceil(pinnedObjective.msg.content.length / 4) + 4
         : 0;
 
-      const kept: WireMessage[] = [];
-      let budget = Math.max(1024, hardCap - estimateTokens(systems) - objectiveCost - 32);
+      const kept: IndexedMsg[] = [];
+      const keptOrigSet = new Set<number>();
+      if (pinnedObjective) keptOrigSet.add(pinnedObjective.origIdx);
+
+      let budget = Math.max(
+        1024,
+        hardCap - estimateTokens(systems.map((s) => s.msg)) - objectiveCost - 32,
+      );
       const singleTailMaxChars = Math.max(1024, Math.min(keepRecent, budget) * 3);
 
       for (let i = rest.length - 1; i >= 0; i--) {
-        if (i === objectiveIdx) continue;
-        let msg = rest[i];
-        if (msg.content.length > singleTailMaxChars) {
-          msg = { ...msg, content: pruneToolContent(msg.content, singleTailMaxChars) };
-          prunedMessages++;
+        if (i === objectivePos) continue;
+        let item = rest[i];
+        if (item.msg.content.length > singleTailMaxChars) {
+          item = {
+            origIdx: item.origIdx,
+            msg: { ...item.msg, content: pruneToolContent(item.msg.content, singleTailMaxChars) },
+          };
+          prunedIdx.add(item.origIdx);
         }
-        const cost = Math.ceil(msg.content.length / 4) + 4;
+        const cost = Math.ceil(item.msg.content.length / 4) + 4;
         if (cost <= budget) {
-          kept.unshift(msg);
+          kept.unshift(item);
+          keptOrigSet.add(item.origIdx);
           budget -= cost;
         } else if (kept.length === 0) {
           kept.unshift({
-            ...msg,
-            content: pruneToolContent(msg.content, Math.max(512, budget * 3)),
+            origIdx: item.origIdx,
+            msg: {
+              ...item.msg,
+              content: pruneToolContent(item.msg.content, Math.max(512, budget * 3)),
+            },
           });
-          prunedMessages++;
+          keptOrigSet.add(item.origIdx);
+          prunedIdx.add(item.origIdx);
           break;
         } else {
           break;
         }
       }
-      const keptCount = kept.length + (pinnedObjective ? 1 : 0);
-      const emergencyDropped = Math.max(0, rest.length - keptCount);
-      droppedMessages += emergencyDropped;
-      const marker: WireMessage[] =
+
+      let emergencyDropped = 0;
+      for (const r of rest) {
+        if (!keptOrigSet.has(r.origIdx)) {
+          droppedIdx.add(r.origIdx);
+          prunedIdx.delete(r.origIdx);
+          emergencyDropped++;
+        }
+      }
+      const marker: IndexedMsg[] =
         emergencyDropped > 0
           ? [
               {
-                role: "assistant",
-                content: `[EMERGENCY COMPACTION: ${emergencyDropped} older middle message(s) omitted to stay within context budget; original user objective preserved above.]`,
+                origIdx: -1,
+                msg: {
+                  role: "assistant",
+                  content: `[EMERGENCY COMPACTION: ${emergencyDropped} older middle message(s) omitted to stay within context budget; original user objective preserved above.]`,
+                },
               },
             ]
           : [];
@@ -383,20 +436,21 @@ export function runTsFallbackCompact(payload: CompactBridgePayload): CompactBrid
     }
   }
 
+  const finalMessages = working.map((w) => w.msg);
   let rescuedPath: string | undefined;
   if (payload.rescue_to_dir) {
     rescuedPath = writeRescuedLmsConversation(
-      working,
+      finalMessages,
       payload.rescue_to_dir,
       payload.rescue_title ?? "Rescued Chat",
       payload.model,
     );
   }
 
-  const tokensAfter = estimateTokens(working);
+  const tokensAfter = estimateTokens(finalMessages);
   return {
     compacted: compacted || tokensAfter < tokensBefore,
-    messages: working,
+    messages: finalMessages,
     tokens_before: tokensBefore,
     tokens_after: tokensAfter,
     engine: "ts-fallback",
@@ -405,9 +459,9 @@ export function runTsFallbackCompact(payload: CompactBridgePayload): CompactBrid
       latency_ms: Math.max(1, Date.now() - t0),
       llm_calls: 0,
       used_emergency_rescue: usedEmergency,
-      pruned_messages: prunedMessages,
-      summarized_messages: summarizedMessages,
-      dropped_messages: droppedMessages,
+      pruned_messages: prunedIdx.size,
+      summarized_messages: summarizedIdx.size,
+      dropped_messages: droppedIdx.size,
     },
     rescued_conversation_path: rescuedPath,
   };

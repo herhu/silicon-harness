@@ -6,8 +6,8 @@ import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { getStateRoot } from "./scope";
 
-export const EXPECTED_DAEMON_PROTOCOL = 2;
-export const EXPECTED_HARNESS_VERSION = "2.1.1";
+export const EXPECTED_DAEMON_PROTOCOL = 3;
+export const EXPECTED_HARNESS_VERSION = "3.0.0";
 
 export function resolveRustBinPath(): string {
   return (
@@ -30,12 +30,48 @@ const MAX_STDERR_RING_CHARS = 4_096;
 const MAX_PENDING_CALLS = 64;
 const MAX_CONSECUTIVE_TIMEOUTS = 2;
 
+const SAFE_DAEMON_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "TERM",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_DATA_HOME",
+]);
+
+/**
+ * Builds a least-privilege environment for the Rust daemon by stripping host secrets
+ * (`*_SECRET*`, `*_TOKEN*`, `*_KEY*`, `AWS_*`, `GITHUB_*`, `OPENAI_*`, `ANTHROPIC_*`, etc.).
+ */
+export function buildLeastPrivilegeDaemonEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const key of SAFE_DAEMON_ENV_KEYS) {
+    if (sourceEnv[key] !== undefined) {
+      clean[key] = sourceEnv[key];
+    }
+  }
+  clean.SILICON_HARNESS_HOME = getStateRoot();
+  return clean;
+}
+
 export interface BinaryVerificationResult {
   ok: boolean;
   binPath: string;
   realPath?: string;
   sha256?: string;
   pinned: boolean;
+  pinSource?: "env" | "release_lockfile" | "local_trust_file" | "unpinned_dev";
   warning?: string;
   reason?: string;
 }
@@ -80,20 +116,48 @@ function checkParentDirectorySecurity(realBinPath: string): string | null {
   return null;
 }
 
-function loadExpectedSha256(): string | undefined {
+function loadExpectedSha256(): {
+  sha256?: string;
+  source?: "env" | "release_lockfile" | "local_trust_file";
+} {
   const envHash = process.env.SILICON_HARNESS_SHA256?.trim().toLowerCase();
-  if (envHash) return envHash;
+  if (envHash) return { sha256: envHash, source: "env" };
+
+  // Check independently published release digest in rust-engine.lock.json (no TOFU!)
+  try {
+    const lockCandidates = [
+      path.join(__dirname, "..", "rust-engine.lock.json"),
+      path.join(process.cwd(), "rust-engine.lock.json"),
+    ];
+    const platKey = `${process.platform}-${process.arch}`;
+    for (const lp of lockCandidates) {
+      if (!fs.existsSync(lp)) continue;
+      const lock = JSON.parse(fs.readFileSync(lp, "utf8")) as {
+        releaseDigests?: Record<string, string>;
+      };
+      const digest = lock.releaseDigests?.[platKey]?.trim().toLowerCase();
+      if (digest && /^[0-9a-f]{64}$/.test(digest)) {
+        return { sha256: digest, source: "release_lockfile" };
+      }
+      break;
+    }
+  } catch {
+    // Fall through to local trust file
+  }
+
   const lockFile = path.join(getStateRoot(), "trusted-binary.sha256");
   if (fs.existsSync(lockFile)) {
     try {
       const raw = fs.readFileSync(lockFile, "utf8").trim();
       const first = raw.split(/\s+/)[0]?.toLowerCase();
-      if (first && /^[0-9a-f]{64}$/.test(first)) return first;
+      if (first && /^[0-9a-f]{64}$/.test(first)) {
+        return { sha256: first, source: "local_trust_file" };
+      }
     } catch {
       // Ignore unreadable lockfile
     }
   }
-  return undefined;
+  return {};
 }
 
 function checkBinaryMetadata(binPath: string):
@@ -161,14 +225,6 @@ function computeSha256Sync(realPath: string, cacheKey: string): string {
   return sha;
 }
 
-/**
- * Fail-closed binary security verification (async streaming SHA-256 with inode/mtime cache):
- * 1. Resolves canonical realpath (no symlink tricks) and checks regular executable file.
- * 2. Enforces POSIX owner UID (`self` or `root`), rejects group/world-writable (`0o022`),
- *    and validates parent directory permissions up to `$HOME`/`/`.
- * 3. Requires an explicit SHA-256 pin (`SILICON_HARNESS_SHA256` or `<stateRoot>/trusted-binary.sha256`),
- *    failing closed unless `SILICON_HARNESS_ALLOW_UNPINNED=1` is explicitly set for local dev.
- */
 export async function verifyRustBinarySecurityAsync(
   binPath = resolveRustBinPath(),
 ): Promise<BinaryVerificationResult> {
@@ -177,15 +233,17 @@ export async function verifyRustBinarySecurityAsync(
     return { ok: false, binPath, pinned: false, reason: meta.reason };
   }
 
-  const expectedHash = loadExpectedSha256();
-  if (!expectedHash) {
+  const expected = loadExpectedSha256();
+  if (!expected.sha256) {
     if (process.env.SILICON_HARNESS_ALLOW_UNPINNED === "1") {
       return {
         ok: true,
         binPath,
         realPath: meta.realPath,
         pinned: false,
-        warning: "Rust binary running unpinned (SILICON_HARNESS_ALLOW_UNPINNED=1); run `npm run trust-rust` to pin SHA-256.",
+        pinSource: "unpinned_dev",
+        warning:
+          "Rust binary running unpinned (SILICON_HARNESS_ALLOW_UNPINNED=1); run `npm run trust-rust` to pin SHA-256.",
       };
     }
     return {
@@ -199,44 +257,51 @@ export async function verifyRustBinarySecurityAsync(
 
   try {
     const actualHash = await computeSha256Async(meta.realPath, meta.cacheKey);
-    if (actualHash !== expectedHash) {
+    if (actualHash !== expected.sha256) {
       return {
         ok: false,
         binPath,
         realPath: meta.realPath,
         sha256: actualHash,
         pinned: true,
-        reason: `sha256_mismatch (expected ${expectedHash.slice(0, 12)}…, got ${actualHash.slice(0, 12)}…)`,
+        pinSource: expected.source,
+        reason: `sha256_mismatch (expected ${expected.sha256.slice(0, 12)}…, got ${actualHash.slice(0, 12)}…)`,
       };
     }
-    return { ok: true, binPath, realPath: meta.realPath, sha256: actualHash, pinned: true };
+    return {
+      ok: true,
+      binPath,
+      realPath: meta.realPath,
+      sha256: actualHash,
+      pinned: true,
+      pinSource: expected.source,
+    };
   } catch (err) {
     return {
       ok: false,
       binPath,
       realPath: meta.realPath,
       pinned: true,
+      pinSource: expected.source,
       reason: err instanceof Error ? err.message : String(err),
     };
   }
 }
 
-/**
- * Synchronous wrapper retained for deterministic unit tests and one-shot checks.
- */
 export function verifyRustBinarySecurity(binPath = resolveRustBinPath()): BinaryVerificationResult {
   const meta = checkBinaryMetadata(binPath);
   if (!meta.ok) {
     return { ok: false, binPath, pinned: false, reason: meta.reason };
   }
-  const expectedHash = loadExpectedSha256();
-  if (!expectedHash) {
+  const expected = loadExpectedSha256();
+  if (!expected.sha256) {
     if (process.env.SILICON_HARNESS_ALLOW_UNPINNED === "1") {
       return {
         ok: true,
         binPath,
         realPath: meta.realPath,
         pinned: false,
+        pinSource: "unpinned_dev",
         warning: "Rust binary running unpinned (SILICON_HARNESS_ALLOW_UNPINNED=1).",
       };
     }
@@ -250,23 +315,32 @@ export function verifyRustBinarySecurity(binPath = resolveRustBinPath()): Binary
   }
   try {
     const actualHash = computeSha256Sync(meta.realPath, meta.cacheKey);
-    if (actualHash !== expectedHash) {
+    if (actualHash !== expected.sha256) {
       return {
         ok: false,
         binPath,
         realPath: meta.realPath,
         sha256: actualHash,
         pinned: true,
-        reason: `sha256_mismatch (expected ${expectedHash.slice(0, 12)}…, got ${actualHash.slice(0, 12)}…)`,
+        pinSource: expected.source,
+        reason: `sha256_mismatch (expected ${expected.sha256.slice(0, 12)}…, got ${actualHash.slice(0, 12)}…)`,
       };
     }
-    return { ok: true, binPath, realPath: meta.realPath, sha256: actualHash, pinned: true };
+    return {
+      ok: true,
+      binPath,
+      realPath: meta.realPath,
+      sha256: actualHash,
+      pinned: true,
+      pinSource: expected.source,
+    };
   } catch (err) {
     return {
       ok: false,
       binPath,
       realPath: meta.realPath,
       pinned: true,
+      pinSource: expected.source,
       reason: err instanceof Error ? err.message : String(err),
     };
   }
@@ -287,11 +361,42 @@ interface PendingDaemonCall {
 }
 
 /**
- * Persistent singleton client for `silicon-harness --daemon` (Tokio multi-threaded `kqueue`/`epoll` event loop).
- * - Async streaming SHA-256 verification on boot (fail-closed)
- * - Strict protocol v2 + version handshake (`EXPECTED_HARNESS_VERSION`)
- * - Sends `op: "cancel"` on request timeout and auto-recycles daemon on framing overflow or repeated timeouts
+ * Awaits `stdin` drain when backpressured, bounded by `timeoutMs`.
  */
+async function writeLineWithBackpressure(
+  stream: NodeJS.WritableStream,
+  line: string,
+  timeoutMs: number,
+): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    try {
+      const ok = stream.write(line);
+      if (ok) {
+        resolve(true);
+        return;
+      }
+      let settled = false;
+      const done = (res: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        stream.removeListener("drain", onDrain);
+        stream.removeListener("error", onErr);
+        stream.removeListener("close", onErr);
+        resolve(res);
+      };
+      const onDrain = () => done(true);
+      const onErr = () => done(false);
+      const timer = setTimeout(() => done(false), Math.max(500, Math.min(timeoutMs, 5_000)));
+      stream.once("drain", onDrain);
+      stream.once("error", onErr);
+      stream.once("close", onErr);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
 class RustDaemonClient {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private procBinPath = "";
@@ -339,7 +444,7 @@ class RustDaemonClient {
 
     const child = spawn(launchPath, ["--daemon"], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, SILICON_HARNESS_HOME: getStateRoot() },
+      env: buildLeastPrivilegeDaemonEnv(),
     });
     child.unref();
 
@@ -362,7 +467,6 @@ class RustDaemonClient {
     this.stdoutDecoder = stdoutDecoder;
     this.stderrRing = "";
 
-    // Drain stderr continuously into a bounded ring buffer so OS pipe buffer never deadlocks the daemon
     child.stderr.on("data", (chunk: Buffer) => {
       this.stderrRing += chunk.toString("utf8");
       if (this.stderrRing.length > MAX_STDERR_RING_CHARS) {
@@ -432,7 +536,7 @@ class RustDaemonClient {
     }
   }
 
-  private rawCall<T>(
+  private async rawCall<T>(
     child: ChildProcessWithoutNullStreams,
     payload: Record<string, unknown>,
     timeoutMs: number,
@@ -442,35 +546,42 @@ class RustDaemonClient {
       child.stdin.writableLength > MAX_OUTPUT_BYTES
     ) {
       this.lastWarning = `Rust daemon backpressure limit reached (${this.pending.size} pending calls); falling back to TS.`;
-      return Promise.resolve(null);
+      return null;
     }
+
     const id = String(this.nextId++);
-    return new Promise<T | null>((resolve) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        this.consecutiveTimeouts++;
-        this.sendCancel(child, id);
-        if (this.consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS) {
-          this.lastWarning = "Rust daemon timed out repeatedly — recycling daemon cleanly.";
-          this.shutdown();
-        }
-        resolve(null);
-      }, timeoutMs);
+    const line = `${JSON.stringify({ id, ...payload })}\n`;
 
-      this.pending.set(id, {
-        resolve: (val) => resolve(val as T),
-        reject: () => resolve(null),
-        timer,
-      });
-
-      try {
-        child.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
-      } catch {
-        clearTimeout(timer);
-        this.pending.delete(id);
-        resolve(null);
-      }
+    let resolvePending!: (value: T | null) => void;
+    const responsePromise = new Promise<T | null>((resolve) => {
+      resolvePending = resolve;
     });
+
+    const timer = setTimeout(() => {
+      this.pending.delete(id);
+      this.consecutiveTimeouts++;
+      this.sendCancel(child, id);
+      if (this.consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS) {
+        this.lastWarning = "Rust daemon timed out repeatedly — recycling daemon cleanly.";
+        this.shutdown();
+      }
+      resolvePending(null);
+    }, timeoutMs);
+
+    this.pending.set(id, {
+      resolve: (val) => resolvePending(val as T),
+      reject: () => resolvePending(null),
+      timer,
+    });
+
+    const wrote = await writeLineWithBackpressure(child.stdin, line, timeoutMs);
+    if (!wrote) {
+      clearTimeout(timer);
+      this.pending.delete(id);
+      return null;
+    }
+
+    return responsePromise;
   }
 
   private async ensureHandshake(child: ChildProcessWithoutNullStreams): Promise<boolean> {
@@ -569,7 +680,7 @@ export async function callRustCompactAsync<T>(
   return new Promise((resolve, reject) => {
     const child = spawn(launchPath, ["--compact-stdin"], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, SILICON_HARNESS_HOME: getStateRoot() },
+      env: buildLeastPrivilegeDaemonEnv(),
     });
     let stdout = "";
     let stderr = "";
@@ -620,9 +731,6 @@ export async function callRustCompactAsync<T>(
   });
 }
 
-/**
- * Crash-safe atomic write with `fsyncSync` + rename + best-effort parent directory fsync.
- */
 export function writeFileAtomic(targetPath: string, content: string): void {
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });

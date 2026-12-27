@@ -66,9 +66,9 @@ export const configSchematics = createConfigSchematics()
     "planAllowedMcpTools",
     "string",
     {
-      displayName: "Extra read-only MCP tools allowed in /plan mode (optional)",
+      displayName: "Schema-pinned external MCP tools for /plan (optional)",
       subtitle:
-        "Comma-separated external MCP tool names explicitly opted into /plan alongside sh_read, sh_grep, sh_skill, and sh_job (still guarded against network/mutating/secret args).",
+        "Comma-separated '<toolName>@<12+ hex sha256>' entries (run /plan hashes to inspect digests). Plain unhashed names are rejected.",
     },
     "",
   )

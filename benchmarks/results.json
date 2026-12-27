@@ -1,45 +1,47 @@
 {
-  "generatedAt": "2026-12-27T14:45:47.769Z",
+  "generatedAt": "2026-12-27T15:48:55.212Z",
   "environment": {
     "node": "v26.11.1",
     "platform": "darwin",
     "arch": "arm64",
     "cpus": 10
   },
-  "planSecurityGateRegression": {
-    "adversarialCasesBlocked": "35/35",
+  "publicBypassCorpus": {
+    "adversarialCasesBlocked": "55/55",
     "safeCasesAllowed": "6/6",
-    "staticAllowedCount": 22,
-    "workspaceConfinementEnforced": true
+    "staticAllowedCount": 40,
+    "workspaceConfinementFailClosed": true
   },
-  "thinkingLoopRegression": {
-    "traces": 18,
-    "tp": 9,
+  "heldOutLoopTraces": {
+    "corpusFile": "benchmarks/held_out_traces.json",
+    "traces": 10,
+    "tp": 5,
     "fp": 0,
     "fn": 0,
-    "tn": 9,
+    "tn": 5,
     "precisionPct": 100,
     "recallPct": 100
   },
-  "offlineCompactionRegression": {
+  "heldOutCompactionRetention": {
     "tokenEstimator": "heuristic_chars_div_4_offline",
-    "tokensBefore": 76888,
-    "tokensAfter": 10777,
-    "savingsPct": 86,
-    "latencyMs": 1,
+    "tokensBefore": 79798,
+    "tokensAfter": 8320,
+    "savingsPct": 89.6,
+    "latencyMs": 2,
     "objectiveRetained": true,
-    "prunedMessages": 59,
+    "tailNeedlesRetained": "3/3",
+    "prunedMessages": 36,
     "summarizedMessages": 0,
     "droppedMessages": 0
   },
   "rustDaemon": {
     "available": true,
     "samples": 100,
-    "p50_ms": 0.077,
-    "p95_ms": 0.121,
-    "p99_ms": 0.254,
-    "measured_sequential_5x200ms_wall_ms": 1063.6,
-    "measured_parallel_5x200ms_wall_ms": 222.5,
-    "measured_speedup": 4.78
+    "p50_ms": 0.128,
+    "p95_ms": 0.224,
+    "p99_ms": 0.521,
+    "measured_sequential_5x200ms_wall_ms": 1095.8,
+    "measured_parallel_5x200ms_wall_ms": 227,
+    "measured_speedup": 4.83
   }
 }

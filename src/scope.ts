@@ -5,12 +5,18 @@ import * as path from "node:path";
 import type { WireMessage } from "./fallback";
 
 const SLASH_PREFIX_RE =
-  /^\s*\/(?:plan|learn|compact|compress|rescue|status|usage|help|fast|deep|approve|skill|scope)\b/i;
+  /^\s*\/(?:plan|learn|compact|compress|rescue|status|usage|help|fast|deep|approve|skill|scope|audit)\b/i;
 const EXPLICIT_SCOPE_CMD_RE = /^\s*\/scope\s+([a-zA-Z0-9_-]{2,40})\b/i;
 const TRIVIAL_GREETING_RE =
   /^(?:hi+|hello+|hey+|yo+|hola+|ok+|okay|yes|no|continue|go|test|ping|start|help|thanks|thank you|status|check)[!.?\s]*$/i;
 
-export type ScopeSource = "explicit" | "workspace+prompt" | "workspace" | "prompt" | "ephemeral";
+export type ScopeSource =
+  | "explicit"
+  | "lms_conversation_id"
+  | "workspace+prompt"
+  | "workspace"
+  | "prompt"
+  | "ephemeral";
 
 export interface ResolvedChatScope {
   scopeId: string;
@@ -19,10 +25,21 @@ export interface ResolvedChatScope {
   warning?: string;
 }
 
+export interface ScopePolicy {
+  muteGlobalRules: boolean;
+  muteGlobalSkills: boolean;
+  updatedAt?: string;
+}
+
+interface MigrationManifest {
+  migratedAt: string;
+  legacyDir: string;
+  copiedFiles: string[];
+}
+
 /**
  * Returns the unified single source of truth for Silicon Harness state.
  * Respects `SILICON_HARNESS_HOME` (for isolated tests/CI) and defaults to `~/.silicon-harness`.
- * Performs an idempotent, per-file non-destructive copy of legacy `~/.harness-compact/{plans,memory}` if present.
  */
 export function getStateRoot(): string {
   const envOverride = process.env.SILICON_HARNESS_HOME?.trim();
@@ -34,7 +51,7 @@ export function getStateRoot(): string {
   return unified;
 }
 
-function copyDirIdempotent(src: string, dst: string): boolean {
+function copyDirIdempotent(src: string, dst: string, copiedFiles: string[]): boolean {
   let hadError = false;
   try {
     fs.mkdirSync(dst, { recursive: true });
@@ -42,12 +59,13 @@ function copyDirIdempotent(src: string, dst: string): boolean {
       const s = path.join(src, entry.name);
       const d = path.join(dst, entry.name);
       if (entry.isDirectory()) {
-        if (!copyDirIdempotent(s, d)) hadError = true;
+        if (!copyDirIdempotent(s, d, copiedFiles)) hadError = true;
       } else if (entry.isFile() && !fs.existsSync(d)) {
         try {
           const tmp = path.join(dst, `.mig-${process.pid}-${Date.now()}-${entry.name}`);
           fs.copyFileSync(s, tmp);
           fs.renameSync(tmp, d);
+          copiedFiles.push(d);
         } catch {
           hadError = true;
         }
@@ -59,19 +77,33 @@ function copyDirIdempotent(src: string, dst: string): boolean {
   return !hadError;
 }
 
+/**
+ * Idempotent, reversible legacy migration with a manifest log (`.migration-manifest.json`).
+ */
 export function migrateLegacyStateIfNeeded(legacyDir: string, unifiedDir: string): void {
   try {
     const sentinel = path.join(unifiedDir, ".migrated-from-legacy");
     if (fs.existsSync(sentinel) || !fs.existsSync(legacyDir)) return;
     fs.mkdirSync(unifiedDir, { recursive: true });
+    const copiedFiles: string[] = [];
     let allOk = true;
     for (const sub of ["plans", "memory"]) {
       const src = path.join(legacyDir, sub);
       const dst = path.join(unifiedDir, sub);
       if (fs.existsSync(src) && fs.statSync(src).isDirectory()) {
-        if (!copyDirIdempotent(src, dst)) allOk = false;
+        if (!copyDirIdempotent(src, dst, copiedFiles)) allOk = false;
       }
     }
+    const manifest: MigrationManifest = {
+      migratedAt: new Date().toISOString(),
+      legacyDir,
+      copiedFiles,
+    };
+    fs.writeFileSync(
+      path.join(unifiedDir, ".migration-manifest.json"),
+      JSON.stringify(manifest, null, 2),
+      "utf8",
+    );
     if (allOk) {
       const tmp = path.join(unifiedDir, `.mig-sentinel-${process.pid}-${Date.now()}`);
       fs.writeFileSync(tmp, "migrated\n", "utf8");
@@ -80,6 +112,37 @@ export function migrateLegacyStateIfNeeded(legacyDir: string, unifiedDir: string
   } catch {
     // Non-fatal
   }
+}
+
+/**
+ * Rolls back files copied by `migrateLegacyStateIfNeeded` cleanly using `.migration-manifest.json`.
+ */
+export function rollbackLegacyMigration(unifiedDir: string): { removedFiles: number } {
+  const manifestPath = path.join(unifiedDir, ".migration-manifest.json");
+  if (!fs.existsSync(manifestPath)) return { removedFiles: 0 };
+  let removedFiles = 0;
+  try {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as MigrationManifest;
+    const canonUnified = fs.realpathSync(unifiedDir);
+    for (const f of manifest.copiedFiles ?? []) {
+      try {
+        if (!fs.existsSync(f)) continue;
+        const canonF = fs.realpathSync(f);
+        if (canonF.startsWith(canonUnified + path.sep)) {
+          fs.unlinkSync(canonF);
+          removedFiles++;
+        }
+      } catch {
+        // Ignore individual file error
+      }
+    }
+    const sentinel = path.join(unifiedDir, ".migrated-from-legacy");
+    if (fs.existsSync(sentinel)) fs.unlinkSync(sentinel);
+    fs.unlinkSync(manifestPath);
+  } catch {
+    // Ignore
+  }
+  return { removedFiles };
 }
 
 export function sanitizeScopeId(scopeId?: string): string {
@@ -99,15 +162,71 @@ function normalizePromptForScope(text: string): string {
 }
 
 /**
- * Multi-signal per-conversation scope resolution:
- * 1. Latest explicit `/scope <name>` user message wins deterministically (immune to edits/compaction).
- * 2. Combines active `workingDirectory` (from `ctl.getWorkingDirectory()`) + first substantive user prompt
- *    (skipping trivial openers like "hi", "hello", "continue", "ok" so unrelated chats never collide).
- * 3. Falls back cleanly to `chat-ephemeral` with a visible warning if neither workspace nor substantive prompt exists.
+ * Attempts to uniquely identify the active LM Studio conversation by matching its immutable
+ * `<createdAtMs>.conversation.json` file using multi-turn transcript fingerprints.
+ * Prevents same-workspace + same-opener collisions whenever a unique conversation match exists.
+ */
+function matchUniqueLmsConversationId(
+  messages: WireMessage[],
+  conversationsDir?: string,
+): string | undefined {
+  const dir = conversationsDir ?? process.env.SILICON_HARNESS_CONVERSATIONS_DIR?.trim();
+  if (!dir || !fs.existsSync(dir)) return undefined;
+
+  const userTurns = messages
+    .filter((m) => m.role === "user" && !SLASH_PREFIX_RE.test((m.content ?? "").trim()))
+    .map((m) => normalizePromptForScope(m.content).slice(0, 120).toLowerCase())
+    .filter((s) => s.length >= 6);
+  if (userTurns.length === 0) return undefined;
+
+  try {
+    const files = fs
+      .readdirSync(dir)
+      .filter((f) => /^\d+(?:-[a-f0-9]+)?\.conversation\.json$/i.test(f))
+      .map((f) => ({ name: f, full: path.join(dir, f), mtime: fs.statSync(path.join(dir, f)).mtimeMs }))
+      .sort((a, b) => b.mtime - a.mtime)
+      .slice(0, 20);
+
+    const matchedIds: string[] = [];
+    for (const file of files) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(file.full, "utf8")) as {
+          createdAt?: number;
+          messages?: unknown[];
+        };
+        if (!Array.isArray(parsed.messages)) continue;
+        const serialized = JSON.stringify(parsed.messages).replace(/\s+/g, " ").toLowerCase();
+        // Match first AND latest user turn (if >=2 turns) to disambiguate identical openers!
+        const firstOk = serialized.includes(userTurns[0]);
+        const lastOk =
+          userTurns.length === 1 || serialized.includes(userTurns[userTurns.length - 1]);
+        if (firstOk && lastOk) {
+          const idPart = file.name.replace(/\.conversation\.json$/i, "");
+          matchedIds.push(`lms-${sanitizeScopeId(idPart)}`);
+        }
+      } catch {
+        // Skip unreadable conversation file
+      }
+    }
+    // Only bind if uniquely matched (never guess among colliding transcripts)
+    if (matchedIds.length === 1) return matchedIds[0];
+  } catch {
+    // Ignore
+  }
+  return undefined;
+}
+
+/**
+ * Multi-signal collision-resistant scope resolution:
+ * 1. Latest explicit `/scope <name>` user message (immune to edits/compaction/collisions).
+ * 2. Unique LM Studio conversation ID match (`lms-<createdAtMs>`) when multi-turn transcript uniquely identifies the chat.
+ * 3. Active `workingDirectory` + first substantive non-slash user prompt.
+ * 4. `chat-ephemeral` with explicit warning when neither workspace nor substantive prompt exists.
  */
 export function resolveChatScope(
   messages: WireMessage[],
   workingDirectory?: string,
+  conversationsDir?: string,
 ): ResolvedChatScope {
   const cleanWs = workingDirectory?.trim() ? path.resolve(workingDirectory.trim()) : undefined;
 
@@ -128,7 +247,17 @@ export function resolveChatScope(
     };
   }
 
-  // 2. Find first substantive non-slash user prompt (skip trivial greetings)
+  // 2. Unique LM Studio conversation ID match (prevents same-workspace + same-opener collisions)
+  const lmsId = matchUniqueLmsConversationId(messages, conversationsDir);
+  if (lmsId) {
+    return {
+      scopeId: lmsId,
+      source: "lms_conversation_id",
+      workspaceRoot: cleanWs,
+    };
+  }
+
+  // 3. First substantive non-slash user prompt (skip trivial greetings)
   let substantivePrompt: string | undefined;
   for (const m of messages) {
     if (m.role !== "user") continue;
@@ -182,8 +311,46 @@ export function resolveChatScope(
   };
 }
 
-export function computeChatScopeId(messages: WireMessage[], workingDirectory?: string): string {
-  return resolveChatScope(messages, workingDirectory).scopeId;
+export function computeChatScopeId(
+  messages: WireMessage[],
+  workingDirectory?: string,
+  conversationsDir?: string,
+): string {
+  return resolveChatScope(messages, workingDirectory, conversationsDir).scopeId;
+}
+
+function getScopePolicyPath(scopeId?: string): string {
+  const sid = sanitizeScopeId(scopeId);
+  return path.join(getStateRoot(), "scopes", sid, "policy.json");
+}
+
+export function loadScopePolicy(scopeId?: string): ScopePolicy {
+  const file = getScopePolicyPath(scopeId);
+  try {
+    if (!fs.existsSync(file)) return { muteGlobalRules: false, muteGlobalSkills: false };
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<ScopePolicy>;
+    return {
+      muteGlobalRules: Boolean(parsed.muteGlobalRules),
+      muteGlobalSkills: Boolean(parsed.muteGlobalSkills),
+      updatedAt: parsed.updatedAt,
+    };
+  } catch {
+    return { muteGlobalRules: false, muteGlobalSkills: false };
+  }
+}
+
+export function saveScopePolicy(scopeId: string, policy: ScopePolicy): ScopePolicy {
+  const file = getScopePolicyPath(scopeId);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const rec: ScopePolicy = {
+    muteGlobalRules: Boolean(policy.muteGlobalRules),
+    muteGlobalSkills: Boolean(policy.muteGlobalSkills),
+    updatedAt: new Date().toISOString(),
+  };
+  const tmp = path.join(path.dirname(file), `.tmp-pol-${process.pid}-${Date.now()}`);
+  fs.writeFileSync(tmp, JSON.stringify(rec, null, 2), "utf8");
+  fs.renameSync(tmp, file);
+  return rec;
 }
 
 export function listScopedPlanIds(): Array<{ scopeId: string; status: string; goal: string }> {

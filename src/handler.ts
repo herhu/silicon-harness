@@ -9,6 +9,8 @@ import {
   type Tool,
 } from "@lmstudio/sdk";
 import { type ExecutionPhase, selectAdaptivePhase } from "./adaptiveMode";
+import { appendPolicyAudit, getAuditLogPath, verifyPolicyAuditChain } from "./audit";
+import { type SchemaPinnedEntry, computeToolSchemaHash } from "./capabilities";
 import { configSchematics } from "./config";
 import {
   type CompactBridgePayload,
@@ -46,8 +48,19 @@ import {
   parseAllowedMcpList,
   saveActivePlanAsync,
 } from "./plan";
-import { callRustCompactAsync, getRustBridgeWarning, hasRustEngineAsync } from "./rustBridge";
-import { listScopedPlanIds, resolveChatScope, sanitizeScopeId } from "./scope";
+import {
+  callRustCompactAsync,
+  callRustDaemon,
+  getRustBridgeWarning,
+  hasRustEngineAsync,
+} from "./rustBridge";
+import {
+  listScopedPlanIds,
+  loadScopePolicy,
+  resolveChatScope,
+  sanitizeScopeId,
+  saveScopePolicy,
+} from "./scope";
 
 async function compactMessages(payload: CompactBridgePayload): Promise<CompactBridgeResponse> {
   if (await hasRustEngineAsync()) {
@@ -273,8 +286,10 @@ async function runThinkingLoopRecovery(
   options: {
     tools: Tool[];
     isReadOnlyPlanMode: boolean;
+    scopeId: string;
     workspaceRoot?: string;
-    extraAllowedNames?: string[];
+    pinnedExternalTools?: SchemaPinnedEntry[];
+    toolRegistry?: Map<string, Tool>;
     recordToolBlock?: (
       callId: number,
       block: ReturnType<typeof ctl.createContentBlock>,
@@ -325,9 +340,18 @@ async function runThinkingLoopRecovery(
                 req.arguments as Record<string, unknown> | undefined,
                 {
                   workspaceRoot: options.workspaceRoot,
-                  extraAllowedNames: options.extraAllowedNames,
+                  pinnedExternalTools: options.pinnedExternalTools,
+                  toolRegistry: options.toolRegistry,
                 },
               );
+              appendPolicyAudit({
+                scopeId: options.scopeId,
+                event: "plan_guard_recovery",
+                tool: req.name,
+                capability: verdict.capability ?? "unknown",
+                verdict: verdict.allowed ? "ALLOW" : "DENY",
+                reason: verdict.reason ?? "allowed",
+              });
               if (verdict.allowed) {
                 controller.allow();
               } else {
@@ -443,9 +467,14 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   const history = await ctl.pullHistory();
   const wireMessages = toWireMessages(history);
   const workspaceRoot = safeGetWorkingDirectory(ctl);
-  const resolvedScope = resolveChatScope(wireMessages, workspaceRoot);
+  const resolvedScope = resolveChatScope(
+    wireMessages,
+    workspaceRoot,
+    path.join(os.homedir(), ".lmstudio", "conversations"),
+  );
   const scopeId = resolvedScope.scopeId;
-  const extraAllowedPlanTools = parseAllowedMcpList(cfg.get("planAllowedMcpTools"));
+  const parsedAllowlist = parseAllowedMcpList(cfg.get("planAllowedMcpTools"));
+  const pinnedExternalPlanTools = parsedAllowlist.pinned;
 
   let contextLength = 32768;
   let modelId = "";
@@ -478,6 +507,22 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     if (cmd === "/fast" || cmd === "/deep") {
       forcedPhase = cmd === "/fast" ? "fast_exec" : "deep_reason";
       effectiveUserText = lastText.replace(/^\/(?:fast|deep)\b/i, "").trim() || "continue";
+    }
+
+    if (cmd === "/audit") {
+      const verifyRes = verifyPolicyAuditChain(scopeId);
+      const block = ctl.createContentBlock({
+        includeInContext: false,
+        style: { type: "customLabel", label: "silicon-audit" },
+      });
+      block.appendText(
+        `Tamper-Evident Policy Audit Chain (scope: ${scopeId}):\n` +
+          `• Status: ${verifyRes.valid ? "✅ VALID (cryptographic chain intact)" : `❌ TAMPERED at seq ${verifyRes.brokenAtSeq} (${verifyRes.error})`}\n` +
+          `• Entries: ${verifyRes.entries}\n` +
+          `• Head SHA-256: \`${verifyRes.headHash}\`\n` +
+          `• File: ${getAuditLogPath(scopeId)}`,
+      );
+      return;
     }
 
     if (cmd === "/scope") {
@@ -557,22 +602,23 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         style: { type: "customLabel", label: "silicon-harness" },
       });
       block.appendText(
-        `Silicon Harness v2.1.1 — Slash Command Palette (scope: ${scopeId} · ${resolvedScope.source}):\n` +
+        `Silicon Harness v3.0.0 — Slash Command Palette (scope: ${scopeId} · ${resolvedScope.source}):\n` +
           `• /scope [name]          — Inspect or pin an explicit scope ID for this chat\n` +
-          `• /plan <goal>           — Strict capability-isolated blueprint (workspace-confined, no network/secrets)\n` +
-          `• /plan show | scope     — Show this chat's plan or list all chat scopes\n` +
+          `• /plan <goal>           — Capability + schema-pinned blueprint (requires workspaceRoot; fail-closed)\n` +
+          `• /plan show|scope|hashes— Show plan, list scopes, or print MCP tool@sha256 schema digests\n` +
           `• /plan approve          — Unlock execution tools for this chat (alias: /approve)\n` +
           `• /plan clear            — Clear this chat's plan\n` +
+          `• /audit [verify]        — Verify hash-chained tamper-evident policy audit log for this chat\n` +
           `• /learn                 — Extract Rules & Skills proposal (scoped to this chat)\n` +
           `• /learn [--global] <r>  — Save a rule immediately (scoped by default, --global for all chats)\n` +
-          `• /learn save [--global] — Persist pending rules & skills (scoped by default, --global opt-in)\n` +
-          `• /learn list            — List global + scoped rules & skills\n` +
-          `• /learn remove [--global] <N> | clear [--global]\n` +
+          `• /learn save [--global] — Persist pending rules & skills (injection-scanned + quota-checked)\n` +
+          `• /learn mute-global     — Revoke global rules & skills for this chat (/learn unmute-global to restore)\n` +
+          `• /learn list | remove | clear\n` +
           `• /skill <name|list>     — Load bounded (16 KB) skill body on demand (also via sh_skill tool)\n` +
           `• /compact [--deep]      — Prune old tool bloat (or --deep native summary)\n` +
           `• /rescue [--deep]       — Reset a 100%-stuck UI context ring in a fresh session\n` +
           `• /fast | /deep <prompt> — Override thinking budget for this turn\n` +
-          `• /status                — Tokenizer count, scope, workspace, plan, memory & loop guard status`,
+          `• /status                — Tokenizer count, scope, OS sandbox, plan, memory & audit status`,
       );
       return;
     }
@@ -641,6 +687,38 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       return;
     }
 
+    if (cmd === "/plan" && sub === "hashes") {
+      let tmpSession: { tools: Tool[]; [Symbol.dispose](): void } | undefined;
+      try {
+        if (isRealModel(source)) {
+          tmpSession = (await ctl.startToolUseSession()) as unknown as {
+            tools: Tool[];
+            [Symbol.dispose](): void;
+          };
+        }
+        const mcpTools = tmpSession?.tools ?? [];
+        const lines = mcpTools.map(
+          (t) => `• ${t.name}@${computeToolSchemaHash(t).slice(0, 16)}`,
+        );
+        const block = ctl.createContentBlock({
+          includeInContext: false,
+          style: { type: "customLabel", label: "silicon-plan" },
+        });
+        block.appendText(
+          lines.length > 0
+            ? `Connected MCP Tool Schema Hashes (paste into \`planAllowedMcpTools\` to pin):\n${lines.join("\n")}`
+            : "No external MCP tools connected in this chat.",
+        );
+      } finally {
+        try {
+          tmpSession?.[Symbol.dispose]();
+        } catch {
+          // Ignore
+        }
+      }
+      return;
+    }
+
     if (cmd === "/plan" && sub === "clear") {
       const cleared = await clearActivePlanAsync(scopeId);
       const block = ctl.createContentBlock({
@@ -660,6 +738,29 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const filteredParts = parts.filter((p) => p !== "--global");
       const cleanSub = (filteredParts[1] ?? "").toLowerCase();
       const restText = filteredParts.slice(1).join(" ").trim();
+
+      if (cleanSub === "mute-global" || cleanSub === "unmute-global") {
+        const mute = cleanSub === "mute-global";
+        saveScopePolicy(scopeId, { muteGlobalRules: mute, muteGlobalSkills: mute });
+        appendPolicyAudit({
+          scopeId,
+          event: "global_memory_policy",
+          tool: "silicon-learn",
+          capability: "policy",
+          verdict: "INFO",
+          reason: mute ? "muted global rules & skills for this scope" : "unmuted global rules & skills",
+        });
+        const block = ctl.createContentBlock({
+          includeInContext: false,
+          style: { type: "customLabel", label: "silicon-learn" },
+        });
+        block.appendText(
+          mute
+            ? `🔇 Global rules & skills REVOKED for scope \`${scopeId}\`. Only this chat's scoped rules/skills will be injected.`
+            : `🔊 Global rules & skills RE-ENABLED for scope \`${scopeId}\`.`,
+        );
+        return;
+      }
 
       if (cleanSub === "list" || cleanSub === "show") {
         const globalRules = loadRules(undefined, true);
@@ -866,8 +967,16 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const normPct = Math.round((normTok / contextLength) * 100);
       const engineLabel =
         resp.engine === "rust"
-          ? "Pure Rust Tokio daemon (v2.1.1, SHA-256 verified)"
+          ? "Pure Rust Tokio daemon (v3.0.0, SHA-256 verified, env-scrubbed)"
           : "TypeScript built-in fallback";
+      const sandboxRes = await callRustDaemon<{ backend?: string; osEnforced?: boolean }>({
+        op: "sandbox_status",
+      });
+      const sandboxLine = sandboxRes?.backend
+        ? `${sandboxRes.backend} (OS-enforced: ${sandboxRes.osEnforced ? "YES" : "NO"})`
+        : "in_process_confined (TS fallback)";
+      const auditRes = verifyPolicyAuditChain(scopeId);
+      const scopePolicy = loadScopePolicy(scopeId);
       const planLine = activePlan
         ? `${activePlan.status.toUpperCase()} (${activePlan.status === "draft" ? "Read-Only" : "Execution"}) — ${activePlan.filePath}`
         : "none";
@@ -884,12 +993,14 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         style: { type: "customLabel", label: "silicon-harness" },
       });
       block.appendText(
-        `Silicon Harness v2.1.1 Status (scope: ${scopeId} · ${resolvedScope.source}):\n` +
+        `Silicon Harness v3.0.0 Status (scope: ${scopeId} · ${resolvedScope.source}):\n` +
           `• Model: ${modelId || "unknown"} (context: ${contextLength.toLocaleString()} tok)\n` +
-          `• Workspace root: ${workspaceRoot ?? "(none set in LM Studio)"}\n` +
+          `• Workspace root: ${workspaceRoot ?? "(none set — /plan path reads fail-closed)"}\n` +
           `• Engine: ${engineLabel}\n` +
+          `• OS Sandbox: ${sandboxLine}\n` +
+          `• Audit Chain: ${auditRes.valid ? `VALID (${auditRes.entries} entries, head ${auditRes.headHash.slice(0, 12)}…)` : `TAMPERED at seq ${auditRes.brokenAtSeq}`}\n` +
           `• Active Plan (scoped): ${planLine}\n` +
-          `• Learned Memory: ${mem.scopedCount} chat rule(s), ${mem.globalCount} global rule(s), ${mem.skillCount} skill(s)${mem.truncated ? " [TRUNCATED at 6K chars]" : ""}\n` +
+          `• Learned Memory: ${mem.scopedCount} chat rule(s), ${mem.globalCount} global rule(s)${scopePolicy.muteGlobalRules ? " [MUTED]" : ""}, ${mem.skillCount} skill(s)${mem.truncated ? " [TRUNCATED at 6K chars]" : ""}${mem.conflicts.length > 0 ? ` [${mem.conflicts.length} conflict(s)]` : ""}\n` +
           `• Loop Guard: ${loopCap > 0 ? `ON (cap ${loopCap.toLocaleString()} reasoning tok + phrase/dither/MCP timeout shield)` : "OFF (MCP timeout shield still ON)"}\n` +
           `• Visible transcript: ${formatTok(rawTok, exactRaw !== undefined)} tok (${rawPct}%)\n` +
           `• Prompt sent to model (excl. tool schemas): ${formatTok(normTok, isExact)} tok ${renderBar(normTok / contextLength)} ${normPct}%${isExact ? " (tokenizer counted)" : ""}\n` +
@@ -1029,11 +1140,18 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       ? buildNativeWorkspaceTools({ defaultCwd: workspaceRoot, scopeId })
       : [];
     const rawTools = [...nativeTools, ...mcpTools];
+    const toolRegistry = new Map<string, Tool>(rawTools.map((t) => [t.name, t]));
     let effectiveTools = rawTools;
     let blockedToolNames: string[] = [];
 
     if (isReadOnlyPlanMode) {
-      const gated = filterReadOnlyTools(rawTools, extraAllowedPlanTools);
+      if (parsedAllowlist.rejectedUnhashed.length > 0) {
+        ctl.createStatus({
+          status: "error",
+          text: `🔒 Rejected unhashed planAllowedMcpTools entries (${parsedAllowlist.rejectedUnhashed.join(", ")}). Run /plan hashes to pin '<name>@<sha256>'.`,
+        });
+      }
+      const gated = filterReadOnlyTools(rawTools, pinnedExternalPlanTools);
       effectiveTools = gated.allowed;
       blockedToolNames = gated.blockedNames;
 
@@ -1041,12 +1159,14 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         blockedToolNames.length > 0
           ? ` (${blockedToolNames.slice(0, 4).join(", ")}${blockedToolNames.length > 4 ? ", …" : ""})`
           : "";
-      const wsBadge = workspaceRoot ? ` · confined to ${path.basename(workspaceRoot)}` : "";
+      const wsBadge = workspaceRoot
+        ? ` · confined to ${path.basename(workspaceRoot)}`
+        : " · NO WORKSPACE (path reads fail-closed)";
       ctl.createStatus({
         status: "done",
         text: isPlanCreationTurn
-          ? `🔒 PLAN MODE [${scopeId}${wsBadge}] (Strict Allowlist + Realpath Guard): ${effectiveTools.length} read-only tools · ${blockedToolNames.length} blocked${blockedPreview}`
-          : `🔒 PLAN MODE [${scopeId}${wsBadge}] (Draft · Strict Allowlist): ${effectiveTools.length} tools · ${blockedToolNames.length} blocked (run /plan approve to unlock)`,
+          ? `🔒 PLAN MODE [${scopeId}${wsBadge}] (Capability + Schema-Hash Gate): ${effectiveTools.length} read-only tools · ${blockedToolNames.length} blocked${blockedPreview}`
+          : `🔒 PLAN MODE [${scopeId}${wsBadge}] (Draft · Capability Gate): ${effectiveTools.length} tools · ${blockedToolNames.length} blocked (run /plan approve to unlock)`,
       });
     }
     if (resolvedScope.warning && isPlanCreationTurn) {
@@ -1088,6 +1208,21 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     const resilientTools = wrapToolsForResilience(effectiveTools, ctl, {
       maxIdenticalCalls: 3,
       onToolStatus: (text) => setHudText("loading", text),
+      onSecretsRedacted: (toolName, count, kinds) => {
+        appendPolicyAudit({
+          scopeId,
+          event: "secret_redaction",
+          tool: toolName,
+          capability: "secret_redaction",
+          verdict: "REDACTED",
+          reason: `Redacted ${count} secret(s): ${kinds.join(", ")}`,
+          redactions: count,
+        });
+        ctl.createStatus({
+          status: "done",
+          text: `🛡️ Redacted ${count} secret(s) (${kinds.join(", ")}) from '${toolName}' before model context`,
+        });
+      },
       onToolResult: (callId, formattedUiText) => {
         if (callId === undefined) return;
         const entry = toolBlocks.get(callId);
@@ -1432,8 +1567,10 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         const recovered = await runThinkingLoopRecovery(source, compactResp.messages, watchdog, ctl, {
           tools: [],
           isReadOnlyPlanMode,
+          scopeId,
           workspaceRoot,
-          extraAllowedNames: extraAllowedPlanTools,
+          pinnedExternalTools: pinnedExternalPlanTools,
+          toolRegistry,
         });
         if (recovered) generatedOutput = recovered;
       }
@@ -1460,9 +1597,18 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
                 req.arguments as Record<string, unknown> | undefined,
                 {
                   workspaceRoot,
-                  extraAllowedNames: extraAllowedPlanTools,
+                  pinnedExternalTools: pinnedExternalPlanTools,
+                  toolRegistry,
                 },
               );
+              appendPolicyAudit({
+                scopeId,
+                event: "plan_guard",
+                tool: req.name,
+                capability: verdict.capability ?? "unknown",
+                verdict: verdict.allowed ? "ALLOW" : "DENY",
+                reason: verdict.reason ?? "allowed",
+              });
               if (verdict.allowed) {
                 controller.allow();
               } else {
@@ -1569,8 +1715,10 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const recovered = await runThinkingLoopRecovery(source, compactResp.messages, watchdog, ctl, {
         tools: resilientTools,
         isReadOnlyPlanMode,
+        scopeId,
         workspaceRoot,
-        extraAllowedNames: extraAllowedPlanTools,
+        pinnedExternalTools: pinnedExternalPlanTools,
+        toolRegistry,
         recordToolBlock,
       });
       if (recovered) generatedOutput = recovered;

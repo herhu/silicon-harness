@@ -1,5 +1,6 @@
 import * as crypto from "node:crypto";
 import type { PredictionLoopHandlerController, Tool } from "@lmstudio/sdk";
+import { redactSecrets } from "./redact";
 
 export interface LoopTripResult {
   tripped: boolean;
@@ -212,6 +213,30 @@ export interface ResilienceHooks {
   maxIdenticalCalls?: number;
   onToolResult?: (callId: number | undefined, formattedUiText: string) => void;
   onToolStatus?: (text: string) => void;
+  onSecretsRedacted?: (toolName: string, count: number, kinds: string[]) => void;
+}
+
+function scrubToolReturnValue(
+  value: unknown,
+  toolName: string,
+  hooks: ResilienceHooks,
+): unknown {
+  if (typeof value === "string") {
+    const rep = redactSecrets(value);
+    if (rep.count > 0) hooks.onSecretsRedacted?.(toolName, rep.count, rep.kinds);
+    return rep.redactedText;
+  }
+  try {
+    const serialized = JSON.stringify(value);
+    const rep = redactSecrets(serialized);
+    if (rep.count > 0) {
+      hooks.onSecretsRedacted?.(toolName, rep.count, rep.kinds);
+      return JSON.parse(rep.redactedText);
+    }
+    return value;
+  } catch {
+    return value;
+  }
 }
 
 /**
@@ -373,8 +398,9 @@ export function wrapToolsForResilience(
                 emitUiResult(ctx, retried.json);
                 return retried.json;
               }
-              emitUiResult(ctx, retried.value);
-              return retried.value;
+              const scrubbedRetry = scrubToolReturnValue(retried.value, toolName, hooks);
+              emitUiResult(ctx, scrubbedRetry);
+              return scrubbedRetry;
             }
             ctl.createStatus({
               status: "done",
@@ -393,8 +419,9 @@ export function wrapToolsForResilience(
           }
         }
 
-        emitUiResult(ctx, result.value);
-        return result.value;
+        const scrubbedValue = scrubToolReturnValue(result.value, toolName, hooks);
+        emitUiResult(ctx, scrubbedValue);
+        return scrubbedValue;
       },
     } as Tool;
   });

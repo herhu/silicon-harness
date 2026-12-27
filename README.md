@@ -1,40 +1,39 @@
-# Silicon Harness `v2.1.1` (`hernanhumana/silicon-harness`)
+# Silicon Harness `v3.0.0` (`hernanhumana/silicon-harness`)
 
-> **LM Studio agents loop, forget corrections, mutate files during planning, and stall at 100% context.**
-> Silicon Harness adds strict capability-allowlisted & workspace-confined `/plan` mode, multi-signal `/scope` isolation, scoped + bounded `sh_skill` loading, a bounded thinking-loop circuit breaker, MCP timeout recovery, objective-preserving `/compact` + content-matched `/rescue`, and a fail-closed SHA-256-pinned Rust Tokio daemon.
+> **LM Studio agents loop, forget corrections, leak secrets, mutate files during planning, and stall at 100% context.**
+> Silicon Harness `v3.0.0` implements **Proof-Carrying Plan Execution (PCPE v1.0)**: capability + MCP schema-hash gating, OS-level read-only sandboxing, pre-context secret-content redaction, tamper-evident hash-chained policy audit receipts, collision-resistant scoping with per-chat global revocation, prompt-injection skill quarantine, and a fail-closed SHA-256-pinned Rust Tokio daemon.
 
 > Want *only* lightweight context compaction? See our focused sibling plugin: [`hernanhumana/silicon-compact`](https://lmstudio.ai/hernanhumana/silicon-compact).
 
 ---
 
-## Architecture & Verifiable Guarantees (`v2.1.1`)
+## Architecture & Verifiable Guarantees (`v3.0.0`)
 
-1. **Strict Capability-Allowlisted & Workspace-Confined `/plan` Mode (`src/plan.ts`, `src/handler.ts`)**
-   - **Layer 1 (Static Capability Allowlist):** By default, ONLY our 4 audited native read-only tools (`sh_read`, `sh_grep`, `sh_skill`, and `sh_job`) are enabled in `/plan` — eliminating regex guessing against arbitrary external MCP tools (`getHTTPData`, `searchWebpage`, `view_page`, `read_feed`, `list_remote_files`, etc.). Power users can explicitly opt in specific external tools via `planAllowedMcpTools`, which still pass an acronym-aware network/mutating denylist.
-   - **Layer 2 (Runtime Argument + Realpath Isolation + Secret-Skipping `sh_grep`):** Enforced via `guardToolCall` on both primary and recovery turns — blocks non-read-only actions on *any* `*job*` tool and compound mutating `action`/`op`/`method` parameters (`kill_all`, `deleteItem`) on any tool; decodes up to 2 percent-encoding layers to block all URL schemes (`http(s)`, `ftp(s)`, `ws(s)`, `ssh`, `file`, `data`, `gopher`), `%253A%252F%252F`, and network keys (`url`/`uri`/`endpoint`/`host`/`proxy`); resolves symlinks via `realpathSync` / `fs::canonicalize` to block sensitive credential paths (`.env*`, `~/.ssh`, `~/.aws`, `~/.kube/config`, `~/.git-credentials`, `*.pem`/`*.key`, `/etc/shadow`), skips sensitive files & symlinks inside `sh_grep`, and confines reads strictly inside LM Studio's active `ctl.getWorkingDirectory()` workspace root.
-2. **Multi-Signal `/scope` Isolation + Explicit Global Opt-In (`src/scope.ts`, `src/learn.ts`)**
-   - Resolves scope in strict priority order: (1) latest explicit `/scope <name>` command in chat history (immune to message edits/compaction), (2) `ctl.getWorkingDirectory()` + first substantive non-slash user prompt (skipping trivial greetings like `"hi"`/`"continue"`), (3) `chat-ephemeral` with a visible UI warning.
-   - Plans, pending `/learn` proposals, project rules, and skills all default to per-scope storage under `~/.silicon-harness/scopes/<scopeId>/`; global rules/skills require explicit `--global`.
-   - Atomic `fsync` + rename (+ best-effort parent-dir `fsync`) writes; manual notes in `rules.md` are preserved; overwritten skills create `.bak.md` backups; visible UI warning fires if injected memory exceeds the 6,000-char KV budget.
-3. **Scoped, Bounded, Symlink-Safe Skill Loading (`sh_skill` + `/skill`)**
-   - Skills resolve scoped-first then global fallback, enforce canonical `realpath` confinement inside `skills/`, and cap reads strictly at **16 KB** (`MAX_SKILL_BYTES = 16_384`) in both Rust and TypeScript (including bounding daemon responses).
-4. **Fail-Closed Rust Binary Trust & Commit-Pinned Cross-Repo CI (`src/rustBridge.ts`, `rust-engine.lock.json`, `.github/workflows/ci.yml`)**
-   - Unified single state root (`~/.silicon-harness/`, including `lineage.sqlite`, with idempotent per-file legacy migration).
-   - **Fail-closed by default:** Requires an exact SHA-256 match from `SILICON_HARNESS_SHA256` or `~/.silicon-harness/trusted-binary.sha256` (created in one command via `npm run trust-rust`), unless `SILICON_HARNESS_ALLOW_UNPINNED=1` is explicitly set for local development.
-   - Verifies canonical `realpath`, regular executable file, POSIX owner UID (`self` or `root`), non-group/world-writable binary (`0o022`), and safe parent directories up to `$HOME`/`/`; caches async streaming SHA-256 by `(realpath, dev, ino, mtimeMs, size)`.
-   - Zero synchronous RPC calls (`callRustRpcSync` removed); validates both `protocol === 2` AND `version === "2.1.1"` on daemon `ping`; uses `StringDecoder("utf8")` chunk-safe framing, continuously drains `stderr` into a bounded 4 KB ring buffer, caps in-flight requests (`64`) & `stdin` backpressure, sends `op: "cancel"` to abort timed-out Tokio tasks, and cleanly recycles the daemon on framing overflow or repeated timeouts.
-   - CI checks out [`herhu/harness-compact`](https://github.com/herhu/harness-compact) at the **exact 40-char commit SHA pinned in `rust-engine.lock.json`**, verifies cross-repo version/protocol lock, runs `cargo clippy -D warnings` + `cargo test`, pins the compiled SHA-256, and executes the full TypeScript E2E + benchmark suite.
-5. **Bounded Thinking-Loop Breaker, Objective-Preserving Compaction & Content-Matched `/rescue`**
-   - Live `<think>` watchdog detects phrase repetition, dithering spirals, and configurable token caps; recovers with a `head + tail` excerpt, tools enabled, runtime `guardToolCall`, and a secondary 768-tok recovery watchdog.
-   - Compaction tracks exact `pruned_messages`, `summarized_messages`, and `dropped_messages` across every branch, caps oversized single tail messages, and preserves the original user objective under emergency overflow.
-   - `/rescue` matches existing `.conversation.json` files by actual user-message overlap before inheriting a chat title (never borrowing an unrelated chat's title or plugin config).
+1. **Proof-Carrying Plan Execution & Capability + Schema-Hash Gating (`src/capabilities.ts`, `src/plan.ts`, `spec/SILICON_HARNESS_SPEC_v1.md`)**
+   - **Capability-Based Static Gate:** Every tool is classified into explicit capabilities (`read_workspace`, `write_workspace`, `process_exec`, `process_control`, `network`, `skill_read`, `unknown`). Unknown tools fail closed. External MCP tools can ONLY be opted into `/plan` by **`<toolName>@<sha256>`** pinned to `pluginIdentifier + description + parametersJsonSchema` (view hashes via `/plan hashes`) — any silent MCP schema drift automatically fails closed.
+   - **Fixpoint URL/Path Guard & Fail-Closed `workspaceRoot`:** Repeatedly decodes percent-encoding, HTML entities, and backslashes to fixpoint, blocking protocol-relative (`//host`) and any-scheme URLs (`http:`, `ftp:`, `ws:`, `ssh:`, `file:`, `javascript:`, `data:`, `gopher:`, `ldap:`, etc.) under *any* key. Path-reading tools (`sh_read`, `sh_grep`) **require** an active LM Studio Working Directory (`workspaceRoot`) in `/plan` mode and fail closed when absent.
+   - **OS-Level Sandbox (`crates/core/src/sandbox.rs`):** macOS Seatbelt (`/usr/bin/sandbox-exec`) and Linux Bubblewrap (`/usr/bin/bwrap`) kernel-enforced read-only, no-network profiles (tested live on macOS proving workspace read succeeds while writes and outside-workspace reads return `Operation not permitted`).
+2. **Pre-Context Secret-Content Redaction (`src/redact.ts`, `crates/core/src/redact.rs`)**
+   - Goes beyond filename filtering (`sh_grep` skips `.env`/secret files) by scanning **actual tool output content** in BOTH Rust and TypeScript for PEM private keys, AWS keys, GitHub PATs, API tokens (`sk-...`), JWTs, credentialed DB URIs, and secret assignments — replacing them with deterministic `[REDACTED:<kind>:sha256:<8hex>]` before entering LLM context.
+3. **Tamper-Evident Hash-Chained Policy Audit Log (`src/audit.ts`, `crates/core/src/audit.rs`)**
+   - Every `/plan` decision (`ALLOW`/`DENY`), secret redaction, and policy change appends a hash-chained JSONL entry (`prevHash -> entryHash`) under `~/.silicon-harness/audit/<scopeId>.audit.jsonl`. Run `/audit verify` anytime to cryptographically detect even a single-byte tamper.
+4. **State Integrity: Collision-Resistant `/scope`, Provenance, Quarantine & Rollback (`src/scope.ts`, `src/learn.ts`)**
+   - Resolves scope via: (1) explicit `/scope <name>`, (2) unique LM Studio `<createdAtMs>.conversation.json` multi-turn match (`lms-<id>`), (3) `workspaceRoot + substantive prompt`, (4) `chat-ephemeral` warning.
+   - Global rules/skills are visibly provenance-tagged (`[global]`), support `[expires: YYYY-MM-DD]` and contradiction detection (`Always X` vs `Never X`), and can be revoked per chat via `/learn mute-global` / `/learn unmute-global`.
+   - Skills enforce write-path `lstat` symlink refusal, hard quotas (`50` skills / `100` rules / `16 KB` skill / `64 KB` plan), and automatic prompt-injection quarantine (`skills/.quarantine/`).
+   - Legacy migrations record `.migration-manifest.json` with clean `rollbackLegacyMigration()`.
+5. **Supply Chain & Least-Privilege Rust Tokio Daemon (`src/rustBridge.ts`, `rust-engine.lock.json`, `.github/workflows/ci.yml`)**
+   - Fail-closed SHA-256 verification (supports `SILICON_HARNESS_SHA256`, published `rust-engine.lock.json` `releaseDigests`, or `npm run trust-rust`), POSIX owner/permission/parent-dir checks, least-privilege env scrubbing (strips `*_SECRET*`/`*_TOKEN*`/`*_KEY*`/`AWS_*`/`GITHUB_*`), chunk-safe `StringDecoder("utf8")`, drained 4 KB `stderr` ring, awaited `stdin` backpressure drain, and PGID-killing `op: "cancel"` verified in live E2E.
+   - All GitHub Actions are **40-char commit-SHA pinned** on pinned `ubuntu-24.04` and pinned `rust-toolchain.toml` (`1.92.0`), with CycloneDX SBOM (`npm run sbom`), SLSA build provenance (`herhu/harness-compact/.github/workflows/release.yml`), 53-case public bypass corpus (`security/bypass-corpus.json`), Rust `proptest` fuzzing, PCPE v1 conformance suite (`npm run conformance`), held-out evaluation traces (`benchmarks/held_out_traces.json`), and line coverage gate (`npm run test:coverage`).
 
 ---
 
-## Reproducible Benchmarks
+## Benchmarks, Conformance & Open Spec
 
-- **Part A (CI-Reproducible Regression & Daemon Benchmarks):** Reproduce anytime via `npm run bench` — see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`benchmarks/results.json`](benchmarks/results.json). Sequential vs. parallel `5 × sleep 0.20` speedup is measured live (zero assumed baselines), and offline compaction explicitly documents its `chars/4` heuristic estimator.
-- **Part B (External Local Hardware Study, non-CI):** Live Apple M5 32 GB `llama.cpp` KV-cache ablations live separately in [`herhu/harness-compact/results/scorecard.md`](https://github.com/herhu/harness-compact/blob/main/results/scorecard.md).
+- **Open Specification & Conformance Suite:** [`spec/SILICON_HARNESS_SPEC_v1.md`](spec/SILICON_HARNESS_SPEC_v1.md) — run `npm run conformance`.
+- **Public Bypass Corpus:** [`security/bypass-corpus.json`](security/bypass-corpus.json) (53 adversarial + 6 safe cases).
+- **Held-Out Regression & Daemon Benchmarks:** [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) + [`benchmarks/results.json`](benchmarks/results.json) + [`benchmarks/held_out_traces.json`](benchmarks/held_out_traces.json).
+- **External Local Apple M5 Hardware Study (non-CI):** [`herhu/harness-compact/results/scorecard.md`](https://github.com/herhu/harness-compact/blob/main/results/scorecard.md).
 
 ---
 
@@ -42,33 +41,23 @@
 
 | Command | Mode / Cost | Description |
 | :--- | :--- | :--- |
-| `/help` | `0` tok | Show full command palette, active scope ID, and scope source. |
-| `/scope [name]` | `0` tok | Inspect active scope/workspace or pin an explicit scope ID for this chat. |
-| `/plan <goal>` | Read-Only (`DRAFT`) | Strict capability-allowlisted, workspace-confined blueprint mode. |
-| `/plan show` / `/plan scope` | `0` tok | Show this chat's plan or list all chat scopes with plans. |
+| `/help` | `0` tok | Show full command palette, scope ID, and scope source. |
+| `/scope [name]` | `0` tok | Inspect active scope/workspace or pin an explicit scope ID. |
+| `/plan <goal>` | Read-Only (`DRAFT`) | Capability + schema-pinned blueprint (requires `workspaceRoot`, fail-closed). |
+| `/plan show\|scope\|hashes` | `0` tok | Show plan, list scopes, or print `<tool>@<sha256>` digests for connected MCP tools. |
 | `/plan approve` / `/approve` | `0` tok | Unlock execution tools for this chat while keeping the plan pinned. |
 | `/plan clear` | `0` tok | Clear this chat's plan and return to normal mode. |
+| `/audit [verify]` | `0` tok | Cryptographically verify the hash-chained policy audit log for this chat. |
 | `/learn` | 1 LLM call | Extract a reviewable scoped Rules & Skills proposal. |
 | `/learn [--global] <rule>` | `0` LLM calls | Save a rule immediately (scoped by default; `--global` for all chats). |
-| `/learn save [--global]` | `0` tok | Persist pending rules & skills (scoped by default; `--global` opt-in). |
-| `/learn list` / `remove` / `clear` | `0` tok | Inspect or prune scoped or `--global` rules & skills. |
-| `/skill <name\|list>` | `0` tok | List scoped/global skills or load a 16 KB bounded skill body (also via `sh_skill`). |
-| `/compact [--deep]` | `0` or 1 LLM call | Prune old tool bloat (or summarize deeply) with exact message accounting. |
+| `/learn save [--global]` | `0` tok | Persist pending rules & skills (injection-quarantined & quota-checked). |
+| `/learn mute-global\|unmute-global` | `0` tok | Revoke or restore global rules & skills for this chat. |
+| `/learn list\|remove\|clear` | `0` tok | Inspect or prune scoped or `--global` rules & skills. |
+| `/skill <name\|list>` | `0` tok | Load a 16 KB bounded skill body (also via `sh_skill` tool). |
+| `/compact [--deep]` | `0` or 1 LLM call | Prune old tool bloat (or summarize deeply) with exact non-double-counted accounting. |
 | `/rescue [--deep]` | `0` or 1 LLM call | Write a content-matched `.conversation.json` session to reset a 100% UI context ring. |
 | `/fast <prompt>` / `/deep <prompt>` | Per-turn | Force `FAST_EXEC` or `DEEP_REASON` thinking cap for this turn. |
-| `/status` | `0` tok | Show scope, workspace root, tokenizer count, plan, memory, engine mode, and loop guard status. |
-
----
-
-## Installation, Threat Model & Known Limitations
-
-- **Install:** [lmstudio.ai/hernanhumana/silicon-harness](https://lmstudio.ai/hernanhumana/silicon-harness) → **Run in LM Studio** (or `lms get hernanhumana/silicon-harness`).
-- **Optional Rust Turbo Engine:** Build [`herhu/harness-compact`](https://github.com/herhu/harness-compact) at the commit pinned in `rust-engine.lock.json` and run `npm run trust-rust` (writes `~/.silicon-harness/trusted-binary.sha256` with `0o600` permissions).
-- **Local Threat Model:** Binary SHA-256 pinning and permission checks protect against accidental/unverified binary execution and group/world-writable tampering; a same-UID attacker who can modify files owned by the current user already has full control over the Node plugin process itself (so same-UID filesystem TOCTOU is outside the local threat model).
-- **Known Limitations:**
-  - LM Studio's bottom-right UI ring tracks the visible transcript and cannot be mutated in place; use `/rescue` to open a clean session.
-  - Without an explicit `/scope <name>` or LM Studio Working Directory, scope falls back to the first substantive user prompt (or `chat-ephemeral` with a warning on trivial greetings).
-  - Live `KV ~%` and `~tok/s` during prefill are parsed from today's latest rotated LM Studio server log and are approximate under concurrent workloads.
+| `/status` | `0` tok | Show scope, workspace, OS sandbox, audit chain head, plan, memory & loop guard status. |
 
 ---
 
@@ -78,8 +67,10 @@
 npm ci
 npm run verify-versions
 npm run typecheck
-npm test
-npm run trust-rust   # optional: pin your locally built Rust binary
+npm run sbom
+npm run test:coverage
+npm run conformance
+npm run trust-rust   # pin locally built Rust binary
 npm run bench
 ```
 
