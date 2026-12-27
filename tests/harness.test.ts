@@ -737,4 +737,58 @@ describe("/project sandboxed coding workspace, write confinement, project skills
 
     assert.equal(clearBoundProject(scope), true);
   });
+
+  it("nudges user to bind a project when coding or editing files with no project bound", () => {
+    const editedTip = predictProactiveTip({
+      userText: "add dark mode",
+      isSlash: false,
+      hasActivePlan: false,
+      hasBoundProject: false,
+      mutatingToolUsed: true,
+      contextPct: 20,
+      compacted: false,
+      loopTripped: false,
+      ringDriftShown: false,
+    });
+    assert.ok(editedTip && editedTip.includes("LM Studio temp dir") && editedTip.includes("/project new <name>"));
+
+    const intentTip = predictProactiveTip({
+      userText: "build a new Tizen app",
+      isSlash: false,
+      hasActivePlan: false,
+      hasBoundProject: false,
+      mutatingToolUsed: false,
+      contextPct: 12,
+      compacted: false,
+      loopTripped: false,
+      ringDriftShown: false,
+    });
+    assert.ok(intentTip && intentTip.includes("No project bound yet") && intentTip.includes("/project new <name>"));
+
+    const boundTip = predictProactiveTip({
+      userText: "build a new Tizen app",
+      isSlash: false,
+      hasActivePlan: false,
+      hasBoundProject: true,
+      mutatingToolUsed: true,
+      contextPct: 20,
+      compacted: false,
+      loopTripped: false,
+      ringDriftShown: false,
+    });
+    assert.equal(boundTip, null);
+
+    const loopTip = predictProactiveTip({
+      userText: "build a new Tizen app",
+      isSlash: false,
+      hasActivePlan: false,
+      hasBoundProject: false,
+      mutatingToolUsed: true,
+      contextPct: 20,
+      compacted: false,
+      loopTripped: true,
+      ringDriftShown: false,
+    });
+    assert.ok(loopTip && loopTip.includes("/fast"));
+  });
 });

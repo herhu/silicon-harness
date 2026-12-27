@@ -1390,6 +1390,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
   const toolPluginMap = buildToolPluginMap(effectiveTools);
   const turnToolEvents: ToolEpisodeEvent[] = [];
+  let mutatingToolUsed = false;
   const resilientTools = wrapToolsForResilience(effectiveTools, ctl, {
     maxIdenticalCalls: 3,
     maxToolOutputChars: DEFAULT_MAX_TOOL_OUTPUT_CHARS,
@@ -1407,6 +1408,9 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     },
     onToolEvent: (ev) => {
       if (turnToolEvents.length < 12) turnToolEvents.push(ev);
+      if (/^(?:sh_edit|sh_fs)$|(?:write|edit|create|mkdir|delete|move|copy)/i.test(ev.tool)) {
+        mutatingToolUsed = true;
+      }
     },
     onSecretsRedacted: (toolName, count, kinds) => {
       ctl.createStatus({
@@ -1655,6 +1659,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       userText: effectiveUserText,
       isSlash,
       hasActivePlan: Boolean(activePlan) || isPlanCreationTurn,
+      hasBoundProject: Boolean(boundProject),
+      mutatingToolUsed,
       contextPct: effectivePct,
       compacted: compactResp.compacted,
       loopTripped: Boolean(watchdog.trip),

@@ -2,6 +2,8 @@ export interface ProactiveTipContext {
   userText: string;
   isSlash: boolean;
   hasActivePlan: boolean;
+  hasBoundProject?: boolean;
+  mutatingToolUsed?: boolean;
   contextPct: number;
   compacted: boolean;
   loopTripped: boolean;
@@ -103,6 +105,9 @@ const COMPLEX_TASK_RE =
 const PUSHBACK_EXPLORE_RE =
   /\b(?:too\s+basic|really\s+basic|generic|obvious|boring|out\s+of\s+(?:the\s+)?box|brainstorm|unconventional|non-?obvious|blow\s*my\s*mind)\b/i;
 
+const CODING_APP_INTENT_RE =
+  /\b(?:create|build|scaffold|make|write|start|code|init(?:ialize)?)\s+(?:(?:a|an|the)\s+)?(?:new\s+)?(?:app|project|repo|cli|script|website|web\s+app|server|api|plugin|extension|package|service|bot|dashboard|tizen\s+app|component|module)\b/i;
+
 /**
  * Predicts at most ONE high-signal, non-intrusive command tip (< 0.05 ms, 0 LLM calls)
  * based on what is happening right now in the conversation.
@@ -114,6 +119,9 @@ export function predictProactiveTip(ctx: ProactiveTipContext): string | null {
   if (!ctx.ringDriftShown && (ctx.contextPct >= 75 || ctx.compacted)) {
     return `💡 Context at ${ctx.contextPct}% — tip: \`/compact --deep\` (1-call summary) or \`/rescue\` (fresh session).`;
   }
+  if (ctx.hasBoundProject === false && ctx.mutatingToolUsed) {
+    return "💡 Files edited with no project bound (saved in LM Studio temp dir) — click + Add Project in Silicon Notch or run `/project new <name>` to sandbox & enable git undo.";
+  }
   if (!ctx.isSlash) {
     const trimmed = ctx.userText.trim();
     if (PUSHBACK_EXPLORE_RE.test(trimmed)) {
@@ -121,6 +129,9 @@ export function predictProactiveTip(ctx: ProactiveTipContext): string | null {
     }
     if (trimmed.length > 10 && trimmed.length < 280 && CORRECTION_RE.test(trimmed)) {
       return "💡 Correction detected — tip: save it permanently with `/learn <rule>` (0 LLM calls).";
+    }
+    if (ctx.hasBoundProject === false && CODING_APP_INTENT_RE.test(trimmed)) {
+      return "💡 No project bound yet — click + Add Project in Silicon Notch or run `/project new <name>` so code stays sandboxed in your folder with AGENTS.md & git undo.";
     }
     if (!ctx.hasActivePlan && COMPLEX_TASK_RE.test(trimmed)) {
       return "💡 Multi-step task — tip: `/plan <goal>` inspects read-only first before editing files.";
