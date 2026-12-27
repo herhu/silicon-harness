@@ -9,7 +9,14 @@ export interface ProactiveTipContext {
 }
 
 const KNOWN_COMMANDS: Array<{ cmd: string; desc: string }> = [
-  { cmd: "/plan", desc: "Read-only planning mode (/plan <goal>, /plan approve, /plan clear)" },
+  {
+    cmd: "/plan",
+    desc: "Read-only planning mode (/plan <goal>, /plan approve, /plan clear)",
+  },
+  {
+    cmd: "/project",
+    desc: "Bind or scaffold a sandboxed coding project (/project <path|new name|init|undo|clear>)",
+  },
   {
     cmd: "/explore",
     desc: "Latent synthesis (/explore [--deep] <topic> or /explore fuse 1+2)",

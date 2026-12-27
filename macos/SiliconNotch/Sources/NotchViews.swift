@@ -1,13 +1,13 @@
 import SwiftUI
 
-/// Top-center MacBook Notch island ("Dynamic Island") with smooth spring hover expansion.
+/// Top-center MacBook Notch island ("Dynamic Island") with smooth spring hover expansion,
+/// 3-tab hub (`HUD` | `Plans` | `Project`), clickable native Markdown opens, and Auto-Send.
 struct NotchIslandView: View {
     @ObservedObject var model: HudModel
 
-    static let expandedWidth: CGFloat = 476
-    static let expandedHeight: CGFloat = 198
-    static let panelWidth: CGFloat = 500
-    static let panelHeight: CGFloat = 216
+    static let expandedWidth: CGFloat = 492
+    static let panelWidth: CGFloat = 516
+    static let panelHeight: CGFloat = 312
 
     private var collapsedWidth: CGFloat {
         model.hasHardwareNotch ? model.notchWidth + 146 : 210
@@ -22,7 +22,7 @@ struct NotchIslandView: View {
     }
 
     private var currentHeight: CGFloat {
-        model.isExpanded ? Self.expandedHeight : collapsedHeight
+        model.isExpanded ? model.activeExpandedHeight : collapsedHeight
     }
 
     private var bottomCornerRadius: CGFloat {
@@ -62,9 +62,9 @@ struct NotchIslandView: View {
 
                 if model.isExpanded {
                     expandedContent
-                        .padding(.top, model.hasHardwareNotch ? model.notchHeight + 6 : 14)
-                        .padding(.horizontal, 18)
-                        .padding(.bottom, 14)
+                        .padding(.top, model.hasHardwareNotch ? model.notchHeight + 6 : 12)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 13)
                         .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
                 } else {
                     collapsedWings
@@ -74,14 +74,14 @@ struct NotchIslandView: View {
             }
             .frame(width: currentWidth, height: currentHeight, alignment: .top)
             .padding(.top, model.hasHardwareNotch ? 0 : 6)
-            .animation(.spring(response: 0.28, dampingFraction: 0.80), value: model.isExpanded)
+            .animation(.spring(response: 0.26, dampingFraction: 0.82), value: model.isExpanded)
+            .animation(.spring(response: 0.24, dampingFraction: 0.84), value: model.activeTab)
         }
         .frame(width: Self.panelWidth, height: Self.panelHeight, alignment: .top)
     }
 
     private var collapsedWings: some View {
         HStack(spacing: 0) {
-            // Left wing: live pixel Silicon Pet + pulsing status dot
             HStack(spacing: 6) {
                 SiliconPetView(state: model.snapshot.state, size: 22)
                 Circle()
@@ -91,10 +91,8 @@ struct NotchIslandView: View {
             .frame(width: model.hasHardwareNotch ? 68 : 60, alignment: .leading)
             .padding(.leading, 12)
 
-            // Center cutout behind physical MacBook camera notch
             Spacer(minLength: model.hasHardwareNotch ? model.notchWidth : 12)
 
-            // Right wing: compact monospaced live readout (ctx% / tok/s / zzz)
             Text(model.wingReadoutText)
                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                 .foregroundColor(
@@ -107,10 +105,94 @@ struct NotchIslandView: View {
     }
 
     private var expandedContent: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            // Row 1: Pet + Workspace + Mode badge + Session stats + Detach button
+        VStack(alignment: .leading, spacing: 10) {
+            tabSwitcherHeader
+
+            switch model.activeTab {
+            case .hud:
+                hudTabBody
+            case .plans:
+                plansTabBody
+            case .project:
+                projectTabBody
+            }
+        }
+    }
+
+    private var tabSwitcherHeader: some View {
+        HStack(spacing: 6) {
+            tabPill(.hud, label: "HUD", icon: "gauge.medium")
+            tabPill(.plans, label: "Plans (\(model.plans.count))", icon: "doc.text")
+            tabPill(.project, label: "Project", icon: "folder")
+
+            Spacer(minLength: 8)
+
+            // Auto-Send toggle (bolt icon)
+            Button(action: { model.toggleAutoSend() }) {
+                Image(systemName: model.autoSendEnabled ? "bolt.fill" : "bolt")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(
+                        model.autoSendEnabled
+                            ? Color(red: 0.98, green: 0.78, blue: 0.22)
+                            : .white.opacity(0.45)
+                    )
+                    .frame(width: 24, height: 22)
+                    .background(Color.white.opacity(model.autoSendEnabled ? 0.14 : 0.06))
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help(model.autoSendEnabled ? "Auto-Send to LM Studio: ON" : "Auto-Send to LM Studio: OFF (copy mode)")
+
+            // Detach / Dock Pixel Silicon Pet
+            Button(action: {
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
+                    model.isPetDetached.toggle()
+                }
+            }) {
+                Image(systemName: model.isPetDetached ? "pin.fill" : "pin")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(model.isPetDetached ? model.modeAccentColor : .white.opacity(0.65))
+                    .frame(width: 24, height: 22)
+                    .background(Color.white.opacity(0.08))
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help(model.isPetDetached ? "Dock Silicon Pet back into Notch" : "Detach floating Silicon Pet")
+        }
+    }
+
+    private func tabPill(_ tab: NotchTab, label: String, icon: String) -> some View {
+        let active = model.activeTab == tab
+        return Button(action: {
+            model.activeTab = tab
+            if tab != .hud {
+                model.refreshPlansAndProjects()
+            }
+        }) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 9.5, weight: .semibold))
+                Text(label)
+                    .font(.system(size: 10.5, weight: .semibold))
+            }
+            .foregroundColor(active ? .white : .white.opacity(0.55))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(active ? Color.white.opacity(0.15) : Color.white.opacity(0.04))
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.white.opacity(active ? 0.16 : 0.05), lineWidth: 1)
+            )
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // === TAB 1: HUD ===
+    private var hudTabBody: some View {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                SiliconPetView(state: model.snapshot.state, size: 34)
+                SiliconPetView(state: model.snapshot.state, size: 32)
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
@@ -127,14 +209,13 @@ struct NotchIslandView: View {
                             .background(model.modeAccentColor.opacity(0.16))
                             .clipShape(Capsule())
                     }
-
                     Text(model.displaySubtitle)
                         .font(.system(size: 10.5))
                         .foregroundColor(.white.opacity(0.55))
                         .lineLimit(1)
                 }
 
-                Spacer(minLength: 8)
+                Spacer(minLength: 6)
 
                 VStack(alignment: .trailing, spacing: 2) {
                     Text("\(model.elapsedLabel) · \(model.snapshot.promptCount)p")
@@ -144,24 +225,8 @@ struct NotchIslandView: View {
                         .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                         .foregroundColor(.white.opacity(0.32))
                 }
-
-                Button(action: {
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
-                        model.isPetDetached.toggle()
-                    }
-                }) {
-                    Image(systemName: model.isPetDetached ? "pin.fill" : "pin")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(model.isPetDetached ? model.modeAccentColor : .white.opacity(0.7))
-                        .frame(width: 26, height: 26)
-                        .background(Color.white.opacity(0.08))
-                        .clipShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .help(model.isPetDetached ? "Dock Silicon Pet back into Notch" : "Detach floating Silicon Pet")
             }
 
-            // Row 2: Codex-style smooth Context bar
             HStack(spacing: 10) {
                 Text("Context")
                     .font(.system(size: 11, weight: .medium))
@@ -192,20 +257,10 @@ struct NotchIslandView: View {
                     .frame(width: 88, alignment: .trailing)
             }
 
-            // Row 3: Telemetry & Sleep Memory strip
             HStack(spacing: 10) {
-                telemetryPill(
-                    "KV",
-                    model.snapshot.kvKeepPct.map { "~\(Int(round($0)))%" } ?? "—"
-                )
-                telemetryPill(
-                    "TTFT",
-                    model.snapshot.ttftSec.map { $0 < 10 ? String(format: "%.1fs", $0) : "\(Int(round($0)))s" } ?? "—"
-                )
-                telemetryPill(
-                    "SPD",
-                    model.snapshot.tokensPerSec.flatMap { $0 > 0 ? String(format: "%.1ft/s", $0) : nil } ?? "—"
-                )
+                telemetryPill("KV", model.snapshot.kvKeepPct.map { "~\(Int(round($0)))%" } ?? "—")
+                telemetryPill("TTFT", model.snapshot.ttftSec.map { $0 < 10 ? String(format: "%.1fs", $0) : "\(Int(round($0)))s" } ?? "—")
+                telemetryPill("SPD", model.snapshot.tokensPerSec.flatMap { $0 > 0 ? String(format: "%.1ft/s", $0) : nil } ?? "—")
                 Spacer(minLength: 4)
                 HStack(spacing: 4) {
                     Image(systemName: "brain.head.profile")
@@ -215,43 +270,370 @@ struct NotchIslandView: View {
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(.white.opacity(0.75))
                 }
-                if model.snapshot.planStatus != "none" {
-                    Text(model.snapshot.planStatus == "approved" ? "PLAN OK" : "PLAN RO")
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .foregroundColor(
-                            model.snapshot.planStatus == "approved"
-                                ? Color(red: 0.30, green: 0.90, blue: 0.62)
-                                : Color(red: 0.98, green: 0.72, blue: 0.24)
-                        )
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
+            }
+
+            quickCommandRow
+        }
+    }
+
+    // === TAB 2: PLANS (Latest | All Scrollable · Newest ↓ | Oldest ↑ · Native .md Open) ===
+    private var plansTabBody: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                miniToggle("Latest", active: model.planViewMode == .latest) {
+                    model.planViewMode = .latest
+                }
+                miniToggle("All", active: model.planViewMode == .all) {
+                    model.planViewMode = .all
+                }
+
+                Spacer()
+
+                Button(action: { model.planSortNewestFirst.toggle() }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: model.planSortNewestFirst ? "arrow.down" : "arrow.up")
+                            .font(.system(size: 9, weight: .bold))
+                        Text(model.planSortNewestFirst ? "Newest" : "Oldest")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundColor(.white.opacity(0.78))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(Color.white.opacity(0.08))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            let list = model.sortedPlans
+            if list.isEmpty {
+                VStack(spacing: 8) {
+                    Spacer()
+                    Text("No saved plans yet")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.white.opacity(0.55))
+                    quickCmdButton("/plan ", display: "Start /plan", icon: "lock.shield", autoSubmit: false)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if model.planViewMode == .latest, let latest = list.first {
+                Button(action: { model.openInNativeApp(latest.filePath) }) {
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack(spacing: 6) {
+                            planStatusBadge(latest.status)
+                            Text(latest.scopeLabel)
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.45))
+                            Spacer()
+                            Text(latest.relativeTime)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.45))
+                        }
+
+                        Text(latest.title)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+
+                        Text(latest.preview)
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.white.opacity(0.60))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+
+                        HStack(spacing: 8) {
+                            Label("Open .md", systemImage: "arrow.up.right.square")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(Color(red: 0.42, green: 0.72, blue: 1.0))
+                            Spacer()
+                            Button(action: { model.revealInFinder(latest.filePath) }) {
+                                Image(systemName: "folder")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.white.opacity(0.65))
+                            }
+                            .buttonStyle(.plain)
+                            .help("Reveal in Finder")
+                        }
+                        .padding(.top, 2)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.white.opacity(0.06))
+                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+                Spacer(minLength: 0)
+            } else {
+                ScrollView(.vertical, showsIndicators: true) {
+                    LazyVStack(spacing: 5) {
+                        ForEach(list) { plan in
+                            HStack(spacing: 8) {
+                                Button(action: { model.openInNativeApp(plan.filePath) }) {
+                                    HStack(spacing: 8) {
+                                        planStatusBadge(plan.status)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(plan.title)
+                                                .font(.system(size: 11.5, weight: .semibold))
+                                                .foregroundColor(.white)
+                                                .lineLimit(1)
+                                            Text("\(plan.scopeLabel) · \(plan.relativeTime)")
+                                                .font(.system(size: 9.5, design: .monospaced))
+                                                .foregroundColor(.white.opacity(0.45))
+                                        }
+                                        Spacer()
+                                        Image(systemName: "arrow.up.right")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .foregroundColor(.white.opacity(0.45))
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button(action: { model.revealInFinder(plan.filePath) }) {
+                                    Image(systemName: "folder")
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(.white.opacity(0.55))
+                                }
+                                .buttonStyle(.plain)
+                                .help("Reveal in Finder")
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(0.05))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+                .frame(maxHeight: .infinity)
+            }
+        }
+    }
+
+    // === TAB 3: PROJECT (+ Add Project Picker · Auto-Sorted List · AGENTS.md & Skills) ===
+    private var projectTabBody: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Button(action: { model.pickAndAddProject() }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text("Add Project")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color(red: 0.42, green: 0.78, blue: 1.0))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                if let activePath = model.activeProjectPath {
+                    if let agents = model.activeProjectArtifacts.agentsPath {
+                        Button(action: { model.openInNativeApp(agents) }) {
+                            HStack(spacing: 3) {
+                                Image(systemName: "doc.plaintext")
+                                    .font(.system(size: 9))
+                                Text("AGENTS.md")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .foregroundColor(.white.opacity(0.85))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.white.opacity(0.09))
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Button(action: { model.initKitForActiveProject() }) {
+                            Text("Init Kit")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(Color(red: 0.98, green: 0.76, blue: 0.28))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color(red: 0.98, green: 0.76, blue: 0.28).opacity(0.15))
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Scaffold AGENTS.md, .silicon/skills, .silicon/plans & git init in \(activePath)")
+                    }
+                }
+
+                Spacer()
+
+                Button(action: { model.projectSortMode = model.projectSortMode.next }) {
+                    Text(model.projectSortMode.label)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.78))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
                         .background(Color.white.opacity(0.08))
                         .clipShape(Capsule())
                 }
+                .buttonStyle(.plain)
             }
 
-            // Row 4: Quick Command Pills (or copy toast confirmation)
-            HStack(spacing: 6) {
-                if let toast = model.toastMessage {
-                    HStack(spacing: 5) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundColor(Color(red: 0.28, green: 0.90, blue: 0.62))
-                        Text(toast)
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundColor(.white)
+            let projs = model.sortedProjects
+            if projs.isEmpty {
+                VStack(spacing: 6) {
+                    Spacer()
+                    Text("No project folders bound yet")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.white.opacity(0.55))
+                    Text("Click + Add Project to sandbox coding edits & auto-load AGENTS.md")
+                        .font(.system(size: 10))
+                        .foregroundColor(.white.opacity(0.38))
+                        .multilineTextAlignment(.center)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView(.vertical, showsIndicators: true) {
+                    LazyVStack(spacing: 5) {
+                        ForEach(projs) { proj in
+                            let isActive = proj.rootPath == model.activeProjectPath
+                            HStack(spacing: 8) {
+                                Button(action: { model.selectProject(proj) }) {
+                                    HStack(spacing: 7) {
+                                        Image(systemName: isActive ? "checkmark.shield.fill" : "folder.fill")
+                                            .font(.system(size: 11))
+                                            .foregroundColor(
+                                                isActive
+                                                    ? Color(red: 0.28, green: 0.90, blue: 0.62)
+                                                    : Color(red: 0.48, green: 0.72, blue: 1.0)
+                                            )
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            HStack(spacing: 5) {
+                                                Text(proj.name)
+                                                    .font(.system(size: 11.5, weight: .semibold))
+                                                    .foregroundColor(.white)
+                                                    .lineLimit(1)
+                                                if isActive {
+                                                    Text("SANDBOX")
+                                                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                                                        .foregroundColor(Color(red: 0.28, green: 0.90, blue: 0.62))
+                                                        .padding(.horizontal, 4)
+                                                        .padding(.vertical, 1)
+                                                        .background(Color(red: 0.28, green: 0.90, blue: 0.62).opacity(0.16))
+                                                        .clipShape(Capsule())
+                                                }
+                                            }
+                                            Text(proj.rootPath.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~"))
+                                                .font(.system(size: 9.5, design: .monospaced))
+                                                .foregroundColor(.white.opacity(0.42))
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button(action: { model.revealInFinder(proj.rootPath) }) {
+                                    Image(systemName: "folder")
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(.white.opacity(0.6))
+                                }
+                                .buttonStyle(.plain)
+                                .help("Open in Finder")
+
+                                Button(action: { model.openInTerminal(proj.rootPath) }) {
+                                    Image(systemName: "terminal")
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(.white.opacity(0.6))
+                                }
+                                .buttonStyle(.plain)
+                                .help("Open in Terminal")
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(isActive ? 0.10 : 0.05))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .strokeBorder(Color.white.opacity(isActive ? 0.16 : 0.04), lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
                     }
-                    Spacer()
-                } else {
-                    quickCmdButton("/sleep", icon: "moon.stars")
-                    quickCmdButton("/plan", icon: "lock.shield")
-                    quickCmdButton("/explore", icon: "sparkles")
-                    quickCmdButton("/compact", icon: "arrow.down.right.and.arrow.up.left")
-                    quickCmdButton("/rescue", icon: "lifepreserver")
-                    Spacer()
+                }
+                .frame(maxHeight: .infinity)
+            }
+
+            if !model.activeProjectArtifacts.skillFiles.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        Text("Skills:")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(.white.opacity(0.45))
+                        ForEach(model.activeProjectArtifacts.skillFiles, id: \.path) { url in
+                            Button(action: { model.openInNativeApp(url.path) }) {
+                                Text(url.deletingPathExtension().lastPathComponent)
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundColor(.white.opacity(0.8))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.white.opacity(0.08))
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
             }
         }
+    }
+
+    private var quickCommandRow: some View {
+        HStack(spacing: 6) {
+            if let toast = model.toastMessage {
+                HStack(spacing: 5) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(red: 0.28, green: 0.90, blue: 0.62))
+                    Text(toast)
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white)
+                }
+                Spacer()
+            } else {
+                quickCmdButton("/sleep", display: "/sleep", icon: "moon.stars", autoSubmit: true)
+                quickCmdButton("/plan ", display: "/plan", icon: "lock.shield", autoSubmit: false)
+                quickCmdButton("/explore ", display: "/explore", icon: "sparkles", autoSubmit: false)
+                quickCmdButton("/compact", display: "/compact", icon: "arrow.down.right.and.arrow.up.left", autoSubmit: true)
+                quickCmdButton("/rescue", display: "/rescue", icon: "lifepreserver", autoSubmit: true)
+                Spacer()
+            }
+        }
+    }
+
+    private func planStatusBadge(_ status: String) -> some View {
+        let color: Color = status == "approved"
+            ? Color(red: 0.28, green: 0.90, blue: 0.62)
+            : status == "draft"
+                ? Color(red: 0.98, green: 0.72, blue: 0.24)
+                : Color.white.opacity(0.55)
+        return Text(status.uppercased())
+            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+            .foregroundColor(color)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.15))
+            .clipShape(Capsule())
+    }
+
+    private func miniToggle(_ label: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(active ? .white : .white.opacity(0.55))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(active ? Color.white.opacity(0.16) : Color.white.opacity(0.05))
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private func telemetryPill(_ label: String, _ value: String) -> some View {
@@ -265,29 +647,26 @@ struct NotchIslandView: View {
         }
     }
 
-    private func quickCmdButton(_ cmd: String, icon: String) -> some View {
-        Button(action: { model.copyCommand(cmd) }) {
+    private func quickCmdButton(_ cmd: String, display: String, icon: String, autoSubmit: Bool) -> some View {
+        Button(action: { model.deliverCommand(cmd, autoSubmit: autoSubmit) }) {
             HStack(spacing: 4) {
                 Image(systemName: icon)
                     .font(.system(size: 9.5, weight: .semibold))
-                Text(cmd)
+                Text(display)
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
             }
             .foregroundColor(.white.opacity(0.86))
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(Color.white.opacity(0.08))
-            .overlay(
-                Capsule()
-                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
-            )
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
             .clipShape(Capsule())
         }
         .buttonStyle(.plain)
     }
 }
 
-/// Detachable floating pixel Silicon Pet desktop companion (inspired by the Codex/NULL bot).
+/// Detachable floating pixel Silicon Pet desktop companion.
 struct FloatingPetView: View {
     @ObservedObject var model: HudModel
     @State private var isHovered = false
@@ -310,16 +689,15 @@ struct FloatingPetView: View {
             SiliconPetView(state: model.snapshot.state, size: 58)
                 .shadow(color: model.modeAccentColor.opacity(0.32), radius: 10, x: 0, y: 2)
 
-            // Compact action pill below pet
             HStack(spacing: 2) {
-                petIconButton("sparkles", help: "Copy /explore") {
-                    model.copyCommand("/explore ")
+                petIconButton("sparkles", help: "Send /explore") {
+                    model.deliverCommand("/explore ", autoSubmit: false)
                 }
                 Divider()
                     .frame(height: 12)
                     .overlay(Color.white.opacity(0.15))
-                petIconButton("moon.stars", help: "Copy /sleep") {
-                    model.copyCommand("/sleep")
+                petIconButton("moon.stars", help: "Send /sleep") {
+                    model.deliverCommand("/sleep", autoSubmit: true)
                 }
                 Divider()
                     .frame(height: 12)

@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Foundation
 import SwiftUI
 
@@ -126,6 +127,18 @@ final class HudModel: ObservableObject {
     @Published var notchHeight: CGFloat = 32
     @Published var hasHardwareNotch: Bool = true
 
+    // Tabs, Plans, Projects & Direct Auto-Send state
+    @Published var activeTab: NotchTab = .hud
+    @Published var plans: [PlanEntry] = []
+    @Published var planViewMode: PlanViewMode = .latest
+    @Published var planSortNewestFirst: Bool = true
+    @Published var projects: [ProjectEntry] = []
+    @Published var projectSortMode: ProjectSortMode = .recent
+    @Published var activeProjectPath: String? = nil
+    @Published var activeProjectArtifacts: ProjectArtifacts = ProjectArtifacts(hasAgentsMd: false, agentsPath: nil, skillFiles: [])
+    @Published var isModalOpen: Bool = false
+    @Published var autoSendEnabled: Bool = UserDefaults.standard.bool(forKey: "siliconNotch.autoSendEnabled")
+
     private let stateDirURL: URL
     private let hudFileURL: URL
     private let hudSessionsURL: URL
@@ -171,6 +184,7 @@ final class HudModel: ObservableObject {
         try? FileManager.default.createDirectory(at: stateDirURL, withIntermediateDirectories: true)
         loadSessionCacheFromDisk()
         loadFromDisk()
+        refreshPlansAndProjects()
         refreshLoadedModelContext(force: true)
         refreshActiveLmsConversation(force: true, preferSelectedConfig: false)
         startDirectoryWatcher()
@@ -224,6 +238,7 @@ final class HudModel: ObservableObject {
         if let meta = latestLmsMeta {
             applyLmsMeta(meta)
         }
+        refreshPlansAndProjects()
         updateElapsedLabel()
     }
 
@@ -626,11 +641,163 @@ final class HudModel: ObservableObject {
         }
     }
 
-    func copyCommand(_ command: String) {
+    var sortedPlans: [PlanEntry] {
+        plans.sorted { a, b in
+            planSortNewestFirst ? a.modifiedAtMs > b.modifiedAtMs : a.modifiedAtMs < b.modifiedAtMs
+        }
+    }
+
+    var sortedProjects: [ProjectEntry] {
+        switch projectSortMode {
+        case .recent:
+            return projects.sorted { $0.lastUsedAtMs > $1.lastUsedAtMs }
+        case .oldest:
+            return projects.sorted { $0.addedAtMs < $1.addedAtMs }
+        case .alpha:
+            return projects.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        }
+    }
+
+    var activeExpandedHeight: CGFloat {
+        switch activeTab {
+        case .hud: return 226
+        case .plans, .project: return 290
+        }
+    }
+
+    func refreshPlansAndProjects() {
+        let dir = stateDirURL
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let projs = PlansAndProjectsStore.loadRegisteredProjects(stateDir: dir)
+            let active = PlansAndProjectsStore.loadActiveProject(stateDir: dir)
+            let scannedPlans = PlansAndProjectsStore.scanAllPlans(stateDir: dir, projects: projs)
+            let artifacts = PlansAndProjectsStore.listProjectArtifacts(rootPath: active?.rootPath)
+            Task { @MainActor in
+                guard let self else { return }
+                self.projects = projs
+                self.activeProjectPath = active?.rootPath
+                self.activeProjectArtifacts = artifacts
+                self.plans = scannedPlans
+            }
+        }
+    }
+
+    func openInNativeApp(_ filePath: String) {
+        NSWorkspace.shared.open(URL(fileURLWithPath: filePath))
+    }
+
+    func revealInFinder(_ filePath: String) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: filePath)])
+    }
+
+    func openInTerminal(_ dirPath: String) {
+        let terminalURL = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
+        let folderURL = URL(fileURLWithPath: dirPath, isDirectory: true)
+        NSWorkspace.shared.open([folderURL], withApplicationAt: terminalURL, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
+    }
+
+    func pickAndAddProject() {
+        isModalOpen = true
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Bind Project"
+        panel.message = "Choose or create a project folder to bind as your LM Studio coding sandbox."
+        let projectsDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("projects")
+        if FileManager.default.fileExists(atPath: projectsDir.path) {
+            panel.directoryURL = projectsDir
+        }
+        let resp = panel.runModal()
+        isModalOpen = false
+        guard resp == .OK, let url = panel.url else { return }
+        let entry = PlansAndProjectsStore.bindProjectFromNotch(
+            rootPath: url.path,
+            activeScopeId: snapshot.scopeId,
+            stateDir: stateDirURL
+        )
+        activeTab = .project
+        refreshPlansAndProjects()
+        showToast("Bound \(entry.name)")
+    }
+
+    func selectProject(_ entry: ProjectEntry) {
+        let updated = PlansAndProjectsStore.bindProjectFromNotch(
+            rootPath: entry.rootPath,
+            activeScopeId: snapshot.scopeId,
+            stateDir: stateDirURL
+        )
+        refreshPlansAndProjects()
+        showToast("Active: \(updated.name)")
+    }
+
+    func initKitForActiveProject() {
+        guard let root = activeProjectPath else { return }
+        let created = PlansAndProjectsStore.scaffoldProjectKitFromNotch(rootPath: root)
+        refreshPlansAndProjects()
+        showToast(created.isEmpty ? "Kit already ready" : "Created \(created.joined(separator: ", "))")
+    }
+
+    func toggleAutoSend() {
+        let next = !autoSendEnabled
+        autoSendEnabled = next
+        UserDefaults.standard.set(next, forKey: "siliconNotch.autoSendEnabled")
+        if next && !AXIsProcessTrusted() {
+            let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            let opts = [promptKey: true] as CFDictionary
+            AXIsProcessTrustedWithOptions(opts)
+            showToast("Grant Accessibility to Auto-Send")
+        } else {
+            showToast(next ? "Auto-Send ON" : "Auto-Send OFF (copy mode)")
+        }
+    }
+
+    func deliverCommand(_ command: String, autoSubmit: Bool) {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(command, forType: .string)
-        showToast("Copied \(command)")
+
+        guard autoSendEnabled, AXIsProcessTrusted() else {
+            showToast("Copied \(command)")
+            return
+        }
+
+        let lmApp = NSRunningApplication
+            .runningApplications(withBundleIdentifier: "ai.elementlabs.lmstudio")
+            .first ?? NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == "LM Studio" })
+
+        guard let app = lmApp else {
+            showToast("Copied \(command) (open LM Studio)")
+            return
+        }
+
+        app.activate(options: [])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+            Self.postKey(virtualKey: 9, flags: .maskCommand) // Cmd+V
+            if autoSubmit {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    Self.postKey(virtualKey: 36, flags: []) // Return
+                }
+            }
+        }
+        showToast(autoSubmit ? "Sent \(command) → LM Studio" : "Pasted \(command) → LM Studio")
+    }
+
+    private static func postKey(virtualKey: CGKeyCode, flags: CGEventFlags) {
+        let src = CGEventSource(stateID: .hidSystemState)
+        if let down = CGEvent(keyboardEventSource: src, virtualKey: virtualKey, keyDown: true),
+           let up = CGEvent(keyboardEventSource: src, virtualKey: virtualKey, keyDown: false) {
+            down.flags = flags
+            up.flags = flags
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+        }
+    }
+
+    func copyCommand(_ command: String) {
+        deliverCommand(command, autoSubmit: false)
     }
 
     func showToast(_ message: String) {

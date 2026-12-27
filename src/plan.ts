@@ -198,37 +198,59 @@ export function loadActivePlan(scopeId?: string): PlanRecord | undefined {
   }
 }
 
+function slugifyGoal(goal: string): string {
+  const s = goal
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
+  return s || "plan";
+}
+
 export function saveActivePlan(
   goal: string,
   markdown: string,
   status: PlanStatus = "draft",
   scopeId?: string,
+  projectRoot?: string,
 ): PlanRecord {
   const dir = getPlansDir(scopeId);
   fs.mkdirSync(dir, { recursive: true });
   const existing = loadActivePlan(scopeId);
+  const cleanGoal = goal.trim() || existing?.goal || "Implementation Plan";
+  const sameGoal =
+    Boolean(existing) &&
+    existing!.goal.trim().toLowerCase() === cleanGoal.toLowerCase();
   const now = new Date().toISOString();
-  const id = existing?.id ?? `plan-${Date.now()}`;
+  const id = sameGoal ? existing!.id : `plan-${Date.now()}-${slugifyGoal(cleanGoal)}`;
   const mdPath = path.join(dir, `${id}.md`);
   const record: PlanRecord = {
     id,
-    goal: goal.trim() || existing?.goal || "Implementation Plan",
+    goal: cleanGoal,
     status,
     markdown: markdown.trim(),
     filePath: mdPath,
-    createdAt: existing?.createdAt ?? now,
+    createdAt: sameGoal ? existing!.createdAt : now,
     updatedAt: now,
     scopeId: sanitizeScopeId(scopeId),
   };
   writeFileAtomic(mdPath, `${record.markdown}\n`);
+  if (projectRoot?.trim() && fs.existsSync(projectRoot)) {
+    const mirrorPath = path.join(path.resolve(projectRoot), ".silicon", "plans", `${id}.md`);
+    try {
+      writeFileAtomic(mirrorPath, `${record.markdown}\n`);
+    } catch {
+      // Never block plan save if project dir is read-only
+    }
+  }
   writeFileAtomic(path.join(dir, "active-plan.json"), JSON.stringify(record, null, 2));
   return record;
 }
 
-export function approveActivePlan(scopeId?: string): PlanRecord | undefined {
+export function approveActivePlan(scopeId?: string, projectRoot?: string): PlanRecord | undefined {
   const existing = loadActivePlan(scopeId);
   if (!existing) return undefined;
-  return saveActivePlan(existing.goal, existing.markdown, "approved", scopeId);
+  return saveActivePlan(existing.goal, existing.markdown, "approved", scopeId, projectRoot);
 }
 
 export function clearActivePlan(scopeId?: string): boolean {

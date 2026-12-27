@@ -42,6 +42,14 @@ import {
   loadActivePlan,
   saveActivePlan,
 } from "../src/plan";
+import {
+  assertPathInSandbox,
+  bindProject,
+  clearBoundProject,
+  injectProjectContext,
+  listRegisteredProjects,
+  loadBoundProject,
+} from "../src/project";
 import { redactSecrets } from "../src/redact";
 import {
   callRustDaemon,
@@ -669,5 +677,64 @@ describe("Live HUD telemetry emitter & Option 1 bottom footer card", () => {
     assert.ok(!sparseCard.includes("TTFT"));
     assert.ok(!sparseCard.includes("tok/s"));
     assert.ok(sparseCard.includes("💤 SLEEP"));
+  });
+});
+
+describe("/project sandboxed coding workspace, write confinement, project skills & plan mirroring", () => {
+  it("scaffolds AGENTS.md + .silicon/, confines sh_edit/sh_fs, loads project skills & mirrors distinct plans", async () => {
+    const projRoot = path.join(TEST_HOME, "demo-project");
+    const scope = "proj-test-scope";
+    const { project, scaffold } = bindProject(scope, projRoot, true);
+    assert.equal(project.rootPath, path.resolve(projRoot));
+    assert.ok(scaffold && scaffold.created.includes("AGENTS.md"));
+    assert.equal(fs.existsSync(path.join(projRoot, ".silicon", "skills")), true);
+    assert.equal(fs.existsSync(path.join(projRoot, ".silicon", "plans")), true);
+    assert.equal(loadBoundProject(scope)?.rootPath, project.rootPath);
+    assert.equal(listRegisteredProjects()[0].rootPath, project.rootPath);
+
+    // Write sandbox checks
+    assert.equal(assertPathInSandbox("src/app.ts", projRoot).ok, true);
+    assert.equal(assertPathInSandbox("../escape.txt", projRoot).ok, false);
+    assert.equal(assertPathInSandbox("/etc/passwd", projRoot).ok, false);
+
+    // Project skill discovery + injection
+    fs.writeFileSync(
+      path.join(projRoot, ".silicon", "skills", "tizen-build.md"),
+      "---\nname: tizen-build\ndescription: Build and package .wgt\n---\n\n1. Run tizen package\n",
+      "utf8",
+    );
+    const ctx = injectProjectContext([{ role: "user", content: "build app" }], projRoot);
+    assert.equal(ctx.hasAgentsMd, true);
+    assert.equal(ctx.skillCount, 1);
+    assert.ok(ctx.messages[0].content.includes("tizen-build"));
+
+    const tools = buildNativeWorkspaceTools({
+      defaultCwd: projRoot,
+      scopeId: scope,
+      sandboxRoot: projRoot,
+      projectRoot: projRoot,
+    });
+    const shEdit = tools.find((t) => t.name === "sh_edit") as unknown as {
+      implementation: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    };
+    const shSkill = tools.find((t) => t.name === "sh_skill") as unknown as {
+      implementation: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    };
+    const blocked = await shEdit.implementation({ path: "../outside.txt", write_content: "nope" });
+    assert.equal(blocked.ok, false);
+    assert.ok(String(blocked.error).includes("SANDBOX BLOCK"));
+    const skillRead = await shSkill.implementation({ action: "read", name: "tizen-build" });
+    assert.equal(skillRead.ok, true);
+    assert.equal(skillRead.scope, "project");
+
+    // Distinct plans do NOT overwrite each other and mirror into <project>/.silicon/plans/
+    const p1 = saveActivePlan("First Goal", "# First Plan\nStep 1", "draft", scope, projRoot);
+    await new Promise((r) => setTimeout(r, 5));
+    const p2 = saveActivePlan("Second Goal", "# Second Plan\nStep 1", "approved", scope, projRoot);
+    assert.notEqual(p1.id, p2.id);
+    assert.equal(fs.existsSync(path.join(projRoot, ".silicon", "plans", `${p1.id}.md`)), true);
+    assert.equal(fs.existsSync(path.join(projRoot, ".silicon", "plans", `${p2.id}.md`)), true);
+
+    assert.equal(clearBoundProject(scope), true);
   });
 });

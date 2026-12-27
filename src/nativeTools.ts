@@ -5,11 +5,14 @@ import * as readline from "node:readline";
 import { type Tool, tool } from "@lmstudio/sdk";
 import { z } from "zod";
 import { listLearnedSkills, readLearnedSkill } from "./learn";
+import { assertPathInSandbox, listProjectSkills, readProjectSkill } from "./project";
 import { callRustDaemon, hasRustEngine } from "./rustBridge";
 
 export interface NativeToolsOptions {
   defaultCwd?: string;
   scopeId?: string;
+  sandboxRoot?: string;
+  projectRoot?: string;
 }
 
 const MAX_FALLBACK_READ_CHARS = 16_000;
@@ -231,6 +234,10 @@ export function buildNativeWorkspaceTools(options: NativeToolsOptions = {}): Too
         .describe("If set, creates or overwrites the entire file with this content"),
     },
     implementation: async ({ path: targetPath, cwd, old_string, new_string, write_content }) => {
+      if (options.sandboxRoot) {
+        const check = assertPathInSandbox(targetPath, options.sandboxRoot, cwd ?? defaultCwd);
+        if (!check.ok) return { ok: false, error: check.error };
+      }
       const res = await callRustDaemon<Record<string, unknown>>({
         op: "tool_edit",
         path: targetPath,
@@ -255,6 +262,14 @@ export function buildNativeWorkspaceTools(options: NativeToolsOptions = {}): Too
       recursive: z.boolean().optional().describe("Recursive delete for directories (default true)"),
     },
     implementation: async ({ action, source, destination, cwd, overwrite, recursive }) => {
+      if (options.sandboxRoot) {
+        const srcCheck = assertPathInSandbox(source, options.sandboxRoot, cwd ?? defaultCwd);
+        if (!srcCheck.ok) return { ok: false, error: srcCheck.error };
+        if (destination) {
+          const dstCheck = assertPathInSandbox(destination, options.sandboxRoot, cwd ?? defaultCwd);
+          if (!dstCheck.ok) return { ok: false, error: dstCheck.error };
+        }
+      }
       const res = await callRustDaemon<Record<string, unknown>>({
         op: "tool_fs",
         action,
@@ -278,11 +293,21 @@ export function buildNativeWorkspaceTools(options: NativeToolsOptions = {}): Too
     },
     implementation: async ({ action, name }) => {
       if (action === "list") {
-        return { skills: listLearnedSkills(scopeId) };
+        const projSkills = listProjectSkills(options.projectRoot).map((s) => ({
+          ...s,
+          scope: "project" as const,
+        }));
+        const learned = listLearnedSkills(scopeId);
+        const seen = new Set(projSkills.map((s) => s.slug));
+        return {
+          skills: [...projSkills, ...learned.filter((s) => !seen.has(s.slug))],
+        };
       }
       if (!name?.trim()) {
         return { ok: false, error: "Skill 'name' is required when action='read'." };
       }
+      const projRead = readProjectSkill(name.trim(), options.projectRoot);
+      if (projRead.ok) return projRead;
       return readLearnedSkill(name.trim(), scopeId);
     },
   });

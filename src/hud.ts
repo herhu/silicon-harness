@@ -45,6 +45,10 @@ export interface LiveHudState {
   memoriesPending: number;
   engine: "rust" | "ts-fallback";
   statusLine: string;
+  projectRoot?: string;
+  projectSandboxed?: boolean;
+  hasAgentsMd?: boolean;
+  projectSkillsCount?: number;
 }
 
 const HUD_THROTTLE_MS = 200;

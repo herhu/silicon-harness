@@ -65,6 +65,16 @@ import {
   parseAllowedMcpList,
   saveActivePlan,
 } from "./plan";
+import {
+  bindProject,
+  clearBoundProject,
+  findProjectAgentsFile,
+  injectProjectContext,
+  listProjectSkills,
+  listRegisteredProjects,
+  loadBoundProject,
+  undoProjectEdits,
+} from "./project";
 import { callRustDaemon, getRustDaemonInfo, hasRustEngine } from "./rustBridge";
 import {
   clearExplicitScopePin,
@@ -470,15 +480,17 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   if (isRealModel(source)) sleepSource = source;
   const history = await ctl.pullHistory();
   const wireMessages = toWireMessages(history);
-  const workspaceRoot = safeGetWorkingDirectory(ctl);
-  sleepWs = workspaceRoot;
+  const rawWorkingDir = safeGetWorkingDirectory(ctl);
   const resolvedScope = resolveChatScope(
     wireMessages,
-    workspaceRoot,
-    loadExplicitScopePin(workspaceRoot),
+    rawWorkingDir,
+    loadExplicitScopePin(rawWorkingDir),
   );
   const scopeId = resolvedScope.scopeId;
   sleepScope = scopeId;
+  let boundProject = loadBoundProject(scopeId);
+  let workspaceRoot = rawWorkingDir ?? boundProject?.rootPath;
+  sleepWs = workspaceRoot;
   const allowedMcpTools = parseAllowedMcpList(cfg.get("planAllowedMcpTools"));
 
   let contextLength = 32768;
@@ -594,6 +606,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           `• /plan <goal>           — Read-only planning mode (blocks mutating tools)\n` +
           `• /plan approve          — Unlock execution tools & pin plan\n` +
           `• /plan show | clear     — Inspect or clear this chat's plan\n` +
+          `• /project [path|new name|init|undo|clear] — Sandboxed coding project & AGENTS.md\n` +
           `• /explore [--deep] <topic> — Latent synthesis (auto XTC + Min-P; --deep = 2-pass)\n` +
           `• /explore fuse 1+2      — Collide winners into one architecture ready for /plan\n` +
           `• /sleep                 — Consolidate pending episodes into durable memory now\n` +
@@ -611,9 +624,109 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       return;
     }
 
+    if (cmd === "/project") {
+      const rest = lastText.replace(/^\/project\b/i, "").trim();
+      const projSub = (parts[1] ?? "").toLowerCase();
+      const block = ctl.createContentBlock({
+        includeInContext: false,
+        style: { type: "customLabel", label: "silicon-project" },
+      });
+
+      if (projSub === "clear" || projSub === "unbind") {
+        clearBoundProject(scopeId);
+        publishLiveHud(
+          {
+            projectRoot: undefined,
+            projectSandboxed: false,
+            hasAgentsMd: false,
+            projectSkillsCount: 0,
+            statusLine: "Project unbound",
+          },
+          true,
+        );
+        block.appendText(`🔓 Unbound project sandbox from \`${scopeId}\`.`);
+        return;
+      }
+
+      if (projSub === "undo" || projSub === "revert") {
+        const targetRoot = boundProject?.rootPath ?? workspaceRoot;
+        if (!targetRoot) {
+          block.appendText("No project bound. Run `/project <path>` or `/project new <name>` first.");
+          return;
+        }
+        const res = undoProjectEdits(targetRoot);
+        block.appendText(res.ok ? `↩️ ${res.message}` : `⚠️ ${res.message}`);
+        return;
+      }
+
+      if (!rest || projSub === "status" || projSub === "list") {
+        const recent = listRegisteredProjects();
+        const activeAgents = findProjectAgentsFile(boundProject?.rootPath ?? workspaceRoot);
+        const activeSkills = listProjectSkills(boundProject?.rootPath ?? workspaceRoot);
+        const recentText =
+          recent.length > 0
+            ? recent
+                .slice(0, 8)
+                .map((p) => `• ${p.name}${p.rootPath === boundProject?.rootPath ? " (ACTIVE)" : ""} — ${p.rootPath}`)
+                .join("\n")
+            : "  (none yet — add from Silicon Notch or run `/project new <name>`)";
+        block.appendText(
+          `Project Sandbox (scope: ${scopeId}):\n` +
+            `• Active: ${boundProject ? `${boundProject.name} (${boundProject.rootPath}) [SANDBOXED]` : "(none)"}\n` +
+            `• AGENTS.md: ${activeAgents ?? "not found (run `/project init`)"}\n` +
+            `• Project Skills: ${activeSkills.length}\n\n` +
+            `Recent Projects:\n${recentText}\n\n` +
+            `Usage: \`/project new <name>\` · \`/project <path>\` · \`/project init\` · \`/project undo\` · \`/project clear\``,
+        );
+        return;
+      }
+
+      const isNew = projSub === "new";
+      const isInit = projSub === "init";
+      const targetArg = isNew
+        ? parts.slice(2).join(" ").trim()
+        : isInit
+          ? parts.slice(2).join(" ").trim() || boundProject?.rootPath || workspaceRoot || ""
+          : rest;
+
+      if (!targetArg) {
+        block.appendText("Usage: `/project new <name>` or `/project <path-to-folder>`");
+        return;
+      }
+
+      const { project, scaffold } = bindProject(scopeId, targetArg, isNew || isInit);
+      boundProject = project;
+      workspaceRoot = project.rootPath;
+      const hasAgents = Boolean(findProjectAgentsFile(project.rootPath));
+      const skillCount = listProjectSkills(project.rootPath).length;
+      publishLiveHud(
+        {
+          workspaceName: project.name,
+          scopeId,
+          projectRoot: project.rootPath,
+          projectSandboxed: true,
+          hasAgentsMd: hasAgents,
+          projectSkillsCount: skillCount,
+          statusLine: `Project · ${project.name}`,
+        },
+        true,
+      );
+      block.appendText(
+        `✅ Bound sandboxed project **${project.name}**\n` +
+          `• Root: ${project.rootPath}\n` +
+          `• Write sandbox: ON (\`sh_edit\` & \`sh_fs\` confined inside root)` +
+          (scaffold && scaffold.created.length > 0
+            ? `\n• Scaffolded: ${scaffold.created.join(", ")}`
+            : hasAgents
+              ? `\n• AGENTS.md detected (auto-loaded in Frozen KV Prefix)`
+              : `\n• Tip: run \`/project init\` to scaffold AGENTS.md, .silicon/skills & .silicon/plans`),
+      );
+      return;
+    }
+
     if (cmd === "/plan" || cmd === "/approve") {
       if (cmd === "/approve" || sub === "approve" || sub === "go" || sub === "execute") {
-        const approved = approveActivePlan(scopeId);
+        const approved = approveActivePlan(scopeId, boundProject?.rootPath ?? workspaceRoot);
         if (approved) {
           publishLiveHud({ planStatus: "approved", statusLine: "Plan approved" }, true);
         }
@@ -1111,7 +1224,12 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     const mcpTools = exploreCmd ? [] : (toolSession?.tools ?? []);
     const nativeTools =
       !exploreCmd && cfg.get("nativeWorkspaceTools")
-        ? buildNativeWorkspaceTools({ defaultCwd: workspaceRoot, scopeId })
+        ? buildNativeWorkspaceTools({
+            defaultCwd: workspaceRoot,
+            scopeId,
+            sandboxRoot: boundProject?.rootPath,
+            projectRoot: boundProject?.rootPath ?? workspaceRoot,
+          })
         : [];
     const seenNames = new Set(nativeTools.map((t) => t.name).filter(Boolean));
     const connectedTools = [
@@ -1210,12 +1328,13 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     },
   });
 
-  // Prefix-stable assembly: Global Rules -> Scoped Rules -> Session-Pinned Consolidated Memory -> Pinned Plan -> Bit-Identical History!
+  // Prefix-stable assembly: Global Rules -> Scoped Rules -> Project AGENTS.md -> Session-Pinned Consolidated Memory -> Pinned Plan -> Bit-Identical History!
   const memResult = injectLearnedMemory(
     isPlanCreationTurn ? wireMessages.slice(0, -1) : wireMessages,
     scopeId,
   );
-  let basePrefixMessages = memResult.messages;
+  const projectCtx = injectProjectContext(memResult.messages, boundProject?.rootPath ?? workspaceRoot);
+  let basePrefixMessages = projectCtx.messages;
   if (cfg.get("sleepConsolidation")) {
     const hippo = await injectConsolidatedMemory(basePrefixMessages, scopeId, workspaceRoot);
     basePrefixMessages = hippo.messages;
@@ -1326,6 +1445,10 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       memoriesPending: hudMemCounts.pending,
       engine: compactResp.engine,
       activeTool: undefined,
+      projectRoot: boundProject?.rootPath,
+      projectSandboxed: Boolean(boundProject),
+      hasAgentsMd: projectCtx.hasAgentsMd,
+      projectSkillsCount: projectCtx.skillCount,
       statusLine: `Prefilling ~${sentTok.toLocaleString()} tok...`,
     },
     true,
@@ -1576,7 +1699,13 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     const trimmed = generatedOutput.trim();
     if (!trimmed) return;
     if (isPlanCreationTurn) {
-      const saved = saveActivePlan(planGoal || "Conversation Plan", trimmed, "draft", scopeId);
+      const saved = saveActivePlan(
+        planGoal || "Conversation Plan",
+        trimmed,
+        "draft",
+        scopeId,
+        boundProject?.rootPath ?? workspaceRoot,
+      );
       ctl.createStatus({
         status: "done",
         text: `📋 Plan saved (${saved.filePath}). Type /plan approve to unlock execution.`,
@@ -1585,7 +1714,13 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       activePlan?.status === "draft" &&
       (trimmed.includes("## Ordered Execution Steps") || trimmed.includes("## Goal"))
     ) {
-      const updated = saveActivePlan(activePlan.goal, trimmed, "draft", scopeId);
+      const updated = saveActivePlan(
+        activePlan.goal,
+        trimmed,
+        "draft",
+        scopeId,
+        boundProject?.rootPath ?? workspaceRoot,
+      );
       ctl.createStatus({
         status: "done",
         text: `📋 Draft plan updated (${updated.filePath}). Type /plan approve when ready.`,

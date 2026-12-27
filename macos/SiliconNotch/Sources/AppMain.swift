@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var notchPanel: NonActivatingPanel!
     private var petPanel: NonActivatingPanel!
     private var statusItem: NSStatusItem!
+    private var autoSendMenuItem: NSMenuItem!
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
     private var hoverWorkItem: DispatchWorkItem?
@@ -37,6 +38,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] detached in
                 self?.updateFloatingPetVisibility(detached)
+            }
+            .store(in: &cancellables)
+
+        model.$autoSendEnabled
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] enabled in
+                self?.autoSendMenuItem?.state = enabled ? .on : .off
             }
             .store(in: &cancellables)
     }
@@ -68,7 +76,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let menu = NSMenu()
         menu.addItem(withTitle: "Toggle Notch Expand", action: #selector(toggleExpand), keyEquivalent: "")
+        menu.addItem(withTitle: "Add Project Folder...", action: #selector(addProjectFromMenu), keyEquivalent: "")
         menu.addItem(withTitle: "Detach / Dock Silicon Pet", action: #selector(toggleDetachPet), keyEquivalent: "")
+        autoSendMenuItem = NSMenuItem(title: "Auto-Send to LM Studio", action: #selector(toggleAutoSendMenu), keyEquivalent: "")
+        autoSendMenuItem.state = model.autoSendEnabled ? .on : .off
+        menu.addItem(autoSendMenuItem)
         menu.addItem(withTitle: "Reset Position", action: #selector(resetPositions), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Silicon Notch", action: #selector(quitApp), keyEquivalent: "q")
@@ -169,7 +181,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let maxY = activeScreenFrame.maxY
         if model.isExpanded {
             let halfW = NotchIslandView.expandedWidth / 2.0 + 10
-            let h = NotchIslandView.expandedHeight + (model.hasHardwareNotch ? 10 : 16)
+            let h = model.activeExpandedHeight + (model.hasHardwareNotch ? 12 : 18)
             return NSRect(x: midX - halfW, y: maxY - h, width: halfW * 2, height: h)
         } else {
             let halfW = model.hasHardwareNotch ? (model.notchWidth / 2.0 + 82) : 115
@@ -179,6 +191,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func evaluateHover(at point: NSPoint) {
+        if model.isModalOpen { return }
         let inside = currentHitRect().contains(point)
         if notchPanel.ignoresMouseEvents == inside {
             notchPanel.ignoresMouseEvents = !inside
@@ -224,6 +237,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleDetachPet() {
         model.isPetDetached.toggle()
+    }
+
+    @objc private func addProjectFromMenu() {
+        model.pickAndAddProject()
+    }
+
+    @objc private func toggleAutoSendMenu() {
+        model.toggleAutoSend()
     }
 
     @objc private func resetPositions() {
