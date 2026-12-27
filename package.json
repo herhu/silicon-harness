@@ -1,7 +1,7 @@
 {
   "name": "lms-plugin-silicon-harness",
   "version": "4.1.0",
-  "description": "Ultra-fast LM Studio agent harness backed by a persistent Rust Tokio daemon: sub-ms compaction & /rescue, thinking-loop breaker + recovery, MCP timeout shield, read-only /plan, persistent /learn memory & skills, and 7 native Rust workspace tools.",
+  "description": "Fast, KV-friendly agent harness for LM Studio Desktop & Bionic: Rust Tokio daemon (--daemon) + MCP server (--mcp), thinking-loop breaker, /project sandboxes, /sleep SQLite FTS5 memory, /explore XTC synthesis, /compact, /rescue & macOS SiliconNotch HUD.",
   "main": "src/index.ts",
   "scripts": {
     "typecheck": "tsc --noEmit",
