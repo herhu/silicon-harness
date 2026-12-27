@@ -1,4 +1,4 @@
-# Silicon Harness `v4.1.0` (`hernanhumana/silicon-harness`)
+# Silicon Harness `v4.2.0` (`hernanhumana/silicon-harness`)
 
 **Fast, KV-cache-friendly agent harness for LM Studio Desktop & LM Studio Bionic**, powered by a persistent Pure Rust Tokio daemon ([`herhu/harness-compact`](https://github.com/herhu/harness-compact)) and the native macOS **Colo** Dynamic Island HUD.
 
@@ -87,6 +87,9 @@ A lightweight native SwiftUI accessory app (`0` external dependencies) that live
   - Built-in single-instance guard so repeated launches never stack duplicate notches.
 - **Live telemetry & rotating status verbs:**
   - Displays active host pill (**`LMS`** or **`BIONIC`**), mode badge (`FAST`, `DEEP`, `EXPLORE`, `PLAN`, `SLEEP`), context bar (`%` and tokens), KV reuse (`f_keep`), TTFT, `tok/s`, consolidated/pending memory count, and animated pixel pet with state-colored rotating verbs and particle stream.
+- **Live Bionic `Needs Action` CTA (`<= 1s`, zero extra processes while idle):**
+  - Reads Bionic's SQLite `elicitationRequest` / `elicitationResponse` stream to detect permission prompts, shell approvals, and agent questions immediately.
+  - Animates a magenta-violet **`!`** alert with rotating CTA verbs (`Action!`, `Approve?`, `Your turn!`), plays a one-shot audio cue when Bionic isn't frontmost, and shows a clickable **`Open Bionic ↗`** banner (plus collapsed notch / detached pet tap) to jump straight back to Bionic.
 - **3-tab Dynamic Island hub (hover to expand):**
   - **`HUD`:** Live metrics + 1-click quick commands (`/sleep`, `/plan`, `/explore`, `/compact`, `/rescue`) with optional Accessibility **Auto-Send** (`⌘V` + `Return` targeting whichever host is active).
   - **`Plans`:** Scrollable list of saved plans (Latest / All, newest/oldest sort) that open natively in your default Markdown app.
@@ -114,7 +117,7 @@ A lightweight native SwiftUI accessory app (`0` external dependencies) that live
 2. **Universal Agent Skills (`.agents/skills/`):**
    Silicon Harness discovers standard `<project>/.agents/skills/<slug>/SKILL.md` (and `<slug>.md`) alongside `.silicon/skills/*.md`, so skills are shared seamlessly across **LM Studio, Bionic, Claude Code, and Codex**. Invoke explicitly in Bionic's composer with **`@silicon-harness`**.
 3. **Dual-Host `Colo` Monitoring (Zero Contention):**
-   LM Studio writes to `~/.silicon-harness/live-hud.json` and Bionic's `--mcp` server writes to `~/.silicon-harness/live-hud-bionic.json` — so even with both apps open, they never overwrite each other or trigger resync jitter. Click the **`LMS ↔ BIONIC`** pill in the Colo header (or menu bar → **Switch Host**) to switch manually with zero-spawn `mtime`-gated idle polling.
+   LM Studio writes to `~/.silicon-harness/live-hud.json` and Bionic's `--mcp` server writes to `~/.silicon-harness/live-hud-bionic.json` — so even with both apps open, they never overwrite each other or trigger resync jitter. Click the **`LMS ↔ BIONIC`** pill in the Colo header (or menu bar → **Switch Host**) to switch manually with zero-spawn `mtime`-gated idle polling. In Bionic mode, Colo also detects unanswered `elicitationRequest` rows (`<= 1s`) to fire a live **`Needs Action`** alert and 1-click **`Open Bionic ↗`** CTA.
 
 ### Bionic Setup (2 Steps — Zero Duplicate Servers)
 1. **Install the companion skill & remove any legacy MCP folder:**
