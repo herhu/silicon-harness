@@ -129,6 +129,7 @@ final class HudModel: ObservableObject {
     @Published var isExpanded: Bool = false
     @Published var isPetDetached: Bool = false
     @Published var toastMessage: String? = nil
+    @Published var pendingActionReason: String? = nil
     @Published var elapsedLabel: String = "0m"
     @Published var notchWidth: CGFloat = 184
     @Published var notchHeight: CGFloat = 32
@@ -189,6 +190,9 @@ final class HudModel: ObservableObject {
     private var lastBionicContextLength: Int = 16384
     private var lastBionicModelId: String = ""
     private var lastBionicPromptCount: Int = 0
+    private var lastBionicActionRequestId: String = ""
+    private var lastBionicActionReason: String? = nil
+    private var lastNotifiedActionRequestId: String = ""
     private var lastBionicLogPath: String = ""
     private var lastBionicLogMtimeMs: Double = 0
     private var lastBionicLogSize: UInt64 = 0
@@ -300,7 +304,7 @@ final class HudModel: ObservableObject {
             }
             let nowMs = Date().timeIntervalSince1970 * 1000.0
             let hudAgeSec = next.updatedAtMs > 0 ? (nowMs - next.updatedAtMs) / 1000.0 : .infinity
-            let logDrivenActive = snapshot.state == "prefilling" || snapshot.state == "thinking" || snapshot.state == "generating"
+            let logDrivenActive = snapshot.state == "prefilling" || snapshot.state == "thinking" || snapshot.state == "generating" || snapshot.state == "needs_action"
             if logDrivenActive && !(next.state == "tool" && hudAgeSec < 20.0) {
                 next.state = snapshot.state
                 next.prefillProgress = snapshot.prefillProgress
@@ -779,6 +783,7 @@ final class HudModel: ObservableObject {
         activeHost = host
         refreshHostAvailability()
         guard changed else { return }
+        pendingActionReason = nil
         // Reset per-host metrics so LM Studio numbers never bleed into Bionic (or vice versa)
         var clean = LiveHudSnapshot()
         clean.workspaceName = host == .bionic ? lastBionicSessionName : "silicon-harness"
@@ -809,6 +814,51 @@ final class HudModel: ObservableObject {
         return name
     }
 
+    nonisolated private static func humanizeBionicAction(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Bionic needs your input" }
+        switch trimmed {
+        case "firstShellWarning":
+            return "Allow shell commands?"
+        case "shellCommand", "shellApproval":
+            return "Approve shell command"
+        case "permission", "fileWrite":
+            return "Permission requested"
+        case "question", "userQuestion", "clarification":
+            return "Agent asked a question"
+        case "action":
+            return "Bionic needs your input"
+        default:
+            if trimmed.contains(" ") && trimmed.count <= 48 {
+                return trimmed
+            }
+            let spaced = trimmed.replacingOccurrences(
+                of: #"([a-z0-9])([A-Z])"#,
+                with: "$1 $2",
+                options: .regularExpression
+            )
+            let cleaned = spaced.replacingOccurrences(of: "_", with: " ").trimmingCharacters(in: .whitespaces)
+            guard !cleaned.isEmpty else { return "Bionic needs your input" }
+            let cap = cleaned.prefix(1).uppercased() + cleaned.dropFirst().lowercased()
+            return cap.count <= 48 ? cap : String(cap.prefix(45)) + "…"
+        }
+    }
+
+    func focusActiveHostApp() {
+        let targetBundle = activeHost == .bionic ? "ai.elementlabs.bionic" : "ai.elementlabs.lmstudio"
+        let targetName = activeHost == .bionic ? "Bionic" : "LM Studio"
+        let targetApp = NSRunningApplication
+            .runningApplications(withBundleIdentifier: targetBundle)
+            .first ?? NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == targetName })
+
+        if let app = targetApp {
+            app.activate(options: [.activateAllWindows])
+        } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: targetBundle) {
+            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
+        }
+        isExpanded = false
+    }
+
     func refreshBionicTelemetry(force: Bool = false) {
         guard activeHost == .bionic, !isBionicRefreshInFlight else { return }
         isBionicRefreshInFlight = true
@@ -824,6 +874,8 @@ final class HudModel: ObservableObject {
         let cachedCtxLen = lastBionicContextLength
         let cachedModel = lastBionicModelId
         let cachedPrompts = lastBionicPromptCount
+        let cachedActionReqId = lastBionicActionRequestId
+        let cachedActionReason = lastBionicActionReason
         let prevLogPath = lastBionicLogPath
         let prevLogMtime = lastBionicLogMtimeMs
         let prevLogSize = lastBionicLogSize
@@ -836,6 +888,8 @@ final class HudModel: ObservableObject {
             var ctxLength = cachedCtxLen
             var modelId = cachedModel
             var promptCount = cachedPrompts
+            var actionReqId = cachedActionReqId
+            var actionReason = cachedActionReason
             var nextDbPath = prevDbPath
             var nextDbMtime = prevDbMtime
 
@@ -877,14 +931,45 @@ final class HudModel: ObservableObject {
                 nextDbMtime = bestMtimeMs
                 let query = """
                 SELECT
-                  COALESCE(NULLIF(session_name, ''), NULLIF(suggested_session_name, ''), 'Bionic Session'),
-                  updated_timestamp,
-                  COALESCE(json_extract(session_json, '$.contextEstimation.total'), 0),
-                  COALESCE(json_extract(session_json, '$.modelSpecifier.indexedModelIdentifier'), ''),
-                  (SELECT COUNT(*) FROM chat_entries WHERE json_extract(entry_json, '$.type') = 'message' AND json_extract(entry_json, '$.message.role') = 'user')
-                FROM sessions
-                WHERE is_transient = 0
-                ORDER BY updated_timestamp DESC
+                  COALESCE(NULLIF(s.session_name, ''), NULLIF(s.suggested_session_name, ''), 'Bionic Session'),
+                  s.updated_timestamp,
+                  COALESCE(json_extract(s.session_json, '$.contextEstimation.total'), 0),
+                  COALESCE(json_extract(s.session_json, '$.modelSpecifier.indexedModelIdentifier'), ''),
+                  (SELECT COUNT(*) FROM chat_entries ce
+                   JOIN chat_entry_positions cep ON cep.entry_rowid = ce.rowid
+                   JOIN session_path_segments sps ON sps.segment_id = cep.segment_id AND sps.session_id = s.session_id
+                   WHERE json_extract(ce.entry_json, '$.type') = 'message' AND json_extract(ce.entry_json, '$.message.role') = 'user'),
+                  COALESCE((
+                    SELECT json_extract(req.entry_json, '$.requestId') || '|' ||
+                           COALESCE(json_extract(req.entry_json, '$.steps[0].title'), json_extract(req.entry_json, '$.steps[0].type'), json_extract(req.entry_json, '$.source.toolId'), 'action')
+                    FROM chat_entries req
+                    WHERE json_extract(req.entry_json, '$.type') = 'elicitationRequest'
+                      AND (
+                        req.id = s.committed_head_entry_id
+                        OR EXISTS (
+                          SELECT 1 FROM chat_entry_positions cep
+                          JOIN session_path_segments sps ON sps.segment_id = cep.segment_id
+                          WHERE cep.entry_rowid = req.rowid AND sps.session_id = s.session_id
+                        )
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1 FROM chat_entries resp
+                        WHERE json_extract(resp.entry_json, '$.type') = 'elicitationResponse'
+                          AND json_extract(resp.entry_json, '$.requestId') = json_extract(req.entry_json, '$.requestId')
+                      )
+                      AND req.rowid > COALESCE((
+                        SELECT MAX(fp.rowid) FROM chat_entries fp
+                        JOIN chat_entry_positions fp_pos ON fp_pos.entry_rowid = fp.rowid
+                        JOIN session_path_segments fp_sps ON fp_sps.segment_id = fp_pos.segment_id AND fp_sps.session_id = s.session_id
+                        WHERE json_extract(fp.entry_json, '$.type') = 'forkPoint'
+                          AND json_extract(fp.entry_json, '$.forkPoint') = 'assistantTurnEnd'
+                      ), 0)
+                    ORDER BY req.rowid DESC
+                    LIMIT 1
+                  ), '')
+                FROM sessions s
+                WHERE s.is_transient = 0
+                ORDER BY s.updated_timestamp DESC
                 LIMIT 1;
                 """
                 let proc = Process()
@@ -914,6 +999,21 @@ final class HudModel: ObservableObject {
                         }
                         if parts.count >= 5, let pc = Int(parts[4]) {
                             promptCount = pc
+                        }
+                        if parts.count >= 6 {
+                            let rawAction = parts[5].trimmingCharacters(in: .whitespacesAndNewlines)
+                            if rawAction.isEmpty {
+                                actionReqId = ""
+                                actionReason = nil
+                            } else {
+                                let actionParts = rawAction.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+                                actionReqId = String(actionParts[0])
+                                let rawKind = actionParts.count >= 2 ? String(actionParts[1]) : "action"
+                                actionReason = Self.humanizeBionicAction(rawKind)
+                            }
+                        } else {
+                            actionReqId = ""
+                            actionReason = nil
                         }
                     }
                 }
@@ -1038,6 +1138,8 @@ final class HudModel: ObservableObject {
                 self.lastBionicContextLength = max(1, ctxLength)
                 self.lastBionicModelId = modelId
                 self.lastBionicPromptCount = promptCount
+                self.lastBionicActionRequestId = actionReqId
+                self.lastBionicActionReason = actionReason
                 self.lastBionicLogPath = logPath
                 self.lastBionicLogMtimeMs = logMtimeMs
                 self.lastBionicLogSize = latestSize
@@ -1079,33 +1181,65 @@ final class HudModel: ObservableObject {
                     changed = true
                 }
 
-                if !hudToolActive, let st = parsedState {
-                    let line: String
-                    if st == "prefilling" {
-                        if let p = parsedProgress, p > 0 && p < 1.0 {
-                            line = "Bionic · Prefilling \(Int(round(p * 100)))%"
-                        } else {
-                            line = "Bionic · Prefilling"
-                        }
-                    } else if st == "thinking" {
-                        line = "Bionic · Thinking"
-                    } else if st == "generating" {
-                        line = "Bionic · Generating"
-                    } else {
-                        line = "Bionic · Ready"
+                if !actionReqId.isEmpty {
+                    let reason = actionReason ?? "Bionic needs your input"
+                    if self.pendingActionReason != reason {
+                        self.pendingActionReason = reason
                     }
-                    if next.state != st || next.prefillProgress != parsedProgress || next.statusLine != line {
-                        next.state = st
-                        next.prefillProgress = parsedProgress
+                    let line = "Needs Action · \(reason)"
+                    if next.state != "needs_action" || next.prefillProgress != nil || next.statusLine != line {
+                        next.state = "needs_action"
+                        next.prefillProgress = nil
                         next.statusLine = line
                         changed = true
                     }
-                } else if !hudToolActive && hudAgeSec > 10.0 && next.state == "idle" && next.statusLine != "Bionic · Ready" {
-                    next.statusLine = "Bionic · Ready"
-                    changed = true
+                    if actionReqId != self.lastNotifiedActionRequestId {
+                        self.lastNotifiedActionRequestId = actionReqId
+                        if !self.isExpanded {
+                            self.activeTab = .hud
+                        }
+                        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier != "ai.elementlabs.bionic" {
+                            NSSound(named: NSSound.Name("Pop"))?.play()
+                        }
+                    }
+                } else {
+                    if self.pendingActionReason != nil {
+                        self.pendingActionReason = nil
+                    }
+                    if !hudToolActive, let st = parsedState {
+                        let line: String
+                        if st == "prefilling" {
+                            if let p = parsedProgress, p > 0 && p < 1.0 {
+                                line = "Bionic · Prefilling \(Int(round(p * 100)))%"
+                            } else {
+                                line = "Bionic · Prefilling"
+                            }
+                        } else if st == "thinking" {
+                            line = "Bionic · Thinking"
+                        } else if st == "generating" {
+                            line = "Bionic · Generating"
+                        } else {
+                            line = "Bionic · Ready"
+                        }
+                        if next.state != st || next.prefillProgress != parsedProgress || next.statusLine != line {
+                            next.state = st
+                            next.prefillProgress = parsedProgress
+                            next.statusLine = line
+                            changed = true
+                        }
+                    } else if !hudToolActive && next.state == "needs_action" {
+                        next.state = "idle"
+                        next.prefillProgress = nil
+                        next.statusLine = "Bionic · Ready"
+                        changed = true
+                    } else if !hudToolActive && hudAgeSec > 10.0 && next.state == "idle" && next.statusLine != "Bionic · Ready" {
+                        next.statusLine = "Bionic · Ready"
+                        changed = true
+                    }
                 }
                 if changed {
                     self.snapshot = next
+                    self.syncVerb(force: false)
                 }
             }
         }
@@ -1161,7 +1295,7 @@ final class HudModel: ObservableObject {
 
     var activeExpandedHeight: CGFloat {
         switch activeTab {
-        case .hud: return 226
+        case .hud: return snapshot.state == "needs_action" ? 266 : 226
         case .plans, .project: return 290
         }
     }
@@ -1334,6 +1468,7 @@ final class HudModel: ObservableObject {
     var modeAccentColor: Color {
         switch snapshot.state {
         case "sleeping": return Color(red: 0.65, green: 0.50, blue: 0.98)
+        case "needs_action": return Color(red: 0.90, green: 0.34, blue: 0.98)
         case "loop_caught": return Color(red: 0.98, green: 0.60, blue: 0.18)
         case "plan_blocked": return Color(red: 0.96, green: 0.30, blue: 0.32)
         case "tool": return Color(red: 0.96, green: 0.72, blue: 0.24)
@@ -1375,6 +1510,8 @@ final class HudModel: ObservableObject {
             return "\(verb.isEmpty ? "Untangling!" : verb) \(ctxPct)%"
         case "plan_blocked":
             return "\(verb.isEmpty ? "Shielded!" : verb) \(ctxPct)%"
+        case "needs_action":
+            return "\(verb.isEmpty ? "Action!" : verb) · \(ctxPct)%"
         default:
             return "\(ctxPct)%"
         }

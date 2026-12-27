@@ -94,6 +94,15 @@ enum SpinnerVerbs {
         "Pruning",
     ]
 
+    private static let needsAction: [String] = [
+        "Action!",
+        "Approve?",
+        "Your turn!",
+        "Confirm?",
+        "Waiting!",
+        "Review?",
+    ]
+
     static func verbs(for state: String) -> [String] {
         switch state {
         case "thinking": return thinking
@@ -103,6 +112,7 @@ enum SpinnerVerbs {
         case "loop_caught": return loopCaught
         case "plan_blocked": return planBlocked
         case "sleeping": return sleeping
+        case "needs_action": return needsAction
         default: return []
         }
     }

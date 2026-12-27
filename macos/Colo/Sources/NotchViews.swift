@@ -140,6 +140,12 @@ struct NotchIslandView: View {
             .padding(.trailing, 18)
             .frame(width: model.hasHardwareNotch ? model.collapsedWingWidth : 154, alignment: .trailing)
         }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if model.snapshot.state == "needs_action" {
+                model.focusActiveHostApp()
+            }
+        }
     }
 
     private var expandedContent: some View {
@@ -338,6 +344,40 @@ struct NotchIslandView: View {
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(.white.opacity(0.75))
                 }
+            }
+
+            if model.snapshot.state == "needs_action" {
+                Button(action: { model.focusActiveHostApp() }) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.bubble.fill")
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundColor(model.modeAccentColor)
+                        Text("NEEDS ACTION")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(model.modeAccentColor)
+                        Text(model.pendingActionReason ?? "Waiting for your approval")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text("Open \(model.activeHost == .bionic ? "Bionic" : "LM Studio") ↗")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(model.modeAccentColor)
+                            .clipShape(Capsule())
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 32)
+                    .background(model.modeAccentColor.opacity(0.16))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(model.modeAccentColor.opacity(0.45), lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+                .buttonStyle(.plain)
             }
 
             quickCommandRow
@@ -740,22 +780,50 @@ struct FloatingPetView: View {
     @State private var isHovered = false
 
     var body: some View {
+        let needsAction = model.snapshot.state == "needs_action"
+        let hostName = model.activeHost == .bionic ? "Bionic" : "LM Studio"
         VStack(spacing: 5) {
-            if isHovered || model.toastMessage != nil {
-                Text(model.toastMessage ?? "\(model.wingReadoutText) · \(model.snapshot.workspaceName)")
+            if needsAction || isHovered || model.toastMessage != nil {
+                Button(action: {
+                    if needsAction {
+                        model.focusActiveHostApp()
+                    }
+                }) {
+                    Text(
+                        needsAction
+                            ? "⚡ Action! · Tap to open \(hostName)"
+                            : (model.toastMessage ?? "\(model.wingReadoutText) · \(model.snapshot.workspaceName)")
+                    )
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundColor(.white)
                     .lineLimit(1)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(Color(red: 0.07, green: 0.07, blue: 0.09).opacity(0.94))
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+                    .background(
+                        needsAction
+                            ? model.modeAccentColor.opacity(0.28)
+                            : Color(red: 0.07, green: 0.07, blue: 0.09).opacity(0.94)
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                needsAction ? model.modeAccentColor.opacity(0.75) : Color.white.opacity(0.12),
+                                lineWidth: 1
+                            )
+                    )
                     .clipShape(Capsule())
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+                .buttonStyle(.plain)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
             SiliconPetView(state: model.snapshot.state, size: 58)
                 .shadow(color: model.modeAccentColor.opacity(0.32), radius: 10, x: 0, y: 2)
+                .onTapGesture {
+                    if needsAction {
+                        model.focusActiveHostApp()
+                    }
+                }
 
             HStack(spacing: 2) {
                 petIconButton("sparkles", help: "Send /explore") {

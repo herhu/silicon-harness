@@ -38,11 +38,12 @@ struct SiliconPetView: View {
                     case "loop_caught": return Color(red: 1.0, green: 0.52, blue: 0.14)
                     case "plan_blocked": return Color(red: 1.0, green: 0.28, blue: 0.32)
                     case "sleeping": return Color(red: 0.64, green: 0.54, blue: 1.0)
+                    case "needs_action": return Color(red: 0.90, green: 0.34, blue: 0.98)
                     default: return Color(red: 0.45, green: 0.82, blue: 1.0)
                     }
                 }()
 
-                let bob = (state == "generating" || state == "tool") ? (tick % 2 == 0 ? 0 : 1) : 0
+                let bob = (state == "generating" || state == "tool" || state == "needs_action") ? (tick % 2 == 0 ? 0 : 1) : 0
                 let antShift = (tick % 6 == 0) ? 1 : 0
 
                 // Curved retro antenna
@@ -120,6 +121,19 @@ struct SiliconPetView: View {
                     rect(14, 2 - min(zStep, 2), 1, 1, accent.opacity(0.55))
                     if zStep >= 2 {
                         rect(1, 2, 1, 1, Color.white.opacity(0.7))
+                    }
+
+                case "needs_action":
+                    // Pulsing bright exclamation mark ! + alternating side alert pixels
+                    let bright = tick % 2 == 0 ? Color.white : accent
+                    rect(7, 5, 2, 3, bright)
+                    rect(7, 9, 2, 1, bright)
+                    if tick % 2 == 0 {
+                        rect(1, 3, 1, 1, accent)
+                        rect(14, 3, 1, 1, accent)
+                    } else {
+                        rect(1, 5, 1, 1, accent.opacity(0.65))
+                        rect(14, 5, 1, 1, accent.opacity(0.65))
                     }
 
                 default:
