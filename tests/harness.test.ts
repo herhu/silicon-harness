@@ -5,6 +5,14 @@ import * as path from "node:path";
 import { after, before, describe, it } from "node:test";
 import type { Tool } from "@lmstudio/sdk";
 import { selectAdaptivePhase } from "../src/adaptiveMode";
+import {
+  EXPLORE_SAMPLING,
+  buildDeepConvergePrompt,
+  buildDeepDivergePrompt,
+  buildFusePrompt,
+  buildSinglePassExplorePrompt,
+  parseExploreCommand,
+} from "../src/explore";
 import { runTsFallbackCompact, stripReasoningMarkers } from "../src/fallback";
 import { buildLoopRecoveryMessages } from "../src/handler";
 import {
@@ -171,6 +179,66 @@ describe("Core harness: /plan read-only gating, /learn memory, and sub-ms scope"
     assert.equal(clearActivePlan(scope), true);
     assert.equal(removeRuleByIndex(1, scope, false).remaining, 0);
     assert.deepEqual(parseLearnExtraction("## Rules\n- Keep it fast\n- None.").rules, ["Keep it fast"]);
+  });
+
+  it("parses /explore v2 modes, keeps prompts domain-agnostic, and configures XTC sampling strictly per pass", () => {
+    assert.deepEqual(parseExploreCommand("/explore"), { mode: "single", topic: "" });
+    assert.deepEqual(parseExploreCommand("/diverge acoustic instrument"), {
+      mode: "single",
+      topic: "acoustic instrument",
+    });
+    assert.deepEqual(parseExploreCommand("/explore --deep local memory daemon"), {
+      mode: "deep",
+      topic: "local memory daemon",
+    });
+    assert.deepEqual(parseExploreCommand("/explore live harmony --deep"), {
+      mode: "deep",
+      topic: "live harmony",
+    });
+    assert.deepEqual(parseExploreCommand("/explore fuse 1+2"), {
+      mode: "fuse",
+      fuseTargets: "1+2",
+      topic: "",
+    });
+    assert.deepEqual(parseExploreCommand("/explore fuse 1 and 3 low latency"), {
+      mode: "fuse",
+      fuseTargets: "1 and 3",
+      topic: "low latency",
+    });
+
+    // Domain-agnostic prompts: zero software-only e.g. bias, bans prior ideas, enforces 4-stage reality filter
+    const singlePrompt = buildSinglePassExplorePrompt("live generative music instrument");
+    assert.ok(singlePrompt.includes("DE-LABEL"));
+    assert.ok(singlePrompt.includes("BANNED"));
+    assert.ok(singlePrompt.includes("BRUTAL REALITY FILTER"));
+    assert.ok(!singlePrompt.includes("kernel/eBPF"), "Must not hardcode software-only domain bias");
+
+    const divergePrompt = buildDeepDivergePrompt("acoustic room synthesis");
+    assert.ok(divergePrompt.includes("6 Distant Cross-Domain Mechanisms"));
+    assert.ok(!divergePrompt.includes("kernel/eBPF"));
+
+    const convergePrompt = buildDeepConvergePrompt("acoustic room synthesis", "M1: Waveguide...");
+    assert.ok(convergePrompt.includes("KILL at least 3"));
+    assert.ok(convergePrompt.includes("COLLIDE"));
+    assert.ok(convergePrompt.includes("M1: Waveguide..."));
+
+    const fusePrompt = buildFusePrompt("1+2", "optimize for <10ms live latency");
+    assert.ok(fusePrompt.includes("1+2"));
+    assert.ok(fusePrompt.includes("<10ms live latency"));
+    assert.ok(fusePrompt.includes("/plan"));
+
+    // XTC logit-level cliché exclusion enabled on diverge passes, strictly disabled on converge & fuse passes
+    assert.ok(
+      typeof EXPLORE_SAMPLING.singlePass.xtcProbability === "number" &&
+        EXPLORE_SAMPLING.singlePass.xtcProbability > 0,
+    );
+    assert.ok(
+      typeof EXPLORE_SAMPLING.deepDivergePass.xtcProbability === "number" &&
+        EXPLORE_SAMPLING.deepDivergePass.xtcProbability > EXPLORE_SAMPLING.singlePass.xtcProbability,
+    );
+    assert.equal(EXPLORE_SAMPLING.deepConvergePass.xtcProbability, false);
+    assert.equal(EXPLORE_SAMPLING.fusePass.xtcProbability, false);
+    assert.ok(EXPLORE_SAMPLING.deepConvergePass.temperature < 0.4);
   });
 });
 

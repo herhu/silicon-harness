@@ -11,6 +11,16 @@ import {
 import { type ExecutionPhase, selectAdaptivePhase } from "./adaptiveMode";
 import { configSchematics } from "./config";
 import {
+  EXPLORE_FOLLOWUP_TIP,
+  EXPLORE_SAMPLING,
+  type ParsedExploreCommand,
+  buildDeepConvergePrompt,
+  buildDeepDivergePrompt,
+  buildFusePrompt,
+  buildSinglePassExplorePrompt,
+  parseExploreCommand,
+} from "./explore";
+import {
   type CompactBridgePayload,
   type CompactBridgeResponse,
   type WireMessage,
@@ -459,8 +469,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
   let isPlanCreationTurn = false;
   let planGoal = "";
-  let isExploreTurn = false;
-  let exploreTopic = "";
+  let exploreCmd: ParsedExploreCommand | undefined;
   let forcedPhase: ExecutionPhase | undefined;
   let effectiveUserText = lastText;
   let loadedSkillBody: { slug: string; body: string } | undefined;
@@ -478,9 +487,11 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
     if (cmd === "/explore" || cmd === "/diverge") {
       forcedPhase = "deep_reason";
-      isExploreTurn = true;
-      exploreTopic = lastText.replace(/^\/(?:explore|diverge)\b/i, "").trim();
-      effectiveUserText = exploreTopic || "Go deeper with non-obvious, unconventional mechanisms.";
+      exploreCmd = parseExploreCommand(lastText);
+      effectiveUserText =
+        exploreCmd.topic ||
+        exploreCmd.fuseTargets ||
+        "Go deeper with non-obvious, unconventional mechanisms.";
     }
 
     if (cmd === "/scope") {
@@ -553,7 +564,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           `• /plan <goal>           — Read-only planning mode (blocks mutating tools)\n` +
           `• /plan approve          — Unlock execution tools & pin plan\n` +
           `• /plan show | clear     — Inspect or clear this chat's plan\n` +
-          `• /explore <topic>       — Out-of-the-box mode (bans clichés + bridges domains)\n` +
+          `• /explore [--deep] <topic> — Latent synthesis (auto XTC + Min-P; --deep = 2-pass)\n` +
+          `• /explore fuse 1+2      — Collide winners into one architecture ready for /plan\n` +
           `• /scope [name|unpin]    — Inspect or pin scope ID for this workspace\n` +
           `• /learn <rule>          — Save scoped rule instantly (add --global for all chats)\n` +
           `• /learn                 — Auto-extract rules & skills for review (/learn save)\n` +
@@ -900,7 +912,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
   // === MAIN HOT PATH (Zero pre-turn IPC tokenizers, Zero KV-busting user mutations!) ===
   let toolSession: { tools: Tool[]; [Symbol.dispose](): void } | undefined;
-  if (isRealModel(source)) {
+  if (isRealModel(source) && !exploreCmd) {
     try {
       toolSession = (await ctl.startToolUseSession()) as unknown as {
         tools: Tool[];
@@ -915,10 +927,11 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     const activePlan = loadActivePlan(scopeId);
     const isReadOnlyPlanMode = isPlanCreationTurn || activePlan?.status === "draft";
 
-    const mcpTools = toolSession?.tools ?? [];
-    const nativeTools = cfg.get("nativeWorkspaceTools")
-      ? buildNativeWorkspaceTools({ defaultCwd: workspaceRoot, scopeId })
-      : [];
+    const mcpTools = exploreCmd ? [] : (toolSession?.tools ?? []);
+    const nativeTools =
+      !exploreCmd && cfg.get("nativeWorkspaceTools")
+        ? buildNativeWorkspaceTools({ defaultCwd: workspaceRoot, scopeId })
+        : [];
     const seenNames = new Set(nativeTools.map((t) => t.name).filter(Boolean));
     const connectedTools = [
       ...nativeTools,
@@ -927,7 +940,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
   let effectiveTools = connectedTools;
   let blockedToolNames: string[] = [];
-  if (isReadOnlyPlanMode) {
+  if (isReadOnlyPlanMode && !exploreCmd) {
     const gated = filterReadOnlyTools(connectedTools, allowedMcpTools);
     effectiveTools = gated.allowed;
     blockedToolNames = gated.blockedNames;
@@ -1007,23 +1020,22 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     ];
   } else {
     preparedWire = injectPinnedPlan(memResult.messages, activePlan);
-    if (isExploreTurn && preparedWire.length > 0) {
+    if (exploreCmd && preparedWire.length > 0) {
       const lastIdx = preparedWire.length - 1;
-      const focusLine = exploreTopic
-        ? `Target problem: ${exploreTopic}`
-        : "Target problem: the current topic in our conversation above.";
+      const promptContent =
+        exploreCmd.mode === "deep"
+          ? buildDeepDivergePrompt(exploreCmd.topic)
+          : exploreCmd.mode === "fuse"
+            ? buildFusePrompt(
+                exploreCmd.fuseTargets ?? "the top 2 strongest mechanisms from above",
+                exploreCmd.topic,
+              )
+            : buildSinglePassExplorePrompt(exploreCmd.topic);
       preparedWire = [
         ...preparedWire.slice(0, lastIdx),
         {
           role: "user",
-          content:
-            `[SILICON /EXPLORE — DIVERGENT TAIL-SAMPLING & CROSS-DOMAIN BRIDGING]\n` +
-            `${focusLine}\n\n` +
-            `Rules for this response:\n` +
-            `1. Briefly name and **BAN** the 3 most obvious/textbook approaches — AND treat every mechanism already proposed earlier in this conversation as **BANNED**.\n` +
-            `2. Propose 4–5 orthogonal, non-obvious mechanisms from the <10% probability tail at a completely different layer of the stack than any prior turn.\n` +
-            `3. Bridge at least 2 unrelated engineering domains (e.g., firmware/hardware internals, kernel/eBPF, compilers, protocols, side-channels, distributed systems).\n` +
-            `4. For each idea, give the exact concrete mechanism, main tradeoff, and one fast falsifiable test. Zero generic fluff.`,
+          content: promptContent,
         },
       ];
     } else if (loadedSkillBody && preparedWire.length > 0) {
@@ -1111,10 +1123,19 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       enginePromptTok !== undefined
         ? enginePromptTok.toLocaleString()
         : `~${sentTok.toLocaleString()}`;
+    const modeLabel = exploreCmd
+      ? exploreCmd.mode === "deep"
+        ? "🌌 EXPLORE --deep"
+        : exploreCmd.mode === "fuse"
+          ? "🧬 FUSE"
+          : "🌌 EXPLORE"
+      : phase.phase === "fast_exec"
+        ? "⚡ FAST"
+        : "🧠 DEEP";
     try {
       prefillStatus.setState({
         status: "done",
-        text: `Context: ${displayTok} / ${contextLength.toLocaleString()} tok ${renderBar(effectiveTok / contextLength)} ${effectivePct}%${kvStr}${ttftStr}${planBadge} · ${phase.phase === "fast_exec" ? "⚡ FAST" : "🧠 DEEP"}`,
+        text: `Context: ${displayTok} / ${contextLength.toLocaleString()} tok ${renderBar(effectiveTok / contextLength)} ${effectivePct}%${kvStr}${ttftStr}${planBadge} · ${modeLabel}`,
       });
     } catch {
       // Ignore
@@ -1174,21 +1195,33 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     }
   });
 
-  const watchdog = new ThinkingLoopWatchdog(phase.thinkingCap);
+  const effectiveThinkingCap =
+    exploreCmd && phase.thinkingCap > 0
+      ? Math.max(phase.thinkingCap, 4000)
+      : phase.thinkingCap;
+  const watchdog = new ThinkingLoopWatchdog(effectiveThinkingCap);
   let generatedOutput = "";
   let currentRound = 1;
   let genTokInRound = 0;
   let genStartMs = Date.now();
   let lastHudUpdateMs = 0;
 
-  const updateGenHud = (isThinking: boolean) => {
+  const updateGenHud = (isThinking: boolean, customPrefix?: string) => {
     const now = Date.now();
     if (now - lastHudUpdateMs < 1200) return;
     lastHudUpdateMs = now;
     const elapsedSec = Math.max(0.5, (now - genStartMs) / 1000);
     const tps = (genTokInRound / elapsedSec).toFixed(1);
-    const modeTag = phase.phase === "fast_exec" ? "⚡ FAST" : "🧠 DEEP";
-    const capStr = phase.thinkingCap > 0 ? `/${phase.thinkingCap.toLocaleString()}` : "";
+    const modeTag =
+      customPrefix ??
+      (exploreCmd
+        ? exploreCmd.mode === "fuse"
+          ? "🧬 FUSE"
+          : "🌌 EXPLORE"
+        : phase.phase === "fast_exec"
+          ? "⚡ FAST"
+          : "🧠 DEEP");
+    const capStr = effectiveThinkingCap > 0 ? `/${effectiveThinkingCap.toLocaleString()}` : "";
     const detail = isThinking
       ? `Thinking ${watchdog.totalReasoningTokens.toLocaleString()}${capStr} tok`
       : `Generating ${genTokInRound} tok`;
@@ -1235,11 +1268,197 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   }
 
   if (resilientTools.length === 0) {
+    // === /explore --deep: 2-Pass Split Sampling (Diverge T=1.0/XTC=0.50 -> Converge T=0.30/XTC=off) ===
+    if (exploreCmd?.mode === "deep") {
+      const pass1Status = ctl.createStatus({
+        status: "loading",
+        text: "🌌 Pass 1/2: Divergent weight retrieval (T=1.0 · XTC 0.50 · Min-P 0.04)...",
+      });
+      const pass1Abort = new AbortController();
+      ctl.onAborted(() => pass1Abort.abort());
+      const pass1Watchdog = new ThinkingLoopWatchdog(effectiveThinkingCap);
+      let pass1Raw = "";
+      let pass1Tok = 0;
+      const pass1StartMs = Date.now();
+      let lastPass1HudMs = 0;
+
+      const pass1Pred = source.respond(view, {
+        ...EXPLORE_SAMPLING.deepDivergePass,
+        maxTokens: 2400,
+        contextOverflowPolicy: "stopAtLimit",
+        onPromptProcessingProgress: updatePrefillProgress,
+        onPredictionFragment: (fragment) => {
+          markPrefillDone();
+          if (pass1Abort.signal.aborted) return;
+          pass1Tok += Math.max(1, fragment.tokensCount || 1);
+          if (fragment.reasoningType === "none") {
+            pass1Raw += fragment.content;
+          } else if (fragment.reasoningType === "reasoning") {
+            const cleanThink = cleanStreamReasoningChunk(fragment.content);
+            if (pass1Watchdog.feed(cleanThink, fragment.tokensCount)) {
+              pass1Abort.abort();
+              void pass1Pred.cancel();
+            }
+          }
+          const now = Date.now();
+          if (now - lastPass1HudMs >= 1200) {
+            lastPass1HudMs = now;
+            const tps = (pass1Tok / Math.max(0.5, (now - pass1StartMs) / 1000)).toFixed(1);
+            try {
+              pass1Status.setState({
+                status: "loading",
+                text: `🌌 Pass 1/2: Divergent retrieval (T=1.0 · XTC 0.50) · ${pass1Tok} tok @ ${tps} tok/s`,
+              });
+            } catch {
+              // Ignore
+            }
+          }
+        },
+      });
+      pass1Abort.signal.addEventListener("abort", () => void pass1Pred.cancel(), { once: true });
+
+      let pass1Stats: LLMPredictionStats | undefined;
+      try {
+        const p1Res = await pass1Pred.result();
+        pass1Stats = p1Res.stats;
+        const p1Text = (p1Res.nonReasoningContent || p1Res.content || "").trim();
+        if (p1Text) pass1Raw = p1Text;
+      } catch (err) {
+        if (!pass1Watchdog.trip && !ctl.abortSignal.aborted) throw err;
+      }
+
+      if (ctl.abortSignal.aborted) return;
+
+      const rawDivergent =
+        pass1Raw.trim() ||
+        (pass1Watchdog.trip ? pass1Watchdog.extractUsefulExcerpt(2000) : "");
+      try {
+        pass1Status.setState({
+          status: "done",
+          text: pass1Watchdog.trip
+            ? `🌌 Pass 1/2 capped (${pass1Tok} tok) — forwarding ideas to Pass 2 critique`
+            : `🌌 Pass 1/2 done (${pass1Stats?.predictedTokensCount ?? pass1Tok} tok @ ${(pass1Stats?.tokensPerSecond ?? 0).toFixed(1)} tok/s)`,
+        });
+      } catch {
+        // Ignore
+      }
+
+      // Pass 2 reuses 100% of Pass 1's compacted conversation KV prefix!
+      const prefixMessages = compactResp.messages.slice(0, -1);
+      const convergeWire: WireMessage[] = [
+        ...prefixMessages,
+        {
+          role: "user",
+          content: rawDivergent
+            ? buildDeepConvergePrompt(exploreCmd.topic, rawDivergent)
+            : buildSinglePassExplorePrompt(exploreCmd.topic),
+        },
+      ];
+      const convergeView = buildChatFromWire(convergeWire);
+
+      let activeBlock: ReturnType<typeof ctl.createContentBlock> | undefined;
+      let thinkingBlock: ReturnType<typeof ctl.createContentBlock> | undefined;
+      const mainBlock = () => (activeBlock ??= ctl.createContentBlock());
+      genTokInRound = 0;
+      genStartMs = Date.now();
+      setHudText("loading", "🔬 Pass 2/2: Adversarial filter & collision (T=0.30 · XTC off)...");
+
+      const pass2Pred = source.respond(convergeView, {
+        ...EXPLORE_SAMPLING.deepConvergePass,
+        contextOverflowPolicy: "stopAtLimit",
+        onPromptProcessingProgress: (p) => {
+          setHudText(
+            "loading",
+            `🔬 Pass 2/2 prefilling (KV prefix reused) ${Math.round(p * 100)}%...`,
+          );
+        },
+        onPredictionFragment: (fragment) => {
+          if (loopAbort.signal.aborted) return;
+          genTokInRound += Math.max(1, fragment.tokensCount || 1);
+          if (fragment.reasoningType === "none") {
+            thinkingBlock = undefined;
+            generatedOutput += fragment.content;
+            mainBlock().appendText(fragment.content, { tokensCount: fragment.tokensCount });
+            updateGenHud(false, "🔬 Pass 2/2");
+          } else {
+            thinkingBlock ??= ctl.createContentBlock({
+              includeInContext: false,
+              style: { type: "thinking" },
+            });
+            const cleanThink = cleanStreamReasoningChunk(fragment.content);
+            if (cleanThink) thinkingBlock.appendText(cleanThink, { tokensCount: fragment.tokensCount });
+            if (fragment.reasoningType === "reasoning") {
+              updateGenHud(true, "🔬 Pass 2/2");
+              if (watchdog.feed(cleanThink, fragment.tokensCount)) {
+                loopAbort.abort();
+                void pass2Pred.cancel();
+              }
+            }
+          }
+        },
+      });
+      loopAbort.signal.addEventListener("abort", () => void pass2Pred.cancel(), { once: true });
+
+      try {
+        const res = await pass2Pred.result();
+        if (!watchdog.trip) {
+          generatedOutput = (res.nonReasoningContent || res.content || generatedOutput).trim();
+          prefillDone = true;
+          renderFinalReceipt(res.stats ?? pass1Stats);
+          setHudText(
+            "done",
+            `🌌 EXPLORE --deep done · ${res.stats?.predictedTokensCount ?? genTokInRound} tok @ ${(res.stats?.tokensPerSecond ?? 0).toFixed(1)} tok/s`,
+          );
+        }
+      } catch (err) {
+        if (!watchdog.trip) throw err;
+      }
+
+      if (watchdog.trip && !ctl.abortSignal.aborted) {
+        markPrefillDone();
+        const recovered = await runThinkingLoopRecovery(source, convergeWire, watchdog, ctl, {
+          tools: [],
+          isReadOnlyPlanMode: false,
+          workspaceRoot,
+          allowedMcpTools,
+        });
+        if (recovered) generatedOutput = recovered;
+      }
+
+      if (!ctl.abortSignal.aborted) {
+        try {
+          ctl.createStatus({ status: "done", text: EXPLORE_FOLLOWUP_TIP });
+        } catch {
+          // Ignore
+        }
+      }
+      maybeShowRingDriftNote();
+      return;
+    }
+
+    // === Single-pass /explore, /explore fuse, or normal no-tool respond ===
+    const exploreSampling = exploreCmd
+      ? exploreCmd.mode === "fuse"
+        ? EXPLORE_SAMPLING.fusePass
+        : EXPLORE_SAMPLING.singlePass
+      : undefined;
+
+    if (exploreCmd) {
+      ctl.createStatus({
+        status: "done",
+        text:
+          exploreCmd.mode === "fuse"
+            ? `🧬 /explore fuse (${exploreCmd.fuseTargets}) · T=0.45 · Min-P 0.05 · XTC off`
+            : "🌌 /explore · Auto-sampling: T=0.92 · Min-P 0.04 · XTC 0.35 (preset untouched on normal turns)",
+      });
+    }
+
     let activeBlock: ReturnType<typeof ctl.createContentBlock> | undefined;
     let thinkingBlock: ReturnType<typeof ctl.createContentBlock> | undefined;
     const mainBlock = () => (activeBlock ??= ctl.createContentBlock());
 
     const pred = source.respond(view, {
+      ...(exploreSampling ?? {}),
       contextOverflowPolicy: "stopAtLimit",
       onPromptProcessingProgress: updatePrefillProgress,
       onPredictionFragment: (fragment) => {
@@ -1276,9 +1495,16 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         generatedOutput = (res.nonReasoningContent || res.content || generatedOutput).trim();
         prefillDone = true;
         renderFinalReceipt(res.stats);
+        const doneTag = exploreCmd
+          ? exploreCmd.mode === "fuse"
+            ? "🧬 FUSE"
+            : "🌌 EXPLORE"
+          : phase.phase === "fast_exec"
+            ? "⚡ FAST"
+            : "🧠 DEEP";
         setHudText(
           "done",
-          `${phase.phase === "fast_exec" ? "⚡ FAST" : "🧠 DEEP"} done · ${res.stats?.predictedTokensCount ?? genTokInRound} tok @ ${(res.stats?.tokensPerSecond ?? 0).toFixed(1)} tok/s`,
+          `${doneTag} done · ${res.stats?.predictedTokensCount ?? genTokInRound} tok @ ${(res.stats?.tokensPerSecond ?? 0).toFixed(1)} tok/s`,
         );
       }
     } catch (err) {
@@ -1289,16 +1515,23 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       markPrefillDone();
       const recovered = await runThinkingLoopRecovery(source, compactResp.messages, watchdog, ctl, {
         tools: [],
-        isReadOnlyPlanMode,
+        isReadOnlyPlanMode: !exploreCmd && isReadOnlyPlanMode,
         workspaceRoot,
         allowedMcpTools,
       });
       if (recovered) generatedOutput = recovered;
     }
 
+    if (exploreCmd && !ctl.abortSignal.aborted) {
+      try {
+        ctl.createStatus({ status: "done", text: EXPLORE_FOLLOWUP_TIP });
+      } catch {
+        // Ignore
+      }
+    }
     maybePersistPlan();
     maybeShowRingDriftNote();
-    maybeShowProactiveTip();
+    if (!exploreCmd) maybeShowProactiveTip();
     return;
   }
 

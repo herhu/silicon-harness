@@ -10,7 +10,10 @@ export interface ProactiveTipContext {
 
 const KNOWN_COMMANDS: Array<{ cmd: string; desc: string }> = [
   { cmd: "/plan", desc: "Read-only planning mode (/plan <goal>, /plan approve, /plan clear)" },
-  { cmd: "/explore", desc: "Out-of-the-box divergent mode (bans clichés + bridges domains)" },
+  {
+    cmd: "/explore",
+    desc: "Latent synthesis (/explore [--deep] <topic> or /explore fuse 1+2)",
+  },
   { cmd: "/approve", desc: "Unlock execution tools for the active draft plan" },
   { cmd: "/learn", desc: "Save a rule (/learn <rule>) or auto-extract (/learn -> /learn save)" },
   { cmd: "/skill", desc: "List or load a learned skill (/skill <name|list>)" },
@@ -99,7 +102,7 @@ export function predictProactiveTip(ctx: ProactiveTipContext): string | null {
   if (!ctx.isSlash) {
     const trimmed = ctx.userText.trim();
     if (PUSHBACK_EXPLORE_RE.test(trimmed)) {
-      return "💡 Want non-obvious angles? Try `/explore <topic>` (bans clichés + bridges domains) or switch preset to `Silicon-Qwen-Diverge`.";
+      return "💡 Want non-obvious breakthroughs? Try `/explore <topic>` (auto XTC + Min-P, no preset switch) or `/explore --deep <topic>` (2-pass Diverge → Converge).";
     }
     if (trimmed.length > 10 && trimmed.length < 280 && CORRECTION_RE.test(trimmed)) {
       return "💡 Correction detected — tip: save it permanently with `/learn <rule>` (0 LLM calls).";

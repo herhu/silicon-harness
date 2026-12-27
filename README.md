@@ -76,7 +76,9 @@ To point to a custom binary path, set `SILICON_HARNESS_BIN=/path/to/silicon-harn
 | `/plan <goal>` | Start read-only planning mode (blocks mutating tools). |
 | `/plan approve` / `/approve` | Unlock execution tools and pin the plan in KV prefix. |
 | `/plan show \| clear` | View or clear the current chat's plan. |
-| `/explore <topic>` | Out-of-the-box divergent mode: bans the top 3 clichés and bridges unrelated domains. |
+| `/explore <topic>` | Latent Synthesis: auto-applies `T=0.92 · Min-P 0.04 · XTC 0.35` (no preset switch), bans clichés, bridges distant fields, and kills weak toys. |
+| `/explore --deep <topic>` | True 2-pass split sampling on shared KV prefix: Pass 1 high-entropy retrieval (`T=1.0 · XTC 0.50`) → Pass 2 ruthless critique & collision (`T=0.30 · XTC off`). |
+| `/explore fuse 1+2` | Convergent collision (`T=0.45 · XTC off`) merging two prior winners into one concrete prototype spec ready for `/plan`. |
 | `/scope [name \| unpin]` | Inspect or pin an explicit scope ID across restarts. |
 | `/learn [--global] <rule>` | Save a rule immediately (0 LLM calls). |
 | `/learn` | Auto-extract rules & skills for review (`/learn save`). |
@@ -97,12 +99,12 @@ Silicon Harness ships 3 tuned LM Studio presets in [`presets/`](presets/) (64K c
 | :--- | :--- | :--- |
 | **`Silicon-Qwen-FastNoThink`** | Fast execution, tool loops, quick commands (lowest TTFT) | `Temp 0.35`, `Min-P 0.05`, `Thinking OFF` |
 | **`Silicon-Qwen-AntiLoop`** | Everyday coding, `/plan`, debugging & reverse engineering | `Temp 0.60`, `Min-P 0.05`, `Presence 1.2`, `Thinking 1536 tok` |
-| **`Silicon-Qwen-Diverge`** | Brainstorming & `/explore` (out-of-the-box non-obvious ideas) | `Temp 0.95`, `Min-P 0.04`, `Presence 0.65`, `Thinking 4096 tok` |
+| **`Silicon-Qwen-Diverge`** | Optional preset for long freeform brainstorming (note: `/explore` auto-applies `T=0.92 · Min-P 0.04 · XTC 0.35` automatically even while staying on `FastNoThink` / `AntiLoop`) | `Temp 0.92`, `Min-P 0.04`, `Presence 0.65`, `Thinking 4096 tok` |
 
 **How to import in LM Studio:**
 1. Open the right-hand **Model Parameters** tab (`⚙️` slider icon) → click the **Preset** dropdown → **Import Preset**.
-2. Select any `.preset.json` from `presets/` (e.g., `Silicon-Qwen-Diverge.preset.json`).
-3. **Best workflow (Diverge → Converge):** Use **`Silicon-Qwen-Diverge`** + `/explore <topic>` to surface hidden mechanisms, then switch to **`Silicon-Qwen-AntiLoop`** + `/plan` to engineer the best one cleanly.
+2. Select any `.preset.json` from `presets/` (e.g., `Silicon-Qwen-AntiLoop.preset.json` or `Silicon-Qwen-FastNoThink.preset.json`).
+3. **Zero-Friction Diverge → Converge Workflow:** Stay on **`Silicon-Qwen-FastNoThink`** or **`Silicon-Qwen-AntiLoop`** and run `/explore <topic>` (or `/explore --deep <topic>`) to automatically engage XTC logit-level cliché exclusion, collide winners with `/explore fuse 1+2`, then hand the winner straight into `/plan`. Normal turns never override your preset sampling.
 
 ---
 
