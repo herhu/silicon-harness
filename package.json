@@ -1,6 +1,6 @@
 {
   "name": "lms-plugin-silicon-harness",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "description": "v3.0.0: Proof-Carrying Plan Execution (capability + MCP schema-hash gate, OS sandbox, secret-content redaction, tamper-evident audit receipts), multi-signal /scope, bounded quarantined skills, and SHA-256-pinned Rust Tokio daemon.",
   "main": "index.js",
   "scripts": {
@@ -23,6 +23,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "js-tiktoken": "^1.0.21",
     "typescript": "^5.6.0"
   }
 }

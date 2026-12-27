@@ -1,4 +1,4 @@
-# Silicon Harness `v3.0.0` (`hernanhumana/silicon-harness`)
+# Silicon Harness `v3.0.1` (`hernanhumana/silicon-harness`)
 
 > **LM Studio agents loop, forget corrections, leak secrets, mutate files during planning, and stall at 100% context.**
 > Silicon Harness `v3.0.0` implements **Proof-Carrying Plan Execution (PCPE v1.0)**: capability + MCP schema-hash gating, OS-level read-only sandboxing, pre-context secret-content redaction, tamper-evident hash-chained policy audit receipts, collision-resistant scoping with per-chat global revocation, prompt-injection skill quarantine, and a fail-closed SHA-256-pinned Rust Tokio daemon.
@@ -7,7 +7,7 @@
 
 ---
 
-## Architecture & Verifiable Guarantees (`v3.0.0`)
+## Architecture & Verifiable Guarantees (`v3.0.1`)
 
 1. **Proof-Carrying Plan Execution & Capability + Schema-Hash Gating (`src/capabilities.ts`, `src/plan.ts`, `spec/SILICON_HARNESS_SPEC_v1.md`)**
    - **Capability-Based Static Gate:** Every tool is classified into explicit capabilities (`read_workspace`, `write_workspace`, `process_exec`, `process_control`, `network`, `skill_read`, `unknown`). Unknown tools fail closed. External MCP tools can ONLY be opted into `/plan` by **`<toolName>@<sha256>`** pinned to `pluginIdentifier + description + parametersJsonSchema` (view hashes via `/plan hashes`) — any silent MCP schema drift automatically fails closed.

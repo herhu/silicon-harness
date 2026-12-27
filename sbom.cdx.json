@@ -1,14 +1,14 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:3a9f6f49-f84f-4d39-8c28-209758dab7f3",
+  "serialNumber": "urn:uuid:baee55a7-06a8-4440-84e9-80c2b4556bd3",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-27T15:52:17.908Z",
+    "timestamp": "2026-12-27T16:19:29.850Z",
     "component": {
       "type": "application",
       "name": "lms-plugin-silicon-harness",
-      "version": "3.0.0",
+      "version": "3.0.1",
       "licenses": [
         {
           "license": {
@@ -69,6 +69,18 @@
     },
     {
       "type": "library",
+      "name": "base64-js",
+      "version": "1.5.1",
+      "purl": "pkg:npm/base64-js@1.5.1",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "sha512-AKpaYlHn8t4SVbOHCy+b5+KKgvR4vrsD8vbvrbiQJps7fKDTkjkDry6ji0rUJjC0kzbNePLwzxq8iypo41qeWA=="
+        }
+      ]
+    },
+    {
+      "type": "library",
       "name": "chalk",
       "version": "4.1.2",
       "purl": "pkg:npm/chalk@4.1.2",
@@ -112,6 +124,18 @@
         {
           "alg": "SHA-512",
           "content": "sha512-EykJT/Q1KjTWctppgIAgfSO0tKVuZUjhgMr17kqTumMl6Afv3EISleU7qZUzoXDFTAHTDC4NOoG/ZxU3EvlMPQ=="
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "js-tiktoken",
+      "version": "1.0.21",
+      "purl": "pkg:npm/js-tiktoken@1.0.21",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "sha512-biOj/6M5qdgx5TKjDnFT1ymSpM5tbd3ylwDtrQvFQSu0Z7bBYko2dF+W/aUkXUPuk6IVpRxk/3Q2sHOzGlS36g=="
         }
       ]
     },

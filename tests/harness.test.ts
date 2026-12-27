@@ -1,5 +1,6 @@
 import * as assert from "node:assert/strict";
 import * as crypto from "node:crypto";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -50,12 +51,15 @@ import {
   resolveRustBinPath,
   shutdownRustDaemon,
   verifyRustBinarySecurity,
+  writeLineWithBackpressure,
 } from "../src/rustBridge";
 import {
   computeChatScopeId,
   listScopedPlanIds,
   migrateLegacyStateIfNeeded,
   resolveChatScope,
+  restoreGlobalRuleForScope,
+  revokeGlobalRuleForScope,
   rollbackLegacyMigration,
   saveScopePolicy,
 } from "../src/scope";
@@ -114,6 +118,21 @@ describe("Proof-Carrying Plan Execution: capabilities, schema-hash pinning & 53-
     });
     const gatedAfterTamper = filterReadOnlyTools([tamperedRead], pinned);
     assert.equal(gatedAfterTamper.allowed.length, 0);
+
+    // Schema-pinned external path tool MUST STILL fail closed when workspaceRoot is absent!
+    const reg = new Map<string, Tool>([["readFile", readTool]]);
+    const missingWsVerdict = evaluatePlanToolCallGuard(
+      "readFile",
+      { path: "src/index.ts" },
+      { pinnedExternalTools: pinned, toolRegistry: reg },
+    );
+    assert.equal(missingWsVerdict.allowed, false);
+    const withWsVerdict = evaluatePlanToolCallGuard(
+      "readFile",
+      { path: "src/index.ts" },
+      { workspaceRoot: TEST_WS, pinnedExternalTools: pinned, toolRegistry: reg },
+    );
+    assert.equal(withWsVerdict.allowed, true);
   });
 
   it("passes 100% of public security/bypass-corpus.json + live symlink escape probes + fail-closed missing workspaceRoot", () => {
@@ -276,22 +295,37 @@ describe("State integrity: collision-proof scope, global revocation, quarantine,
     assert.equal(fs.existsSync(path.join(uni, "memory", "rules.md")), false);
   });
 
-  it("supports per-chat global revocation, rule expiry, conflict detection, & provenance tagging", () => {
+  it("supports per-rule global provenance, individual revoke/restore, mute-global, expiry & conflicts", () => {
     const scopeA = "chat-pol-A";
     clearAllRules(scopeA, false);
     clearAllRules(undefined, true);
-    addRule("Always run cargo test", undefined, true);
+    const g1 = addRule("Always run cargo test", undefined, true);
+    const g2 = addRule("Prefer concise answers", undefined, true);
     addRule("Expired rule [expires: 2020-01-01]", undefined, true);
     addRule("Never run cargo test", scopeA, false);
 
-    assert.equal(loadRules(undefined, true).length, 1); // expired rule filtered
+    assert.ok(g1.ruleId?.startsWith("g-"));
+    assert.ok(g2.ruleId?.startsWith("g-"));
+    assert.equal(loadRules(undefined, true).length, 2); // expired rule filtered
     const memActive = injectLearnedMemory([{ role: "user", content: "hi" }], scopeA);
     assert.equal(memActive.globalMuted, false);
     assert.equal(memActive.conflicts.length, 1);
-    assert.ok(memActive.messages[0].content.includes("[global] Always run cargo test"));
+    assert.ok(memActive.messages[0].content.includes(`[${g1.ruleId} | global |`));
+    assert.ok(memActive.messages[0].content.includes("Prefer concise answers"));
     assert.ok(detectRuleConflicts(["Always use Rust", "Never use Rust"]).length === 1);
 
-    // Revoke global memory for scopeA
+    // Individual per-rule revocation removes ONLY g1 while keeping g2 active!
+    revokeGlobalRuleForScope(scopeA, g1.ruleId!);
+    const memPartial = injectLearnedMemory([{ role: "user", content: "hi" }], scopeA);
+    assert.equal(memPartial.globalCount, 1);
+    assert.ok(!memPartial.messages[0].content.includes("Always run cargo test"));
+    assert.ok(memPartial.messages[0].content.includes("Prefer concise answers"));
+
+    // Restore g1 -> both active again
+    restoreGlobalRuleForScope(scopeA, g1.ruleId!);
+    assert.equal(injectLearnedMemory([{ role: "user", content: "hi" }], scopeA).globalCount, 2);
+
+    // Full mute-global revokes all global memory for scopeA
     saveScopePolicy(scopeA, { muteGlobalRules: true, muteGlobalSkills: true });
     const memMuted = injectLearnedMemory([{ role: "user", content: "hi" }], scopeA);
     assert.equal(memMuted.globalMuted, true);
@@ -513,7 +547,19 @@ describe("ThinkingLoopWatchdog, compaction exact accounting & adaptive routing",
 });
 
 describe("Least-privilege Rust daemon verification, long-op cancel E2E & sandbox status", () => {
-  it("scrubs secrets from daemon env and enforces fail-closed SHA-256 + permissions", () => {
+  it("scrubs secrets from daemon env, awaits stdin drain on backpressure, and enforces fail-closed SHA-256", async () => {
+    // Deterministic stdin drain backpressure test
+    const mockStream = Object.assign(new EventEmitter(), {
+      write: () => false,
+    }) as unknown as NodeJS.WritableStream;
+    let drained = false;
+    setTimeout(() => {
+      drained = true;
+      mockStream.emit("drain");
+    }, 30);
+    const wrote = await writeLineWithBackpressure(mockStream, "{\"id\":\"1\"}\n", 1000);
+    assert.equal(wrote, true);
+    assert.equal(drained, true);
     const scrubbed = buildLeastPrivilegeDaemonEnv({
       PATH: "/usr/bin",
       HOME: "/Users/test",
@@ -563,10 +609,12 @@ describe("Least-privilege Rust daemon verification, long-op cancel E2E & sandbox
     const sbx = await callRustDaemon<{ backend: string; osEnforced: boolean }>({ op: "sandbox_status" });
     assert.ok(sbx?.backend);
 
-    // Real long-operation cancel E2E: trigger 10s sleep with 250ms client timeout -> daemon aborts PGID via op: "cancel"
+    // Real long-operation cancel E2E: spawn sleep 10 recording its OS PID, cancel at 250ms,
+    // and verify the child PID is actually DEAD (zero orphan processes!)
+    const pidFile = path.join(TEST_HOME, "cancel-e2e.pid");
     const t0 = performance.now();
     const timedOut = await callRustDaemon(
-      { op: "tool_exec", command: "sleep 10", wait_ms: 9000 },
+      { op: "tool_exec", command: `echo $$ > "${pidFile}" && sleep 10`, wait_ms: 9000 },
       250,
     );
     const elapsed = performance.now() - t0;
@@ -576,6 +624,21 @@ describe("Least-privilege Rust daemon verification, long-op cancel E2E & sandbox
     // Daemon MUST remain healthy and responsive immediately after cancel!
     const pingAfterCancel = await callRustDaemon<{ version: string }>({ op: "ping" });
     assert.equal(pingAfterCancel?.version, EXPECTED_HARNESS_VERSION);
+
+    // Wait briefly for OS kill + verify child process is gone
+    await new Promise((r) => setTimeout(r, 150));
+    if (fs.existsSync(pidFile)) {
+      const childPid = Number.parseInt(fs.readFileSync(pidFile, "utf8").trim(), 10);
+      if (Number.isFinite(childPid) && childPid > 1) {
+        let alive = true;
+        try {
+          process.kill(childPid, 0);
+        } catch {
+          alive = false;
+        }
+        assert.equal(alive, false, `Cancelled daemon child PID ${childPid} was left orphaned!`);
+      }
+    }
 
     // Verify sh_grep skips .env AND redacts inline secrets in regular files!
     const grepWs = path.join(TEST_HOME, "grep-v3-e2e");

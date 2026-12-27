@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-27T15:48:55.212Z",
+  "generatedAt": "2026-12-27T16:19:29.581Z",
   "environment": {
     "node": "v26.11.1",
     "platform": "darwin",
@@ -7,9 +7,9 @@
     "cpus": 10
   },
   "publicBypassCorpus": {
-    "adversarialCasesBlocked": "55/55",
+    "adversarialCasesBlocked": "58/58",
     "safeCasesAllowed": "6/6",
-    "staticAllowedCount": 40,
+    "staticAllowedCount": 43,
     "workspaceConfinementFailClosed": true
   },
   "heldOutLoopTraces": {
@@ -23,10 +23,12 @@
     "recallPct": 100
   },
   "heldOutCompactionRetention": {
-    "tokenEstimator": "heuristic_chars_div_4_offline",
-    "tokensBefore": 79798,
-    "tokensAfter": 8320,
-    "savingsPct": 89.6,
+    "tokenizer": "cl100k_base_bpe_exact",
+    "exactBpeTokensBefore": 45844,
+    "exactBpeTokensAfter": 5584,
+    "exactBpeSavingsPct": 87.8,
+    "heuristicTokensBefore": 79798,
+    "heuristicTokensAfter": 8320,
     "latencyMs": 2,
     "objectiveRetained": true,
     "tailNeedlesRetained": "3/3",
@@ -37,11 +39,11 @@
   "rustDaemon": {
     "available": true,
     "samples": 100,
-    "p50_ms": 0.128,
-    "p95_ms": 0.224,
-    "p99_ms": 0.521,
-    "measured_sequential_5x200ms_wall_ms": 1095.8,
-    "measured_parallel_5x200ms_wall_ms": 227,
-    "measured_speedup": 4.83
+    "p50_ms": 0.13,
+    "p95_ms": 0.219,
+    "p99_ms": 0.925,
+    "measured_sequential_5x200ms_wall_ms": 1095.4,
+    "measured_parallel_5x200ms_wall_ms": 237.9,
+    "measured_speedup": 4.6
   }
 }

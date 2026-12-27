@@ -7,7 +7,7 @@ import { StringDecoder } from "node:string_decoder";
 import { getStateRoot } from "./scope";
 
 export const EXPECTED_DAEMON_PROTOCOL = 3;
-export const EXPECTED_HARNESS_VERSION = "3.0.0";
+export const EXPECTED_HARNESS_VERSION = "3.0.1";
 
 export function resolveRustBinPath(): string {
   return (
@@ -116,14 +116,18 @@ function checkParentDirectorySecurity(realBinPath: string): string | null {
   return null;
 }
 
-function loadExpectedSha256(): {
-  sha256?: string;
-  source?: "env" | "release_lockfile" | "local_trust_file";
-} {
-  const envHash = process.env.SILICON_HARNESS_SHA256?.trim().toLowerCase();
-  if (envHash) return { sha256: envHash, source: "env" };
+interface ExpectedSha256Candidate {
+  sha256: string;
+  source: "env" | "release_lockfile" | "local_trust_file";
+}
 
-  // Check independently published release digest in rust-engine.lock.json (no TOFU!)
+function loadExpectedSha256Candidates(): ExpectedSha256Candidate[] {
+  const envHash = process.env.SILICON_HARNESS_SHA256?.trim().toLowerCase();
+  if (envHash) return [{ sha256: envHash, source: "env" }];
+
+  const candidates: ExpectedSha256Candidate[] = [];
+
+  // 1. Independently published SLSA-attested release digest in rust-engine.lock.json (zero TOFU)
   try {
     const lockCandidates = [
       path.join(__dirname, "..", "rust-engine.lock.json"),
@@ -137,7 +141,7 @@ function loadExpectedSha256(): {
       };
       const digest = lock.releaseDigests?.[platKey]?.trim().toLowerCase();
       if (digest && /^[0-9a-f]{64}$/.test(digest)) {
-        return { sha256: digest, source: "release_lockfile" };
+        candidates.push({ sha256: digest, source: "release_lockfile" });
       }
       break;
     }
@@ -145,19 +149,20 @@ function loadExpectedSha256(): {
     // Fall through to local trust file
   }
 
+  // 2. Explicit local source-build pin created by `npm run trust-rust`
   const lockFile = path.join(getStateRoot(), "trusted-binary.sha256");
   if (fs.existsSync(lockFile)) {
     try {
       const raw = fs.readFileSync(lockFile, "utf8").trim();
       const first = raw.split(/\s+/)[0]?.toLowerCase();
       if (first && /^[0-9a-f]{64}$/.test(first)) {
-        return { sha256: first, source: "local_trust_file" };
+        candidates.push({ sha256: first, source: "local_trust_file" });
       }
     } catch {
       // Ignore unreadable lockfile
     }
   }
-  return {};
+  return candidates;
 }
 
 function checkBinaryMetadata(binPath: string):
@@ -233,8 +238,8 @@ export async function verifyRustBinarySecurityAsync(
     return { ok: false, binPath, pinned: false, reason: meta.reason };
   }
 
-  const expected = loadExpectedSha256();
-  if (!expected.sha256) {
+  const candidates = loadExpectedSha256Candidates();
+  if (candidates.length === 0) {
     if (process.env.SILICON_HARNESS_ALLOW_UNPINNED === "1") {
       return {
         ok: true,
@@ -257,15 +262,17 @@ export async function verifyRustBinarySecurityAsync(
 
   try {
     const actualHash = await computeSha256Async(meta.realPath, meta.cacheKey);
-    if (actualHash !== expected.sha256) {
+    const matched = candidates.find((c) => c.sha256 === actualHash);
+    if (!matched) {
+      const primary = candidates[0];
       return {
         ok: false,
         binPath,
         realPath: meta.realPath,
         sha256: actualHash,
         pinned: true,
-        pinSource: expected.source,
-        reason: `sha256_mismatch (expected ${expected.sha256.slice(0, 12)}…, got ${actualHash.slice(0, 12)}…)`,
+        pinSource: primary.source,
+        reason: `sha256_mismatch (expected ${primary.sha256.slice(0, 12)}…, got ${actualHash.slice(0, 12)}…)`,
       };
     }
     return {
@@ -274,7 +281,7 @@ export async function verifyRustBinarySecurityAsync(
       realPath: meta.realPath,
       sha256: actualHash,
       pinned: true,
-      pinSource: expected.source,
+      pinSource: matched.source,
     };
   } catch (err) {
     return {
@@ -282,7 +289,7 @@ export async function verifyRustBinarySecurityAsync(
       binPath,
       realPath: meta.realPath,
       pinned: true,
-      pinSource: expected.source,
+      pinSource: candidates[0].source,
       reason: err instanceof Error ? err.message : String(err),
     };
   }
@@ -293,8 +300,8 @@ export function verifyRustBinarySecurity(binPath = resolveRustBinPath()): Binary
   if (!meta.ok) {
     return { ok: false, binPath, pinned: false, reason: meta.reason };
   }
-  const expected = loadExpectedSha256();
-  if (!expected.sha256) {
+  const candidates = loadExpectedSha256Candidates();
+  if (candidates.length === 0) {
     if (process.env.SILICON_HARNESS_ALLOW_UNPINNED === "1") {
       return {
         ok: true,
@@ -315,15 +322,17 @@ export function verifyRustBinarySecurity(binPath = resolveRustBinPath()): Binary
   }
   try {
     const actualHash = computeSha256Sync(meta.realPath, meta.cacheKey);
-    if (actualHash !== expected.sha256) {
+    const matched = candidates.find((c) => c.sha256 === actualHash);
+    if (!matched) {
+      const primary = candidates[0];
       return {
         ok: false,
         binPath,
         realPath: meta.realPath,
         sha256: actualHash,
         pinned: true,
-        pinSource: expected.source,
-        reason: `sha256_mismatch (expected ${expected.sha256.slice(0, 12)}…, got ${actualHash.slice(0, 12)}…)`,
+        pinSource: primary.source,
+        reason: `sha256_mismatch (expected ${primary.sha256.slice(0, 12)}…, got ${actualHash.slice(0, 12)}…)`,
       };
     }
     return {
@@ -332,7 +341,7 @@ export function verifyRustBinarySecurity(binPath = resolveRustBinPath()): Binary
       realPath: meta.realPath,
       sha256: actualHash,
       pinned: true,
-      pinSource: expected.source,
+      pinSource: matched.source,
     };
   } catch (err) {
     return {
@@ -340,7 +349,7 @@ export function verifyRustBinarySecurity(binPath = resolveRustBinPath()): Binary
       binPath,
       realPath: meta.realPath,
       pinned: true,
-      pinSource: expected.source,
+      pinSource: candidates[0].source,
       reason: err instanceof Error ? err.message : String(err),
     };
   }
@@ -363,7 +372,7 @@ interface PendingDaemonCall {
 /**
  * Awaits `stdin` drain when backpressured, bounded by `timeoutMs`.
  */
-async function writeLineWithBackpressure(
+export async function writeLineWithBackpressure(
   stream: NodeJS.WritableStream,
   line: string,
   timeoutMs: number,
@@ -528,12 +537,12 @@ class RustDaemonClient {
   }
 
   private sendCancel(child: ChildProcessWithoutNullStreams, targetId: string): void {
-    try {
-      const cancelId = `cancel-${this.nextId++}`;
-      child.stdin.write(`${JSON.stringify({ id: cancelId, op: "cancel", target_id: targetId })}\n`);
-    } catch {
-      // Ignore write errors on dying pipe
-    }
+    const cancelId = `cancel-${this.nextId++}`;
+    void writeLineWithBackpressure(
+      child.stdin,
+      `${JSON.stringify({ id: cancelId, op: "cancel", target_id: targetId })}\n`,
+      1_500,
+    );
   }
 
   private async rawCall<T>(

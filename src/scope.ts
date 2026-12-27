@@ -28,6 +28,7 @@ export interface ResolvedChatScope {
 export interface ScopePolicy {
   muteGlobalRules: boolean;
   muteGlobalSkills: boolean;
+  revokedGlobalRuleIds: string[];
   updatedAt?: string;
 }
 
@@ -169,15 +170,18 @@ function normalizePromptForScope(text: string): string {
 function matchUniqueLmsConversationId(
   messages: WireMessage[],
   conversationsDir?: string,
-): string | undefined {
-  const dir = conversationsDir ?? process.env.SILICON_HARNESS_CONVERSATIONS_DIR?.trim();
-  if (!dir || !fs.existsSync(dir)) return undefined;
+): { id?: string; ambiguous?: boolean } {
+  const dir =
+    conversationsDir ??
+    process.env.SILICON_HARNESS_CONVERSATIONS_DIR?.trim() ??
+    path.join(os.homedir(), ".lmstudio", "conversations");
+  if (!dir || !fs.existsSync(dir)) return {};
 
   const userTurns = messages
     .filter((m) => m.role === "user" && !SLASH_PREFIX_RE.test((m.content ?? "").trim()))
     .map((m) => normalizePromptForScope(m.content).slice(0, 120).toLowerCase())
     .filter((s) => s.length >= 6);
-  if (userTurns.length === 0) return undefined;
+  if (userTurns.length === 0) return {};
 
   try {
     const files = fs
@@ -196,7 +200,6 @@ function matchUniqueLmsConversationId(
         };
         if (!Array.isArray(parsed.messages)) continue;
         const serialized = JSON.stringify(parsed.messages).replace(/\s+/g, " ").toLowerCase();
-        // Match first AND latest user turn (if >=2 turns) to disambiguate identical openers!
         const firstOk = serialized.includes(userTurns[0]);
         const lastOk =
           userTurns.length === 1 || serialized.includes(userTurns[userTurns.length - 1]);
@@ -208,12 +211,12 @@ function matchUniqueLmsConversationId(
         // Skip unreadable conversation file
       }
     }
-    // Only bind if uniquely matched (never guess among colliding transcripts)
-    if (matchedIds.length === 1) return matchedIds[0];
+    if (matchedIds.length === 1) return { id: matchedIds[0] };
+    if (matchedIds.length > 1) return { ambiguous: true };
   } catch {
     // Ignore
   }
-  return undefined;
+  return {};
 }
 
 /**
@@ -247,38 +250,42 @@ export function resolveChatScope(
     };
   }
 
-  // 2. Unique LM Studio conversation ID match (prevents same-workspace + same-opener collisions)
-  const lmsId = matchUniqueLmsConversationId(messages, conversationsDir);
-  if (lmsId) {
+  // 2. Unique LM Studio conversation ID match (checked by default)
+  const lmsMatch = matchUniqueLmsConversationId(messages, conversationsDir);
+  if (lmsMatch.id) {
     return {
-      scopeId: lmsId,
+      scopeId: lmsMatch.id,
       source: "lms_conversation_id",
       workspaceRoot: cleanWs,
     };
   }
 
-  // 3. First substantive non-slash user prompt (skip trivial greetings)
-  let substantivePrompt: string | undefined;
+  // 3. Collect substantive non-slash user prompts (multi-turn fingerprint disambiguates identical openers)
+  const substantivePrompts: string[] = [];
   for (const m of messages) {
     if (m.role !== "user") continue;
     const raw = (m.content ?? "").trim();
     if (!raw || SLASH_PREFIX_RE.test(raw)) continue;
     const norm = normalizePromptForScope(raw);
     if (!norm || norm.length < 16 || TRIVIAL_GREETING_RE.test(norm)) continue;
-    substantivePrompt = norm;
-    break;
+    substantivePrompts.push(norm);
+    if (substantivePrompts.length >= 2) break;
   }
+  const promptFingerprint = substantivePrompts.join("\n---\n");
 
-  if (cleanWs && substantivePrompt) {
+  if (cleanWs && promptFingerprint) {
     const digest = crypto
       .createHash("sha256")
-      .update(`ws:${cleanWs}\nmsg:${substantivePrompt}`)
+      .update(`ws:${cleanWs}\nmsg:${promptFingerprint}`)
       .digest("hex")
       .slice(0, 12);
     return {
       scopeId: `chat-${digest}`,
       source: "workspace+prompt",
       workspaceRoot: cleanWs,
+      warning: lmsMatch.ambiguous
+        ? "Multiple conversations share this opening turn — run `/scope <name>` to pin a distinct scope."
+        : undefined,
     };
   }
 
@@ -291,10 +298,10 @@ export function resolveChatScope(
     };
   }
 
-  if (substantivePrompt) {
+  if (promptFingerprint) {
     const digest = crypto
       .createHash("sha256")
-      .update(`msg:${substantivePrompt}`)
+      .update(`msg:${promptFingerprint}`)
       .digest("hex")
       .slice(0, 12);
     return {
@@ -327,30 +334,55 @@ function getScopePolicyPath(scopeId?: string): string {
 export function loadScopePolicy(scopeId?: string): ScopePolicy {
   const file = getScopePolicyPath(scopeId);
   try {
-    if (!fs.existsSync(file)) return { muteGlobalRules: false, muteGlobalSkills: false };
+    if (!fs.existsSync(file)) {
+      return { muteGlobalRules: false, muteGlobalSkills: false, revokedGlobalRuleIds: [] };
+    }
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<ScopePolicy>;
     return {
       muteGlobalRules: Boolean(parsed.muteGlobalRules),
       muteGlobalSkills: Boolean(parsed.muteGlobalSkills),
+      revokedGlobalRuleIds: Array.isArray(parsed.revokedGlobalRuleIds)
+        ? parsed.revokedGlobalRuleIds.filter((x): x is string => typeof x === "string")
+        : [],
       updatedAt: parsed.updatedAt,
     };
   } catch {
-    return { muteGlobalRules: false, muteGlobalSkills: false };
+    return { muteGlobalRules: false, muteGlobalSkills: false, revokedGlobalRuleIds: [] };
   }
 }
 
-export function saveScopePolicy(scopeId: string, policy: ScopePolicy): ScopePolicy {
+export function saveScopePolicy(
+  scopeId: string,
+  policy: Partial<ScopePolicy> & { muteGlobalRules: boolean; muteGlobalSkills: boolean },
+): ScopePolicy {
+  const existing = loadScopePolicy(scopeId);
   const file = getScopePolicyPath(scopeId);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const rec: ScopePolicy = {
     muteGlobalRules: Boolean(policy.muteGlobalRules),
     muteGlobalSkills: Boolean(policy.muteGlobalSkills),
+    revokedGlobalRuleIds: Array.from(
+      new Set(policy.revokedGlobalRuleIds ?? existing.revokedGlobalRuleIds),
+    ),
     updatedAt: new Date().toISOString(),
   };
   const tmp = path.join(path.dirname(file), `.tmp-pol-${process.pid}-${Date.now()}`);
   fs.writeFileSync(tmp, JSON.stringify(rec, null, 2), "utf8");
   fs.renameSync(tmp, file);
   return rec;
+}
+
+export function revokeGlobalRuleForScope(scopeId: string, ruleId: string): ScopePolicy {
+  const cur = loadScopePolicy(scopeId);
+  const nextIds = Array.from(new Set([...cur.revokedGlobalRuleIds, ruleId.trim().toLowerCase()]));
+  return saveScopePolicy(scopeId, { ...cur, revokedGlobalRuleIds: nextIds });
+}
+
+export function restoreGlobalRuleForScope(scopeId: string, ruleId: string): ScopePolicy {
+  const cur = loadScopePolicy(scopeId);
+  const target = ruleId.trim().toLowerCase();
+  const nextIds = cur.revokedGlobalRuleIds.filter((id) => id !== target);
+  return saveScopePolicy(scopeId, { ...cur, revokedGlobalRuleIds: nextIds });
 }
 
 export function listScopedPlanIds(): Array<{ scopeId: string; status: string; goal: string }> {

@@ -53,11 +53,11 @@ const READONLY_TOOL_RE =
   /(?:^|[_.\-/])(read|get|list|ls|find|search|grep|glob|job|skill|inspect|view|show|cat|stat|info|status|describe|analyze|disassemble|decompile|xref|xrefs|strings|symbols|functions|sections|headers|check|verify|diff|log|logs|decode|count|tree|outline|schema|version|help|dump|peek|ps)(?:$|[_.\-/])/i;
 
 /**
- * Blocks protocol-relative (`//host.tld/...`) AND any-scheme (`scheme://...` or `javascript:`, `data:`, `file:`, etc.)
- * URLs under ANY argument key after fixpoint decoding.
+ * Blocks BOTH dotless protocol-relative (`//localhost/admin`) AND any-scheme URLs with or without `//`
+ * (`urn:x`, `custom:payload`, `http://...`) under ANY argument key after fixpoint decoding.
  */
 const EXTERNAL_URL_RE =
-  /(?:(?:^|[\s'"(\[<])\/\/[^\s/]+\.[^\s]+|(?:\b[a-z][a-z0-9+.-]{1,15}:\/\/)|(?:\b(?:data|javascript|vbscript|mailto|tel|blob|about|chrome|file|gopher|dict|ldap|ldaps|ssh|ftp|ftps|ws|wss|http|https):))/i;
+  /(?:(?:^|[\s'"(\[<])\/\/[^\s/]+|(?:\b[a-z][a-z0-9+.-]{1,15}:\/\/)|(?:(?:^|[\s'"(\[<])[a-z][a-z0-9+.-]{1,15}:[^\s]+))/i;
 
 const SENSITIVE_PATH_RE =
   /(?:^|[/\\])(\.env(?:\.[^/\\]+)?|\.ssh(?:[/\\]|$)|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|\.aws(?:[/\\]|$)|\.kube[/\\]config|\.config[/\\]gcloud|\.docker[/\\]config\.json|\.lmstudio[/\\]credentials|\.git-credentials|\.pgpass|\.npmrc|\.netrc|\.pypirc|secrets?\.ya?ml|credentials\.json|keychain|[^/\\]+\.(?:pem|key|p12|pfx)|etc[/\\](?:shadow|passwd))(?:$|[/\\])/i;
@@ -279,8 +279,8 @@ export function evaluatePlanToolCallGuard(
     capability = classifyToolCapabilities(registeredTool).capabilities.join(",");
   }
 
-  // Fail closed when workspaceRoot is absent for workspace-reading tools!
-  if ((toolName === "sh_read" || toolName === "sh_grep") && !options?.workspaceRoot?.trim()) {
+  // Fail closed when workspaceRoot is absent for ALL path/external tools (only sh_skill & sh_job exempt)
+  if (toolName !== "sh_skill" && toolName !== "sh_job" && !options?.workspaceRoot?.trim()) {
     return {
       allowed: false,
       capability,

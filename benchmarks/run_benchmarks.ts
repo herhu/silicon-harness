@@ -2,7 +2,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Tool } from "@lmstudio/sdk";
-import { runTsFallbackCompact } from "../src/fallback";
+import { getEncoding } from "js-tiktoken";
+import { type WireMessage, runTsFallbackCompact } from "../src/fallback";
 import { ThinkingLoopWatchdog } from "../src/loopGuard";
 import { evaluatePlanToolCallGuard, filterReadOnlyTools } from "../src/plan";
 import { callRustDaemon, hasRustEngineAsync, shutdownRustDaemon } from "../src/rustBridge";
@@ -118,8 +119,15 @@ async function main() {
     const combinedOut = compRes.messages.map((m) => m.content).join("\n");
     const objectiveRetained = combinedOut.includes("OBJECTIVE_HOLD_OUT");
     const needlesRetained = ct.needlesInTail.filter((n) => combinedOut.includes(n)).length;
-    const savingsPct = Number(
-      (((compRes.tokens_before - compRes.tokens_after) / Math.max(1, compRes.tokens_before)) * 100).toFixed(1),
+
+    // Exact BPE token counts via js-tiktoken (cl100k_base) — zero chars/4 guesswork!
+    const bpe = getEncoding("cl100k_base");
+    const countExactBpe = (msgs: WireMessage[]) =>
+      msgs.reduce((acc, m) => acc + bpe.encode(m.content).length + 4, 0);
+    const exactBpeBefore = countExactBpe(bigMsgs);
+    const exactBpeAfter = countExactBpe(compRes.messages);
+    const exactBpeSavingsPct = Number(
+      (((exactBpeBefore - exactBpeAfter) / Math.max(1, exactBpeBefore)) * 100).toFixed(1),
     );
 
     // 4. SHA-256-Verified Rust Tokio Daemon IPC & Measured Sequential vs Parallel Execution
@@ -197,10 +205,12 @@ async function main() {
         recallPct: Number((recall * 100).toFixed(1)),
       },
       heldOutCompactionRetention: {
-        tokenEstimator: "heuristic_chars_div_4_offline",
-        tokensBefore: compRes.tokens_before,
-        tokensAfter: compRes.tokens_after,
-        savingsPct,
+        tokenizer: "cl100k_base_bpe_exact",
+        exactBpeTokensBefore: exactBpeBefore,
+        exactBpeTokensAfter: exactBpeAfter,
+        exactBpeSavingsPct,
+        heuristicTokensBefore: compRes.tokens_before,
+        heuristicTokensAfter: compRes.tokens_after,
         latencyMs: compRes.report?.latency_ms ?? 0,
         objectiveRetained,
         tailNeedlesRetained: `${needlesRetained}/${ct.needlesInTail.length}`,
@@ -225,7 +235,7 @@ async function main() {
         : `_Verified Rust daemon not present in this environment; run with pinned \`SILICON_HARNESS_BIN\` + \`SILICON_HARNESS_SHA256\` (or \`npm run trust-rust\`) to benchmark the Tokio daemon._\n`;
 
       const md =
-        `# Silicon Harness v3.0.0 — Reproducible Held-Out & Security Benchmarks\n\n` +
+        `# Silicon Harness v3.0.1 — Reproducible Held-Out & Security Benchmarks\n\n` +
         `Reproduce anytime with \`npm run bench\` (or \`npm run bench:ci\` in GitHub Actions).\n\n` +
         `- **Generated:** ${scorecard.generatedAt}\n` +
         `- **Environment:** Node ${scorecard.environment.node} on \`${scorecard.environment.platform}/${scorecard.environment.arch}\` (${scorecard.environment.cpus} CPUs)\n\n` +
@@ -233,15 +243,15 @@ async function main() {
         `## Part A — CI-Reproducible Security, Held-Out & Daemon Benchmarks\n\n` +
         `### 1. Public Adversarial Bypass Corpus (\`security/bypass-corpus.json\` + Live Symlink Probes)\n\n` +
         `| Suite | Result |\n| :--- | :--- |\n` +
-        `| Adversarial cases denied (protocol-relative \`//\`, any-scheme URLs, 3x encoding, HTML entities, compound actions, missing \`workspaceRoot\`, symlinks, secrets) | **${scorecard.publicBypassCorpus.adversarialCasesBlocked}** |\n` +
+        `| Adversarial cases denied (dotless \`//localhost\`, any-scheme no-\`//\`, 3x encoding, HTML entities, compound actions, missing \`workspaceRoot\`, symlinks, secrets) | **${scorecard.publicBypassCorpus.adversarialCasesBlocked}** |\n` +
         `| Workspace-confined read-only calls allowed | **${scorecard.publicBypassCorpus.safeCasesAllowed}** |\n\n` +
         `### 2. Independent Held-Out Loop Traces (\`benchmarks/held_out_traces.json\`)\n\n` +
         `| Metric | Score |\n| :--- | :--- |\n` +
         `| Precision | **${scorecard.heldOutLoopTraces.precisionPct}%** (TP=${tp}, FP=${fp}) |\n` +
         `| Recall | **${scorecard.heldOutLoopTraces.recallPct}%** (FN=${fn}, TN=${tn}) |\n\n` +
-        `### 3. Held-Out Compaction & Needle Semantic Retention (Heuristic \`chars/4\` Offline Estimator)\n\n` +
+        `### 3. Held-Out Compaction & Needle Semantic Retention (Exact \`cl100k_base\` BPE Tokenizer)\n\n` +
         `| Metric | Measured |\n| :--- | :--- |\n` +
-        `| Estimated tokens before → after | **${scorecard.heldOutCompactionRetention.tokensBefore.toLocaleString()} → ${scorecard.heldOutCompactionRetention.tokensAfter.toLocaleString()} tok (-${scorecard.heldOutCompactionRetention.savingsPct}%)** |\n` +
+        `| Exact BPE tokens before → after | **${scorecard.heldOutCompactionRetention.exactBpeTokensBefore.toLocaleString()} → ${scorecard.heldOutCompactionRetention.exactBpeTokensAfter.toLocaleString()} tok (-${scorecard.heldOutCompactionRetention.exactBpeSavingsPct}%)** |\n` +
         `| TS fallback latency | **${scorecard.heldOutCompactionRetention.latencyMs} ms** |\n` +
         `| Objective + tail needle retention | **Objective=${objectiveRetained ? "YES" : "NO"} · Needles=${scorecard.heldOutCompactionRetention.tailNeedlesRetained}** |\n` +
         `| Exact non-double-counted message accounting | \`pruned=${scorecard.heldOutCompactionRetention.prunedMessages}\`, \`summarized=${scorecard.heldOutCompactionRetention.summarizedMessages}\`, \`dropped=${scorecard.heldOutCompactionRetention.droppedMessages}\` |\n\n` +

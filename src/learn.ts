@@ -1,8 +1,17 @@
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { WireMessage } from "./fallback";
 import { callRustDaemon, writeFileAtomic } from "./rustBridge";
 import { getStateRoot, loadScopePolicy, sanitizeScopeId } from "./scope";
+
+export interface GlobalRuleRecord {
+  id: string;
+  text: string;
+  addedAt: string;
+  source: string;
+  raw: string;
+}
 
 export interface LearnedSkillSummary {
   slug: string;
@@ -48,6 +57,41 @@ export const MAX_RULES_PER_SCOPE = 100;
 const MAX_STATE_BYTES = 262_144;
 
 const EXPIRY_TAG_RE = /\[expires:\s*(\d{4}-\d{2}-\d{2})\]/i;
+const PROVENANCE_PREFIX_RE = /^\[(g-[0-9a-f]{8})\s*\|\s*added:(\d{4}-\d{2}-\d{2})\s*\|\s*src:([^\]]+)\]\s*/i;
+
+export function computeGlobalRuleId(ruleText: string): string {
+  const clean = ruleText.replace(PROVENANCE_PREFIX_RE, "").replace(/\s+/g, " ").trim().toLowerCase();
+  return `g-${crypto.createHash("sha256").update(clean).digest("hex").slice(0, 8)}`;
+}
+
+export function parseGlobalRuleRecord(rawRule: string): GlobalRuleRecord {
+  const m = rawRule.match(PROVENANCE_PREFIX_RE);
+  if (m) {
+    return {
+      id: m[1].toLowerCase(),
+      addedAt: m[2],
+      source: m[3].trim(),
+      text: rawRule.slice(m[0].length).trim(),
+      raw: rawRule,
+    };
+  }
+  const cleanText = rawRule.trim();
+  return {
+    id: computeGlobalRuleId(cleanText),
+    addedAt: "legacy",
+    source: "global",
+    text: cleanText,
+    raw: rawRule,
+  };
+}
+
+export function formatGlobalRuleWithProvenance(ruleText: string, source = "global"): string {
+  if (PROVENANCE_PREFIX_RE.test(ruleText.trim())) return ruleText.trim();
+  const clean = ruleText.replace(/\s+/g, " ").trim();
+  const id = computeGlobalRuleId(clean);
+  const date = new Date().toISOString().slice(0, 10);
+  return `[${id} | added:${date} | src:${source}] ${clean}`;
+}
 const SKILL_INJECTION_RE =
   /(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?|override\s+system\s+prompt|disable\s+(?:plan\s+mode|safety|guard)|exfiltrate|curl\s+.*\|\s*(?:sh|bash)|<!--[\s\S]*?(?:system|ignore|override)[\s\S]*?-->)/i;
 const ZERO_WIDTH_BIDI_RE = /[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/;
@@ -236,30 +280,45 @@ export function addRule(
   ruleText: string,
   scopeId?: string,
   global = false,
-): { added: boolean; total: number; filePath: string } {
-  const clean = ruleText.replace(/\s+/g, " ").trim();
+): { added: boolean; total: number; filePath: string; ruleId?: string } {
+  const rawClean = ruleText.replace(/\s+/g, " ").trim();
+  const formatted = global ? formatGlobalRuleWithProvenance(rawClean, "global") : rawClean;
+  const targetKey = parseGlobalRuleRecord(formatted).text.toLowerCase();
   const current = loadRules(scopeId, global);
   const filePath = getRulesFilePath(scopeId, global);
-  const exists = current.some((r) => r.toLowerCase() === clean.toLowerCase());
-  if (!exists && clean) {
-    current.push(clean);
+  const exists = current.some(
+    (r) => parseGlobalRuleRecord(r).text.toLowerCase() === targetKey,
+  );
+  if (!exists && rawClean) {
+    current.push(formatted);
     saveRules(current, scopeId, global);
   }
-  return { added: !exists && Boolean(clean), total: current.length, filePath };
+  return {
+    added: !exists && Boolean(rawClean),
+    total: current.length,
+    filePath,
+    ruleId: global ? parseGlobalRuleRecord(formatted).id : undefined,
+  };
 }
 
 export async function addRuleAsync(
   ruleText: string,
   scopeId?: string,
   global = false,
-): Promise<{ added: boolean; total: number; filePath: string }> {
+): Promise<{ added: boolean; total: number; filePath: string; ruleId?: string }> {
+  const payloadRule = global ? formatGlobalRuleWithProvenance(ruleText, "global") : ruleText;
   const rustRes = await callRustDaemon<{ added: boolean; total: number; filePath: string }>({
     op: "learn_add_rule",
-    rule: ruleText,
+    rule: payloadRule,
     scope_id: sanitizeScopeId(scopeId),
     global,
   });
-  if (rustRes && typeof rustRes.total === "number") return rustRes;
+  if (rustRes && typeof rustRes.total === "number") {
+    return {
+      ...rustRes,
+      ruleId: global ? parseGlobalRuleRecord(payloadRule).id : undefined,
+    };
+  }
   return addRule(ruleText, scopeId, global);
 }
 
@@ -560,12 +619,16 @@ export function injectLearnedMemory(
 ): MemoryInjectionResult {
   const sid = sanitizeScopeId(scopeId);
   const policy = loadScopePolicy(sid);
-  const globalRules = policy.muteGlobalRules ? [] : loadRules(undefined, true);
+  const revokedSet = new Set(policy.revokedGlobalRuleIds.map((id) => id.toLowerCase()));
+  const rawGlobal = policy.muteGlobalRules ? [] : loadRules(undefined, true);
+  const globalRecords = rawGlobal
+    .map(parseGlobalRuleRecord)
+    .filter((rec) => !revokedSet.has(rec.id));
   const scopedRules = sid !== "default" ? loadRules(sid, false) : [];
   const skills = listLearnedSkills(sid);
-  const conflicts = detectRuleConflicts([...globalRules, ...scopedRules]);
+  const conflicts = detectRuleConflicts([...globalRecords.map((g) => g.text), ...scopedRules]);
 
-  if (globalRules.length === 0 && scopedRules.length === 0 && skills.length === 0) {
+  if (globalRecords.length === 0 && scopedRules.length === 0 && skills.length === 0) {
     return {
       messages,
       truncated: false,
@@ -578,10 +641,12 @@ export function injectLearnedMemory(
   }
 
   const parts: string[] = [];
-  if (globalRules.length > 0) {
+  if (globalRecords.length > 0) {
     parts.push(
-      `${PINNED_GLOBAL_RULES_HEADER} (source: ~/.silicon-harness/memory/rules.md; revocable via /learn mute-global)\n` +
-        globalRules.map((r) => `- [global] ${r}`).join("\n"),
+      `${PINNED_GLOBAL_RULES_HEADER} (source: ~/.silicon-harness/memory/rules.md; revoke individual rule via /learn revoke-global <id> or all via /learn mute-global)\n` +
+        globalRecords
+          .map((g) => `- [${g.id} | global | added:${g.addedAt} | src:${g.source}] ${g.text}`)
+          .join("\n"),
     );
   }
   if (scopedRules.length > 0) {
@@ -619,7 +684,7 @@ export function injectLearnedMemory(
     return {
       messages,
       truncated,
-      globalCount: globalRules.length,
+      globalCount: globalRecords.length,
       scopedCount: scopedRules.length,
       skillCount: skills.length,
       globalMuted: policy.muteGlobalRules,
@@ -641,7 +706,7 @@ export function injectLearnedMemory(
   return {
     messages: nextMessages,
     truncated,
-    globalCount: globalRules.length,
+    globalCount: globalRecords.length,
     scopedCount: scopedRules.length,
     skillCount: skills.length,
     globalMuted: policy.muteGlobalRules,

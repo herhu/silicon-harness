@@ -29,6 +29,7 @@ import {
   listLearnedSkills,
   loadPendingProposal,
   loadRules,
+  parseGlobalRuleRecord,
   parseLearnExtraction,
   readLearnedSkillAsync,
   removeRuleByIndexAsync,
@@ -58,6 +59,8 @@ import {
   listScopedPlanIds,
   loadScopePolicy,
   resolveChatScope,
+  restoreGlobalRuleForScope,
+  revokeGlobalRuleForScope,
   sanitizeScopeId,
   saveScopePolicy,
 } from "./scope";
@@ -602,7 +605,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         style: { type: "customLabel", label: "silicon-harness" },
       });
       block.appendText(
-        `Silicon Harness v3.0.0 — Slash Command Palette (scope: ${scopeId} · ${resolvedScope.source}):\n` +
+        `Silicon Harness v3.0.1 — Slash Command Palette (scope: ${scopeId} · ${resolvedScope.source}):\n` +
           `• /scope [name]          — Inspect or pin an explicit scope ID for this chat\n` +
           `• /plan <goal>           — Capability + schema-pinned blueprint (requires workspaceRoot; fail-closed)\n` +
           `• /plan show|scope|hashes— Show plan, list scopes, or print MCP tool@sha256 schema digests\n` +
@@ -612,7 +615,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           `• /learn                 — Extract Rules & Skills proposal (scoped to this chat)\n` +
           `• /learn [--global] <r>  — Save a rule immediately (scoped by default, --global for all chats)\n` +
           `• /learn save [--global] — Persist pending rules & skills (injection-scanned + quota-checked)\n` +
-          `• /learn mute-global     — Revoke global rules & skills for this chat (/learn unmute-global to restore)\n` +
+          `• /learn revoke-global <id|N> — Revoke a single global rule for this chat (/learn restore-global <id|N>)\n` +
+          `• /learn mute-global     — Revoke all global rules & skills for this chat (/learn unmute-global)\n` +
           `• /learn list | remove | clear\n` +
           `• /skill <name|list>     — Load bounded (16 KB) skill body on demand (also via sh_skill tool)\n` +
           `• /compact [--deep]      — Prune old tool bloat (or --deep native summary)\n` +
@@ -739,6 +743,44 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const cleanSub = (filteredParts[1] ?? "").toLowerCase();
       const restText = filteredParts.slice(1).join(" ").trim();
 
+      if (cleanSub === "revoke-global" || cleanSub === "restore-global") {
+        const targetArg = (filteredParts[2] ?? "").trim();
+        const globalRecs = loadRules(undefined, true).map(parseGlobalRuleRecord);
+        const block = ctl.createContentBlock({
+          includeInContext: false,
+          style: { type: "customLabel", label: "silicon-learn" },
+        });
+        if (!targetArg) {
+          block.appendText(
+            `Usage: \`/learn ${cleanSub} <g-id | number>\` (see IDs via \`/learn list\`).`,
+          );
+          return;
+        }
+        let targetId = targetArg.toLowerCase();
+        const asNum = Number.parseInt(targetArg, 10);
+        if (Number.isFinite(asNum) && asNum >= 1 && asNum <= globalRecs.length) {
+          targetId = globalRecs[asNum - 1].id;
+        }
+        const updated =
+          cleanSub === "revoke-global"
+            ? revokeGlobalRuleForScope(scopeId, targetId)
+            : restoreGlobalRuleForScope(scopeId, targetId);
+        appendPolicyAudit({
+          scopeId,
+          event: "global_rule_revocation",
+          tool: "silicon-learn",
+          capability: "policy",
+          verdict: "INFO",
+          reason: `${cleanSub} ${targetId} (revoked=${updated.revokedGlobalRuleIds.length})`,
+        });
+        block.appendText(
+          cleanSub === "revoke-global"
+            ? `🔇 Revoked global rule \`${targetId}\` for scope \`${scopeId}\` (${updated.revokedGlobalRuleIds.length} revoked).`
+            : `🔊 Restored global rule \`${targetId}\` for scope \`${scopeId}\` (${updated.revokedGlobalRuleIds.length} revoked).`,
+        );
+        return;
+      }
+
       if (cleanSub === "mute-global" || cleanSub === "unmute-global") {
         const mute = cleanSub === "mute-global";
         saveScopePolicy(scopeId, { muteGlobalRules: mute, muteGlobalSkills: mute });
@@ -775,9 +817,17 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           scopedRules.length > 0
             ? scopedRules.map((r, i) => `  ${i + 1}. ${r}`).join("\n")
             : "  (none yet for this chat)";
+        const policy = loadScopePolicy(scopeId);
+        const revokedSet = new Set(policy.revokedGlobalRuleIds);
         const globalText =
           globalRules.length > 0
-            ? globalRules.map((r, i) => `  ${i + 1}. ${r}`).join("\n")
+            ? globalRules
+                .map((r, i) => {
+                  const rec = parseGlobalRuleRecord(r);
+                  const revTag = revokedSet.has(rec.id) ? " [REVOKED IN THIS CHAT]" : "";
+                  return `  ${i + 1}. [${rec.id} | ${rec.addedAt}] ${rec.text}${revTag}`;
+                })
+                .join("\n")
             : "  (none yet — use `/learn --global <rule>`)";
         const skillsText =
           skills.length > 0
@@ -967,7 +1017,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const normPct = Math.round((normTok / contextLength) * 100);
       const engineLabel =
         resp.engine === "rust"
-          ? "Pure Rust Tokio daemon (v3.0.0, SHA-256 verified, env-scrubbed)"
+          ? "Pure Rust Tokio daemon (v3.0.1, SHA-256 verified, env-scrubbed)"
           : "TypeScript built-in fallback";
       const sandboxRes = await callRustDaemon<{ backend?: string; osEnforced?: boolean }>({
         op: "sandbox_status",
@@ -993,7 +1043,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         style: { type: "customLabel", label: "silicon-harness" },
       });
       block.appendText(
-        `Silicon Harness v3.0.0 Status (scope: ${scopeId} · ${resolvedScope.source}):\n` +
+        `Silicon Harness v3.0.1 Status (scope: ${scopeId} · ${resolvedScope.source}):\n` +
           `• Model: ${modelId || "unknown"} (context: ${contextLength.toLocaleString()} tok)\n` +
           `• Workspace root: ${workspaceRoot ?? "(none set — /plan path reads fail-closed)"}\n` +
           `• Engine: ${engineLabel}\n` +
