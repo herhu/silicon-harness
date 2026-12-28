@@ -1,4 +1,4 @@
-# Silicon Harness `v4.3.0` (`hernanhumana/silicon-harness`)
+# Silicon Harness `v4.3.1` (`hernanhumana/silicon-harness`)
 
 **Fast, KV-cache-friendly agent harness for LM Studio Desktop & LM Studio Bionic**, powered by a persistent Pure Rust Tokio daemon ([`herhu/harness-compact`](https://github.com/herhu/harness-compact)) and the native macOS **Colo** Dynamic Island HUD.
 

@@ -103,7 +103,7 @@ import {
 } from "./sleep";
 import { matchSlashTypo, predictProactiveTip } from "./suggestions";
 
-const HARNESS_VERSION = "4.3.0";
+const HARNESS_VERSION = "4.3.1";
 
 /**
  * Compacts messages over the warm persistent Rust Tokio daemon (`op: "compact"`, ~0.15 ms),
