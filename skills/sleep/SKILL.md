@@ -1,8 +1,7 @@
 ---
 name: sleep
 display-name: Sleep (Memory Consolidation)
-description: Consolidate pending Bionic chat episodes into durable shared SQLite memories using the loaded model.
-disable-model-invocation: true
+description: Use when user invokes @sleep. Consolidates pending Bionic episodes into durable shared SQLite memories via sh_memory_sleep.
 ---
 
 # Hippocampal Sleep Consolidation (`@sleep`)

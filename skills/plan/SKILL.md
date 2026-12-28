@@ -1,8 +1,7 @@
 ---
 name: plan
 display-name: Plan (Colo Sync)
-description: Read-only planning that recalls shared memory, saves the plan live to Colo's Plans tab, and waits for approval.
-disable-model-invocation: true
+description: Use when user invokes @plan. Read-only planning that recalls shared memory, saves to Colo's Plans tab, and waits for approval.
 ---
 
 # Read-Only Planning Protocol (`@plan`)

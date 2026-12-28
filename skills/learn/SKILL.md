@@ -1,8 +1,7 @@
 ---
 name: learn
 display-name: Learn (Shared Memory)
-description: Save durable rules, decisions, or dead-ends to shared SQLite memory synced between Bionic and LM Studio Desktop.
-disable-model-invocation: true
+description: Use when user invokes @learn. Saves durable rules, decisions, or dead-ends to shared SQLite memory across Bionic & Desktop.
 ---
 
 # Persistent Memory Capture (`@learn`)

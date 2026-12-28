@@ -1,8 +1,7 @@
 ---
 name: explore
 display-name: Explore (Latent Synthesis)
-description: 4-stage cross-domain brainstorming that bans clichés, kills toys, and picks #1 with a falsifiable test (supports fuse 1+2).
-disable-model-invocation: true
+description: Use when user invokes @explore (or fuse 1+2). 4-stage Latent Synthesis brainstorming that bans clichés and picks #1.
 ---
 
 # Latent Synthesis Protocol (`@explore`)
