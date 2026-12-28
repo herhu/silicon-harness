@@ -12,6 +12,7 @@ export interface ProjectEntry {
   addedAtMs: number;
   lastUsedAtMs: number;
   sandboxed: boolean;
+  boundScopeId?: string;
 }
 
 export interface ProjectSkillSummary {
@@ -182,33 +183,67 @@ export function bindProject(
   const resolved = resolveProjectInputPath(pathOrName);
   fs.mkdirSync(resolved, { recursive: true });
   const scaffold = initScaffold ? scaffoldProjectKit(resolved) : undefined;
-  const project = registerProject(resolved);
-  writeFileAtomic(getScopeProjectPath(scopeId), JSON.stringify(project, null, 2));
+  const sid = sanitizeScopeId(scopeId);
+  const project: ProjectEntry = {
+    ...registerProject(resolved),
+    boundScopeId: sid,
+  };
+  writeFileAtomic(getScopeProjectPath(sid), JSON.stringify(project, null, 2));
   writeFileAtomic(getGlobalActiveProjectPath(), JSON.stringify(project, null, 2));
   return { project, scaffold };
 }
 
 export function loadBoundProject(scopeId?: string): ProjectEntry | undefined {
-  const candidates = [getScopeProjectPath(scopeId)];
+  const sid = sanitizeScopeId(scopeId);
+  const scopePath = getScopeProjectPath(sid);
   const globalPath = getGlobalActiveProjectPath();
-  if (candidates[0] !== globalPath) candidates.push(globalPath);
 
-  for (const file of candidates) {
-    try {
-      if (!fs.existsSync(file)) continue;
-      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as ProjectEntry;
+  const normalize = (parsed: ProjectEntry): ProjectEntry => ({
+    name: parsed.name || path.basename(parsed.rootPath),
+    rootPath: path.resolve(parsed.rootPath),
+    addedAtMs: parsed.addedAtMs ?? Date.now(),
+    lastUsedAtMs: parsed.lastUsedAtMs ?? Date.now(),
+    sandboxed: parsed.sandboxed !== false,
+    ...(parsed.boundScopeId ? { boundScopeId: parsed.boundScopeId } : {}),
+  });
+
+  // 1. Check exact per-chat scoped binding first
+  try {
+    if (fs.existsSync(scopePath)) {
+      const parsed = JSON.parse(fs.readFileSync(scopePath, "utf8")) as ProjectEntry;
       if (parsed?.rootPath && fs.existsSync(parsed.rootPath)) {
-        return {
-          name: parsed.name || path.basename(parsed.rootPath),
-          rootPath: path.resolve(parsed.rootPath),
-          addedAtMs: parsed.addedAtMs ?? Date.now(),
-          lastUsedAtMs: parsed.lastUsedAtMs ?? Date.now(),
-          sandboxed: parsed.sandboxed !== false,
-        };
+        return normalize(parsed);
       }
-    } catch {
-      // Ignore corrupt file
     }
+  } catch {
+    // Ignore corrupt file
+  }
+
+  // 2. Global active-project.json is only eligible if:
+  //    - scope is "default", OR
+  //    - it is explicitly bound to this exact scopeId, OR
+  //    - it is a fresh (<= 120s) one-shot "pending" handoff from Colo "+ Add Project" before turn 1
+  if (scopePath === globalPath) return undefined;
+  try {
+    if (!fs.existsSync(globalPath)) return undefined;
+    const parsed = JSON.parse(fs.readFileSync(globalPath, "utf8")) as ProjectEntry;
+    if (!parsed?.rootPath || !fs.existsSync(parsed.rootPath)) return undefined;
+
+    if (parsed.boundScopeId === sid) {
+      return normalize(parsed);
+    }
+
+    const isFreshPending =
+      parsed.boundScopeId === "pending" &&
+      Date.now() - (parsed.lastUsedAtMs ?? 0) <= 120_000;
+    if (isFreshPending) {
+      const claimed: ProjectEntry = { ...normalize(parsed), boundScopeId: sid };
+      writeFileAtomic(scopePath, JSON.stringify(claimed, null, 2));
+      writeFileAtomic(globalPath, JSON.stringify(claimed, null, 2));
+      return claimed;
+    }
+  } catch {
+    // Ignore corrupt file
   }
   return undefined;
 }

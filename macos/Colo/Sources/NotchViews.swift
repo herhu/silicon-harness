@@ -671,6 +671,16 @@ struct NotchIslandView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .help("Open in Terminal")
+
+                                if isActive {
+                                    Button(action: { model.unbindActiveProject() }) {
+                                        Image(systemName: "xmark.circle")
+                                            .font(.system(size: 10.5))
+                                            .foregroundColor(.white.opacity(0.55))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Unbind project from this chat")
+                                }
                             }
                             .padding(.horizontal, 9)
                             .padding(.vertical, 6)

@@ -63,6 +63,7 @@ struct ProjectEntry: Codable, Identifiable, Equatable, Sendable {
     let addedAtMs: Double
     let lastUsedAtMs: Double
     let sandboxed: Bool?
+    let boundScopeId: String?
 }
 
 struct ProjectArtifacts: Equatable, Sendable {
@@ -132,12 +133,15 @@ enum PlansAndProjectsStore {
         let nowMs = Date().timeIntervalSince1970 * 1000.0
         var existing = loadRegisteredProjects(stateDir: stateDir)
         let prev = existing.first(where: { $0.rootPath == resolved })
+        let cleanScope = activeScopeId.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
+        let hasRealScope = !cleanScope.isEmpty && cleanScope != "default" && cleanScope != "local-dev"
         let entry = ProjectEntry(
             name: URL(fileURLWithPath: resolved).lastPathComponent,
             rootPath: resolved,
             addedAtMs: prev?.addedAtMs ?? nowMs,
             lastUsedAtMs: nowMs,
-            sandboxed: true
+            sandboxed: true,
+            boundScopeId: hasRealScope ? cleanScope : "pending"
         )
         existing.removeAll(where: { $0.rootPath == resolved })
         existing.insert(entry, at: 0)
@@ -146,8 +150,7 @@ enum PlansAndProjectsStore {
         writeAtomicJSON(existing, to: stateDir.appendingPathComponent("projects.json"))
         writeAtomicJSON(entry, to: stateDir.appendingPathComponent("active-project.json"))
 
-        let cleanScope = activeScopeId.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
-        if !cleanScope.isEmpty && cleanScope != "default" && cleanScope != "local-dev" {
+        if hasRealScope {
             let scopeURL = stateDir
                 .appendingPathComponent("scopes", isDirectory: true)
                 .appendingPathComponent(cleanScope, isDirectory: true)
@@ -155,6 +158,20 @@ enum PlansAndProjectsStore {
             writeAtomicJSON(entry, to: scopeURL)
         }
         return entry
+    }
+
+    static func clearActiveProjectFromNotch(activeScopeId: String, stateDir: URL) {
+        let fm = FileManager.default
+        let globalURL = stateDir.appendingPathComponent("active-project.json")
+        try? fm.removeItem(at: globalURL)
+        let cleanScope = activeScopeId.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
+        if !cleanScope.isEmpty && cleanScope != "default" && cleanScope != "local-dev" {
+            let scopeURL = stateDir
+                .appendingPathComponent("scopes", isDirectory: true)
+                .appendingPathComponent(cleanScope, isDirectory: true)
+                .appendingPathComponent("project.json")
+            try? fm.removeItem(at: scopeURL)
+        }
     }
 
     static func scaffoldProjectKitFromNotch(rootPath: String) -> [String] {

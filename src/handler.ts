@@ -1286,7 +1286,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
       const projectLine = boundProject
         ? `${boundProject.name} (${boundProject.rootPath}) [SANDBOXED · ${statusHasAgents ? "AGENTS.md ✓" : "no AGENTS.md"} · ${statusSkillCount} skill(s)]`
-        : "none (bind via Silicon Notch or /project <path>)";
+        : "none (bind via Colo or /project <path>)";
       const lmsRing = readLmsSelectedRingStats();
       const displayedPct = toolSchemaTok > 0 ? estTotalPct : sentPct;
       let ringNote = "";
@@ -1302,7 +1302,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       }
       const contextLine =
         (toolSchemaTok > 0
-          ? `${formatTok(sentTok, exactSent !== undefined)} msgs + ~${toolSchemaTok.toLocaleString()} tools (${statusToolCount}) ≈ ${estTotalTok.toLocaleString()} / ${contextLength.toLocaleString()} tok ${renderBar(estTotalTok / contextLength)} ${estTotalPct}%`
+          ? `${formatTok(sentTok, exactSent !== undefined)} msg tok + ~${toolSchemaTok.toLocaleString()} tools (${statusToolCount}) ≈ ${estTotalTok.toLocaleString()} / ${contextLength.toLocaleString()} tok ${renderBar(estTotalTok / contextLength)} ${estTotalPct}%`
           : `${formatTok(sentTok, exactSent !== undefined)} / ${contextLength.toLocaleString()} tok ${renderBar(sentTok / contextLength)} ${sentPct}% (messages only)`) +
         ringNote;
       const block = ctl.createContentBlock({

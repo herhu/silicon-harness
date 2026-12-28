@@ -1482,6 +1482,15 @@ final class HudModel: ObservableObject {
         showToast("Active: \(updated.name)")
     }
 
+    func unbindActiveProject() {
+        PlansAndProjectsStore.clearActiveProjectFromNotch(
+            activeScopeId: snapshot.scopeId,
+            stateDir: stateDirURL
+        )
+        refreshPlansAndProjects()
+        showToast("Unbound project")
+    }
+
     func initKitForActiveProject() {
         guard let root = activeProjectPath else { return }
         let created = PlansAndProjectsStore.scaffoldProjectKitFromNotch(rootPath: root)

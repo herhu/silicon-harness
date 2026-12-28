@@ -741,6 +741,53 @@ describe("/project sandboxed coding workspace, write confinement, project skills
     assert.equal(clearBoundProject(scope), true);
   });
 
+  it("keeps /project bindings strictly scoped per chat (no stale project bleed into new chats)", () => {
+    const projRoot = path.join(TEST_HOME, "scoped-app");
+    fs.mkdirSync(projRoot, { recursive: true });
+    const scopeA = "ws-chat-alpha";
+    const scopeB = "ws-chat-beta";
+    const scopeC = "ws-chat-gamma";
+    const scopeD = "ws-chat-delta";
+
+    bindProject(scopeA, projRoot, false);
+    assert.equal(loadBoundProject(scopeA)?.rootPath, path.resolve(projRoot));
+    assert.equal(loadBoundProject(scopeB), undefined);
+
+    // Simulate legacy active-project.json without boundScopeId -> must NOT bleed into new chats
+    const globalFile = path.join(TEST_HOME, "active-project.json");
+    fs.writeFileSync(
+      globalFile,
+      JSON.stringify({
+        name: "legacy-app",
+        rootPath: projRoot,
+        addedAtMs: Date.now() - 60_000,
+        lastUsedAtMs: Date.now() - 60_000,
+        sandboxed: true,
+      }),
+      "utf8",
+    );
+    assert.equal(loadBoundProject(scopeB), undefined);
+
+    // Simulate fresh Colo "+ Add Project" pending handoff -> claimed ONCE by first new chat only
+    fs.writeFileSync(
+      globalFile,
+      JSON.stringify({
+        name: "pending-app",
+        rootPath: projRoot,
+        addedAtMs: Date.now(),
+        lastUsedAtMs: Date.now(),
+        sandboxed: true,
+        boundScopeId: "pending",
+      }),
+      "utf8",
+    );
+    assert.equal(loadBoundProject(scopeC)?.rootPath, path.resolve(projRoot));
+    assert.equal(loadBoundProject(scopeD), undefined);
+
+    clearBoundProject(scopeA);
+    clearBoundProject(scopeC);
+  });
+
   it("nudges user to bind a project when coding or editing files with no project bound", () => {
     const editedTip = predictProactiveTip({
       userText: "add dark mode",
