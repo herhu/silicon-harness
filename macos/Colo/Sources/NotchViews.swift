@@ -705,6 +705,27 @@ struct NotchIslandView: View {
                         .foregroundColor(.white)
                 }
                 Spacer()
+            } else if model.activeHost == .bionic {
+                quickCmdButton("@sleep", display: "@sleep", icon: "moon.stars", autoSubmit: true)
+                quickCmdButton("@plan ", display: "@plan", icon: "lock.shield", autoSubmit: false)
+                quickCmdButton("@explore ", display: "@explore", icon: "sparkles", autoSubmit: false)
+                quickCmdButton("@learn ", display: "@learn", icon: "brain.head.profile", autoSubmit: false)
+                Button(action: { model.focusActiveHostApp() }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("Open")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    }
+                    .foregroundColor(.white.opacity(0.86))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(Color.white.opacity(0.08))
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                Spacer()
             } else {
                 quickCmdButton("/sleep", display: "/sleep", icon: "moon.stars", autoSubmit: true)
                 quickCmdButton("/plan ", display: "/plan", icon: "lock.shield", autoSubmit: false)
@@ -826,14 +847,16 @@ struct FloatingPetView: View {
                 }
 
             HStack(spacing: 2) {
-                petIconButton("sparkles", help: "Send /explore") {
-                    model.deliverCommand("/explore ", autoSubmit: false)
+                let exploreCmd = model.activeHost == .bionic ? "@explore " : "/explore "
+                let sleepCmd = model.activeHost == .bionic ? "@sleep" : "/sleep"
+                petIconButton("sparkles", help: "Send \(exploreCmd.trimmingCharacters(in: .whitespaces))") {
+                    model.deliverCommand(exploreCmd, autoSubmit: false)
                 }
                 Divider()
                     .frame(height: 12)
                     .overlay(Color.white.opacity(0.15))
-                petIconButton("moon.stars", help: "Send /sleep") {
-                    model.deliverCommand("/sleep", autoSubmit: true)
+                petIconButton("moon.stars", help: "Send \(sleepCmd)") {
+                    model.deliverCommand(sleepCmd, autoSubmit: true)
                 }
                 Divider()
                     .frame(height: 12)

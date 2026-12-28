@@ -193,6 +193,12 @@ final class HudModel: ObservableObject {
     private var lastBionicActionRequestId: String = ""
     private var lastBionicActionReason: String? = nil
     private var lastNotifiedActionRequestId: String = ""
+    private var lastMemoryDbMtimeMs: Double = 0
+    private var lastBionicMemConsolidated: Int = 0
+    private var lastBionicMemPending: Int = 0
+    private var lastBionicSyncMs: Double = 0
+    private var isBionicSyncInFlight: Bool = false
+    private var lastSeenPlanStatus: String = "none"
     private var lastBionicLogPath: String = ""
     private var lastBionicLogMtimeMs: Double = 0
     private var lastBionicLogSize: UInt64 = 0
@@ -310,7 +316,18 @@ final class HudModel: ObservableObject {
                 next.prefillProgress = snapshot.prefillProgress
                 next.statusLine = snapshot.statusLine
             }
+            if lastBionicMemConsolidated > 0 || lastBionicMemPending > 0 {
+                next.memoriesConsolidated = lastBionicMemConsolidated
+                next.memoriesPending = lastBionicMemPending
+            }
+            let planChanged = next.planStatus != lastSeenPlanStatus && next.planStatus != "none"
+            if next.planStatus != lastSeenPlanStatus {
+                lastSeenPlanStatus = next.planStatus
+            }
             snapshot = next
+            if planChanged {
+                refreshPlansAndProjects()
+            }
             syncVerb(force: false)
             updateElapsedLabel()
             return
@@ -859,6 +876,22 @@ final class HudModel: ObservableObject {
         isExpanded = false
     }
 
+    nonisolated private static func resolveRustBinary() -> String? {
+        let envBin = ProcessInfo.processInfo.environment["SILICON_HARNESS_BIN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        var candidates: [String] = []
+        if let envBin, !envBin.isEmpty {
+            candidates.append(envBin)
+        }
+        candidates.append("\(home)/projects/harness-compact/target/release/silicon-harness")
+        candidates.append("\(home)/.silicon-harness/bin/silicon-harness")
+        for c in candidates where FileManager.default.isExecutableFile(atPath: c) {
+            return c
+        }
+        return nil
+    }
+
     func refreshBionicTelemetry(force: Bool = false) {
         guard activeHost == .bionic, !isBionicRefreshInFlight else { return }
         isBionicRefreshInFlight = true
@@ -866,8 +899,12 @@ final class HudModel: ObservableObject {
         let bionicRoot = bionicDirURL
         let logsRoot = bionicServerLogsURL
         let rootDbURL = bionicSessionsDbURL
+        let memoryDbURL = stateDirURL.appendingPathComponent("memory.sqlite")
         let prevDbPath = lastBionicDbPath
         let prevDbMtime = lastBionicDbMtimeMs
+        let prevMemMtime = lastMemoryDbMtimeMs
+        let cachedMemConsolidated = lastBionicMemConsolidated
+        let cachedMemPending = lastBionicMemPending
         let cachedName = lastBionicSessionName
         let cachedTs = lastBionicSessionTsMs
         let cachedCtxTok = lastBionicContextTokens
@@ -892,6 +929,10 @@ final class HudModel: ObservableObject {
             var actionReason = cachedActionReason
             var nextDbPath = prevDbPath
             var nextDbMtime = prevDbMtime
+            var nextMemMtime = prevMemMtime
+            var memConsolidated = cachedMemConsolidated
+            var memPending = cachedMemPending
+            var bionicDbChanged = false
 
             // 1. Scan root + all project ng-sessions.sqlite DBs and pick newest by mtime
             var candidateDbs: [URL] = []
@@ -927,6 +968,7 @@ final class HudModel: ObservableObject {
 
             // Query SQLite ONLY if the newest DB path or mtime changed (0 spawns when idle)
             if let dbURL = bestDb, (force || dbURL.path != prevDbPath || abs(bestMtimeMs - prevDbMtime) > 1.0) {
+                bionicDbChanged = true
                 nextDbPath = dbURL.path
                 nextDbMtime = bestMtimeMs
                 let query = """
@@ -1014,6 +1056,39 @@ final class HudModel: ObservableObject {
                         } else {
                             actionReqId = ""
                             actionReason = nil
+                        }
+                    }
+                }
+            }
+
+            // 1b. Query shared memory.sqlite ONLY when its db/wal mtime changed (0 spawns while idle)
+            if fm.fileExists(atPath: memoryDbURL.path) {
+                let memWal = URL(fileURLWithPath: memoryDbURL.path + "-wal")
+                let mMod = (try? memoryDbURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970) ?? 0
+                let wMod = (try? memWal.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970) ?? 0
+                let memMs = max(mMod, wMod) * 1000.0
+                if force || abs(memMs - prevMemMtime) > 1.0 {
+                    nextMemMtime = memMs
+                    let memQuery = "SELECT (SELECT COUNT(*) FROM memories WHERE tombstoned = 0), (SELECT COUNT(*) FROM episodes WHERE consolidated = 0);"
+                    let mProc = Process()
+                    mProc.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+                    mProc.arguments = ["-readonly", "-separator", "\t", memoryDbURL.path, memQuery]
+                    let mPipe = Pipe()
+                    mProc.standardOutput = mPipe
+                    mProc.standardError = FileHandle.nullDevice
+                    if (try? mProc.run()) != nil {
+                        let mData = mPipe.fileHandleForReading.readDataToEndOfFile()
+                        mProc.waitUntilExit()
+                        if mProc.terminationStatus == 0,
+                           let mLine = String(data: mData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !mLine.isEmpty {
+                            let mParts = mLine.components(separatedBy: "\t")
+                            if mParts.count >= 2,
+                               let active = Int(mParts[0]),
+                               let pend = Int(mParts[1]) {
+                                memConsolidated = active
+                                memPending = pend
+                            }
                         }
                     }
                 }
@@ -1140,6 +1215,9 @@ final class HudModel: ObservableObject {
                 self.lastBionicPromptCount = promptCount
                 self.lastBionicActionRequestId = actionReqId
                 self.lastBionicActionReason = actionReason
+                self.lastMemoryDbMtimeMs = nextMemMtime
+                self.lastBionicMemConsolidated = memConsolidated
+                self.lastBionicMemPending = memPending
                 self.lastBionicLogPath = logPath
                 self.lastBionicLogMtimeMs = logMtimeMs
                 self.lastBionicLogSize = latestSize
@@ -1150,6 +1228,36 @@ final class HudModel: ObservableObject {
                 let hudToolActive = self.snapshot.state == "tool" && hudAgeSec < 20.0
                 var next = self.snapshot
                 var changed = false
+
+                if next.memoriesConsolidated != memConsolidated || next.memoriesPending != memPending {
+                    next.memoriesConsolidated = memConsolidated
+                    next.memoriesPending = memPending
+                    changed = true
+                }
+
+                // Auto-ingest newly completed Bionic turns into shared episodic buffer when idle (0 GPU, >= 60s throttle)
+                let bionicIdle = actionReqId.isEmpty && (parsedState == nil || parsedState == "idle")
+                if (bionicDbChanged || force),
+                   bionicIdle,
+                   !self.isBionicSyncInFlight,
+                   (nowMs - self.lastBionicSyncMs) >= 60_000,
+                   let rustBin = Self.resolveRustBinary() {
+                    self.isBionicSyncInFlight = true
+                    self.lastBionicSyncMs = nowMs
+                    DispatchQueue.global(qos: .utility).async { [weak self] in
+                        let proc = Process()
+                        proc.executableURL = URL(fileURLWithPath: rustBin)
+                        proc.arguments = ["--sync-bionic-sleep"]
+                        proc.standardOutput = FileHandle.nullDevice
+                        proc.standardError = FileHandle.nullDevice
+                        try? proc.run()
+                        proc.waitUntilExit()
+                        Task { @MainActor in
+                            self?.isBionicSyncInFlight = false
+                            self?.lastMemoryDbMtimeMs = 0
+                        }
+                    }
+                }
 
                 if next.workspaceName != sessionName {
                     next.workspaceName = sessionName

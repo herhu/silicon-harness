@@ -35,15 +35,24 @@ if [[ -d "$LEGACY_BIONIC_MCP_DIR" ]]; then
   echo "Removed stale legacy folder: $LEGACY_BIONIC_MCP_DIR"
 fi
 
-# Install universal Agent Skill cleanly (never touch Bionic's .internal/skills folder)
-SKILL_SRC="$REPO_ROOT/skills/silicon-harness-bionic/SKILL.md"
-if [[ -f "$SKILL_SRC" ]]; then
-  mkdir -p "$HOME/.agents/skills/silicon-harness"
-  cp "$SKILL_SRC" "$HOME/.agents/skills/silicon-harness/SKILL.md"
-  mkdir -p "$HOME/.silicon-harness/skills"
-  cp "$SKILL_SRC" "$HOME/.silicon-harness/skills/silicon-harness.md"
-  echo "Installed skill -> $HOME/.agents/skills/silicon-harness/SKILL.md"
-fi
+# Install all 5 universal Agent Skills cleanly (never touch Bionic's .internal/skills folder)
+install_skill() {
+  local src="$1"
+  local name="$2"
+  if [[ -f "$src" ]]; then
+    mkdir -p "$HOME/.agents/skills/$name"
+    cp "$src" "$HOME/.agents/skills/$name/SKILL.md"
+    mkdir -p "$HOME/.silicon-harness/skills"
+    cp "$src" "$HOME/.silicon-harness/skills/$name.md"
+    echo "Installed skill -> $HOME/.agents/skills/$name/SKILL.md"
+  fi
+}
+
+install_skill "$REPO_ROOT/skills/silicon-harness-bionic/SKILL.md" "silicon-harness"
+install_skill "$REPO_ROOT/skills/explore/SKILL.md" "explore"
+install_skill "$REPO_ROOT/skills/plan/SKILL.md" "plan"
+install_skill "$REPO_ROOT/skills/learn/SKILL.md" "learn"
+install_skill "$REPO_ROOT/skills/sleep/SKILL.md" "sleep"
 
 cat <<EOF
 
@@ -57,10 +66,15 @@ Connect Silicon Harness to LM Studio Bionic (zero duplicate tools):
        Install a local MCP server named "silicon-harness" using command $BIN with arg --mcp --arg --memory-only
 
   2. Optional: Open Bionic -> Settings -> Skills -> enable ~/.agents/skills
-     (Then trigger anytime with @silicon-harness in Bionic's composer.)
+     Installed 5 companion skills:
+       @silicon-harness  — shared cross-app memory guidance
+       @explore          — 4-stage Latent Synthesis (+ fuse 1+2)
+       @plan             — read-only plan saved live to Colo's Plans tab
+       @learn            — save durable rules/dead-ends across Desktop & Bionic
+       @sleep            — consolidate pending Bionic episodes (0 extra VRAM)
 
-Note: --memory-only exposes only the 3 shared SQLite FTS5 memory tools
-      (sh_memory_recall, sh_memory_record, sh_memory_list) so Bionic uses its
-      own built-in file/shell tools with zero overlap or duplicate launches.
+Note: --memory-only exposes only 5 zero-overlap companion tools
+      (sh_memory_recall, sh_memory_record, sh_memory_list, sh_memory_sleep, sh_plan_save)
+      so Bionic uses its own built-in file/shell tools with zero overlap or duplicate launches.
       Omit --memory-only only for bare MCP clients that lack workspace tools.
 EOF

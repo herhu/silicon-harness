@@ -35,7 +35,7 @@ Head-to-head comparison of an **unharnessed local loop** vs **Silicon Harness** 
 | Metric | Measured Result | Notes |
 | :--- | :--- | :--- |
 | **Cold boot & discovery** | **`13.35 ms`** `initialize` · **`0.19 ms`** `tools/list` | Measured over stdio JSON-RPC 2.0 |
-| **Schema overhead (`--memory-only`)** | **`3` tools · `392` est. tokens** | `sh_memory_recall`, `sh_memory_record`, `sh_memory_list` — zero overlap with Bionic's built-in tools |
+| **Schema overhead (`--memory-only`)** | **`5` zero-overlap tools** | `sh_memory_recall`, `sh_memory_record`, `sh_memory_list`, `sh_memory_sleep`, `sh_plan_save` — zero overlap with Bionic's built-in file/shell tools |
 | **Shared SQLite FTS5 recall (25 calls)** | **`0.83 ms` p50 · `0.96 ms` p95 · `6/6` (100%)** | Shared `~/.silicon-harness/memory.sqlite` (WAL + `busy_timeout = 3000 ms`) |
 | **Dual-app HUD isolation** | **`live-hud-bionic.json` only** | `live-hud.json` untouched — zero contention when LM Studio & Bionic are both open |
 
@@ -91,7 +91,7 @@ A lightweight native SwiftUI accessory app (`0` external dependencies) that live
   - Reads Bionic's SQLite `elicitationRequest` / `elicitationResponse` stream to detect permission prompts, shell approvals, and agent questions immediately.
   - Animates a magenta-violet **`!`** alert with rotating CTA verbs (`Action!`, `Approve?`, `Your turn!`), plays a one-shot audio cue when Bionic isn't frontmost, and shows a clickable **`Open Bionic ↗`** banner (plus collapsed notch / detached pet tap) to jump straight back to Bionic.
 - **3-tab Dynamic Island hub (hover to expand):**
-  - **`HUD`:** Live metrics + 1-click quick commands (`/sleep`, `/plan`, `/explore`, `/compact`, `/rescue`) with optional Accessibility **Auto-Send** (`⌘V` + `Return` targeting whichever host is active).
+  - **`HUD`:** Live metrics + host-adaptive quick actions — Desktop (`/sleep`, `/plan`, `/explore`, `/compact`, `/rescue`) or Bionic (`@sleep`, `@plan`, `@explore`, `@learn`, `Open ↗`) — with optional Accessibility **Auto-Send** (`⌘V` + `Return` targeting whichever host is active).
   - **`Plans`:** Scrollable list of saved plans (Latest / All, newest/oldest sort) that open natively in your default Markdown app.
   - **`Project`:** `+ Add Project` folder picker, auto-sorted recent list, sandbox badge, `AGENTS.md` / skills indicator, and 1-click open in Finder/Terminal.
 
@@ -110,12 +110,13 @@ A lightweight native SwiftUI accessory app (`0` external dependencies) that live
 | **`Colo` Dynamic Island HUD & Pet** | Full telemetry | Live `BIONIC` mode + manual `LMS ↔ BIONIC` switch |
 | **`AGENTS.md` + `.agents/skills/`** | Shared | Shared (`@silicon-harness`) |
 
-1. **Shared Rust MCP Memory Server (`silicon-harness --mcp --memory-only`):**
-   - Exposes **only the 3 zero-overlap Hippocampal memory tools** (`sh_memory_recall`, `sh_memory_record`, `sh_memory_list`) over stdio JSON-RPC 2.0 (~300 tok schema, `p50 0.83 ms` recall). Decisions and dead-ends saved in LM Studio appear in Bionic and vice versa via `~/.silicon-harness/memory.sqlite` (SQLite WAL, `busy_timeout = 3000 ms`).
-   - *(Omit `--memory-only` only for bare MCP clients that don't have built-in shell/file tools — full `--mcp` exposes all 8 tools including `sh_exec`, `sh_job`, `sh_read`, `sh_grep`, and `sh_edit`.)*
+1. **Shared Rust MCP Companion (`silicon-harness --mcp --memory-only`):**
+   - Exposes **5 zero-overlap companion tools** (`sh_memory_recall`, `sh_memory_record`, `sh_memory_list`, `sh_memory_sleep`, `sh_plan_save`) over stdio JSON-RPC 2.0 (`p50 0.83 ms` recall). Decisions and dead-ends saved in LM Studio appear in Bionic and vice versa via `~/.silicon-harness/memory.sqlite` (SQLite WAL, `busy_timeout = 3000 ms`), and plans saved with `@plan` appear live in **Colo's `Plans` tab**.
+   - **Auto Episode Sync (`--sync-bionic-sleep`):** Colo periodically runs the pure-Rust read-only SQLite ingester when Bionic is idle (`>= 60s` throttle, 0 GPU VRAM) to record completed Bionic turns into the shared `episodes` buffer and light up live **`X mem · Y pend`** counts.
+   - *(Omit `--memory-only` only for bare MCP clients that don't have built-in shell/file tools — full `--mcp` exposes all 10 tools including `sh_exec`, `sh_job`, `sh_read`, `sh_grep`, and `sh_edit`.)*
    - Emits live tool telemetry strictly to `~/.silicon-harness/live-hud-bionic.json` so `Colo` animates during Bionic tool calls without touching LM Studio's `live-hud.json`.
-2. **Universal Agent Skills (`.agents/skills/`):**
-   Silicon Harness discovers standard `<project>/.agents/skills/<slug>/SKILL.md` (and `<slug>.md`) alongside `.silicon/skills/*.md`, so skills are shared seamlessly across **LM Studio, Bionic, Claude Code, and Codex**. Invoke explicitly in Bionic's composer with **`@silicon-harness`**.
+2. **Universal Agent Skills (`~/.agents/skills/`):**
+   Installs 5 Bionic-ready Agent Skills (**`@silicon-harness`**, **`@explore`** incl. `fuse 1+2`, **`@plan`** synced live to Colo, **`@learn`**, and **`@sleep`**) alongside `.silicon/skills/*.md`.
 3. **Dual-Host `Colo` Monitoring (Zero Contention):**
    LM Studio writes to `~/.silicon-harness/live-hud.json` and Bionic's `--mcp` server writes to `~/.silicon-harness/live-hud-bionic.json` — so even with both apps open, they never overwrite each other or trigger resync jitter. Click the **`LMS ↔ BIONIC`** pill in the Colo header (or menu bar → **Switch Host**) to switch manually with zero-spawn `mtime`-gated idle polling. In Bionic mode, Colo also detects unanswered `elicitationRequest` rows (`<= 1s`) to fire a live **`Needs Action`** alert and 1-click **`Open Bionic ↗`** CTA.
 

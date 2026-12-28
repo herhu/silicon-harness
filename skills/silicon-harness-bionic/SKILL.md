@@ -15,3 +15,6 @@ Use the `silicon-harness` MCP memory tools to keep decisions, constraints, and d
    Whenever you uncover a non-obvious constraint, working fix, or failed dead-end, call:
    `sh_memory_record(kind="fact"|"decision"|"dead_end", content="<concise takeaway>", workspace_root="<project path>", file_path="<optional related file>")`.
    Passing `file_path` enables automatic `mtime` invalidation if that file changes later.
+
+4. **Companion Bionic Skills:**
+   Use **`@explore`** (4-stage Latent Synthesis + `fuse 1+2`), **`@plan`** (read-only planning saved live to Colo's `Plans` tab via `sh_plan_save`), **`@learn`** (permanent rule capture), and **`@sleep`** (Hippocampal consolidation via `sh_memory_sleep`).
