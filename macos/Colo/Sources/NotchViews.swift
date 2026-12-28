@@ -171,21 +171,38 @@ struct NotchIslandView: View {
 
             Spacer(minLength: 8)
 
-            // Auto-Send toggle (bolt icon)
+            // Auto-Send toggle (bolt icon with live Accessibility warning)
             Button(action: { model.toggleAutoSend() }) {
-                Image(systemName: model.autoSendEnabled ? "bolt.fill" : "bolt")
+                let needsAccess = model.autoSendEnabled && !model.hasAccessibilityPermission
+                Image(
+                    systemName: needsAccess
+                        ? "bolt.trianglebadge.exclamationmark.fill"
+                        : (model.autoSendEnabled ? "bolt.fill" : "bolt")
+                )
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundColor(
-                        model.autoSendEnabled
-                            ? Color(red: 0.98, green: 0.78, blue: 0.22)
-                            : .white.opacity(0.45)
+                        needsAccess
+                            ? Color(red: 1.0, green: 0.56, blue: 0.16)
+                            : model.autoSendEnabled
+                                ? Color(red: 0.98, green: 0.78, blue: 0.22)
+                                : .white.opacity(0.45)
                     )
                     .frame(width: 24, height: 22)
-                    .background(Color.white.opacity(model.autoSendEnabled ? 0.14 : 0.06))
+                    .background(
+                        needsAccess
+                            ? Color(red: 1.0, green: 0.56, blue: 0.16).opacity(0.20)
+                            : Color.white.opacity(model.autoSendEnabled ? 0.14 : 0.06)
+                    )
                     .clipShape(Circle())
             }
             .buttonStyle(.plain)
-            .help(model.autoSendEnabled ? "Auto-Send to LM Studio: ON" : "Auto-Send to LM Studio: OFF (copy mode)")
+            .help(
+                model.autoSendEnabled && !model.hasAccessibilityPermission
+                    ? "Auto-Send needs Accessibility — click to enable Colo in System Settings"
+                    : model.autoSendEnabled
+                        ? "Auto-Send: ON"
+                        : "Auto-Send: OFF (copy mode)"
+            )
 
             // Detach / Dock Pixel Silicon Pet
             Button(action: {

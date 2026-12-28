@@ -80,6 +80,25 @@ if [[ -f "$ROOT/generate_icon.swift" ]] && command -v iconutil >/dev/null 2>&1 &
   iconutil -c icns "$ICONSET" -o "$RES_DIR/AppIcon.icns"
 fi
 
+# Bundle all 5 Bionic companion skills inside Colo.app/Contents/Resources/skills/
+# so Colo-macOS.zip, /colo install, and install.sh all install them on clean Macs.
+SKILLS_ROOT="$ROOT/../../skills"
+bundle_skill() {
+  local src="$1"
+  local name="$2"
+  if [[ -f "$src" ]]; then
+    mkdir -p "$RES_DIR/skills/$name"
+    cp "$src" "$RES_DIR/skills/$name/SKILL.md"
+  fi
+}
+if [[ -d "$SKILLS_ROOT" ]]; then
+  bundle_skill "$SKILLS_ROOT/silicon-harness-bionic/SKILL.md" "silicon-harness"
+  bundle_skill "$SKILLS_ROOT/explore/SKILL.md" "explore"
+  bundle_skill "$SKILLS_ROOT/plan/SKILL.md" "plan"
+  bundle_skill "$SKILLS_ROOT/learn/SKILL.md" "learn"
+  bundle_skill "$SKILLS_ROOT/sleep/SKILL.md" "sleep"
+fi
+
 cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -111,5 +130,26 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP_DIR"
-echo "Built $APP_DIR (v${VERSION}$([[ "$UNIVERSAL" -eq 1 ]] && echo ", universal" || echo ", $(uname -m)"))"
+pick_codesign_identity() {
+  if [[ -n "${COLO_CODESIGN_ID:-}" ]]; then
+    echo "$COLO_CODESIGN_ID"
+    return 0
+  fi
+  if [[ -z "${CI:-}" ]] && command -v security >/dev/null 2>&1; then
+    local id_line hash
+    id_line="$(security find-identity -v -p codesigning 2>/dev/null | grep -E 'Developer ID Application|Apple Development' | head -n 1 || true)"
+    hash="$(echo "$id_line" | awk '{print $2}')"
+    if [[ -n "$hash" && ${#hash} -eq 40 ]]; then
+      echo "$hash"
+      return 0
+    fi
+  fi
+  echo "-"
+}
+
+SIGN_ID="$(pick_codesign_identity)"
+if ! codesign --force --deep --sign "$SIGN_ID" "$APP_DIR" 2>/dev/null; then
+  SIGN_ID="-"
+  codesign --force --deep --sign - "$APP_DIR"
+fi
+echo "Built $APP_DIR (v${VERSION}$([[ "$UNIVERSAL" -eq 1 ]] && echo ", universal" || echo ", $(uname -m)"), sign=$([[ "$SIGN_ID" == "-" ]] && echo "ad-hoc" || echo "${SIGN_ID:0:8}"))"

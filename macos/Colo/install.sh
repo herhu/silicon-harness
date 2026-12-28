@@ -71,13 +71,46 @@ for old in "${OLD_BUNDLES[@]}"; do
   fi
 done
 
+pick_codesign_identity() {
+  if [[ -n "${COLO_CODESIGN_ID:-}" ]]; then
+    echo "$COLO_CODESIGN_ID"
+    return 0
+  fi
+  if [[ -z "${CI:-}" ]] && command -v security >/dev/null 2>&1; then
+    local id_line hash
+    id_line="$(security find-identity -v -p codesigning 2>/dev/null | grep -E 'Developer ID Application|Apple Development' | head -n 1 || true)"
+    hash="$(echo "$id_line" | awk '{print $2}')"
+    if [[ -n "$hash" && ${#hash} -eq 40 ]]; then
+      echo "$hash"
+      return 0
+    fi
+  fi
+  echo "-"
+}
+
 rm -rf "$DEST_APP"
 cp -R "$STAGED_APP" "$DEST_APP"
-codesign --force --deep --sign - "$DEST_APP"
+SIGN_ID="$(pick_codesign_identity)"
+if ! codesign --force --deep --sign "$SIGN_ID" "$DEST_APP" 2>/dev/null; then
+  SIGN_ID="-"
+  codesign --force --deep --sign - "$DEST_APP"
+fi
 touch "$DEST_APP"
 "$LSREG" -f "$DEST_APP" 2>/dev/null || true
 
-echo "Installed Colo.app -> $DEST_APP"
+# Install bundled Bionic global skills into ~/.lmstudio/skills/<name>/SKILL.md
+if [[ -d "$DEST_APP/Contents/Resources/skills" ]]; then
+  for skill_dir in "$DEST_APP/Contents/Resources/skills"/*; do
+    if [[ -f "$skill_dir/SKILL.md" ]]; then
+      skill_name="$(basename "$skill_dir")"
+      mkdir -p "$HOME/.lmstudio/skills/$skill_name"
+      cp "$skill_dir/SKILL.md" "$HOME/.lmstudio/skills/$skill_name/SKILL.md"
+    fi
+  done
+  echo "Installed bundled Bionic skills -> $HOME/.lmstudio/skills/"
+fi
+
+echo "Installed Colo.app -> $DEST_APP (sign=$([[ "$SIGN_ID" == "-" ]] && echo "ad-hoc" || echo "${SIGN_ID:0:8}"))"
 
 if [[ "$LAUNCH" -eq 1 ]]; then
   open -g -a "$DEST_APP" --args --follow-lms

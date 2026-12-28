@@ -152,6 +152,8 @@ final class HudModel: ObservableObject {
         }
         return d.bool(forKey: "siliconNotch.autoSendEnabled")
     }()
+    @Published var hasAccessibilityPermission: Bool = AXIsProcessTrusted()
+    private var promptedAccessibilityThisSession: Bool = false
     @Published var currentVerb: String = ""
     private var lastVerbState: String = "idle"
     private var lastVerbRotateMs: Double = 0
@@ -747,6 +749,10 @@ final class HudModel: ObservableObject {
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                let trusted = AXIsProcessTrusted()
+                if self.hasAccessibilityPermission != trusted {
+                    self.hasAccessibilityPermission = trusted
+                }
                 self.refreshHostAvailability()
                 if self.activeHost == .bionic {
                     self.refreshBionicTelemetry(force: false)
@@ -1072,7 +1078,7 @@ final class HudModel: ObservableObject {
                     let memQuery = "SELECT (SELECT COUNT(*) FROM memories WHERE tombstoned = 0), (SELECT COUNT(*) FROM episodes WHERE consolidated = 0);"
                     let mProc = Process()
                     mProc.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
-                    mProc.arguments = ["-readonly", "-separator", "\t", memoryDbURL.path, memQuery]
+                    mProc.arguments = ["-cmd", ".timeout 1000", "-separator", "\t", memoryDbURL.path, memQuery]
                     let mPipe = Pipe()
                     mProc.standardOutput = mPipe
                     mProc.standardError = FileHandle.nullDevice
@@ -1483,15 +1489,31 @@ final class HudModel: ObservableObject {
         showToast(created.isEmpty ? "Kit already ready" : "Created \(created.joined(separator: ", "))")
     }
 
+    func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     func toggleAutoSend() {
+        let trusted = AXIsProcessTrusted()
+        hasAccessibilityPermission = trusted
+        if autoSendEnabled && !trusted {
+            let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
+            openAccessibilitySettings()
+            showToast("Enable Colo in Accessibility")
+            return
+        }
         let next = !autoSendEnabled
         autoSendEnabled = next
         UserDefaults.standard.set(next, forKey: "colo.autoSendEnabled")
-        if next && !AXIsProcessTrusted() {
+        if next && !trusted {
             let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
             let opts = [promptKey: true] as CFDictionary
             AXIsProcessTrustedWithOptions(opts)
-            showToast("Grant Accessibility to Auto-Send")
+            openAccessibilitySettings()
+            showToast("Enable Colo in Accessibility")
         } else {
             showToast(next ? "Auto-Send ON" : "Auto-Send OFF (copy mode)")
         }
@@ -1502,8 +1524,20 @@ final class HudModel: ObservableObject {
         pb.clearContents()
         pb.setString(command, forType: .string)
 
-        guard autoSendEnabled, AXIsProcessTrusted() else {
-            showToast("Copied \(command)")
+        let label = command.trimmingCharacters(in: .whitespaces)
+        let trusted = AXIsProcessTrusted()
+        hasAccessibilityPermission = trusted
+        guard autoSendEnabled else {
+            showToast("Copied \(label)")
+            return
+        }
+        guard trusted else {
+            if !promptedAccessibilityThisSession {
+                promptedAccessibilityThisSession = true
+                let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+                AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
+            }
+            showToast("Copied \(label) · Grant Colo Accessibility")
             return
         }
 
@@ -1538,7 +1572,6 @@ final class HudModel: ObservableObject {
                 }
             }
         }
-        let label = command.trimmingCharacters(in: .whitespaces)
         if isBionicSkill {
             showToast(autoSubmit ? "Triggered \(label) → \(targetName)" : "Selected \(label) → \(targetName)")
         } else {

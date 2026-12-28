@@ -43,6 +43,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         NSApp.setActivationPolicy(.accessory)
+        if FileManager.default.fileExists(atPath: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".lmstudio/apps/bionic").path) {
+            _ = installBundledBionicSkills(overwrite: false)
+        }
         setupMenuBarItem()
         setupNotchPanel()
         setupFloatingPetPanel()
@@ -123,6 +126,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         autoSendMenuItem = NSMenuItem(title: "Auto-Send to LM Studio", action: #selector(toggleAutoSendMenu), keyEquivalent: "")
         autoSendMenuItem.state = model.autoSendEnabled ? .on : .off
         menu.addItem(autoSendMenuItem)
+        menu.addItem(withTitle: "Open Accessibility Settings...", action: #selector(openAccessibilitySettingsMenu), keyEquivalent: "")
+        menu.addItem(withTitle: "Install / Refresh Bionic Skills", action: #selector(refreshBionicSkillsMenu), keyEquivalent: "")
         menu.addItem(withTitle: "Reset Position", action: #selector(resetPositions), keyEquivalent: "")
         menu.addItem(withTitle: "Switch Host (LM Studio / Bionic)", action: #selector(toggleHostMenu), keyEquivalent: "")
         followLmStudioMenuItem = NSMenuItem(
@@ -297,6 +302,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleAutoSendMenu() {
         model.toggleAutoSend()
+    }
+
+    @objc private func openAccessibilitySettingsMenu() {
+        model.openAccessibilitySettings()
+    }
+
+    @objc private func refreshBionicSkillsMenu() {
+        let count = installBundledBionicSkills(overwrite: true)
+        model.showToast(count > 0 ? "Installed \(count) Bionic skills" : "No bundled skills found")
+    }
+
+    private func installBundledBionicSkills(overwrite: Bool) -> Int {
+        guard let skillsDir = Bundle.main.resourceURL?.appendingPathComponent("skills", isDirectory: true) else {
+            return 0
+        }
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: skillsDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        let destRoot = fm.homeDirectoryForCurrentUser.appendingPathComponent(".lmstudio/skills", isDirectory: true)
+        var installed = 0
+        for item in items {
+            let srcFile = item.appendingPathComponent("SKILL.md")
+            guard fm.fileExists(atPath: srcFile.path) else { continue }
+            let destDir = destRoot.appendingPathComponent(item.lastPathComponent, isDirectory: true)
+            let destFile = destDir.appendingPathComponent("SKILL.md")
+            if !overwrite && fm.fileExists(atPath: destFile.path) {
+                continue
+            }
+            do {
+                try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+                if fm.fileExists(atPath: destFile.path) {
+                    try fm.removeItem(at: destFile)
+                }
+                try fm.copyItem(at: srcFile, to: destFile)
+                installed += 1
+            } catch {
+                // Non-fatal: continue installing remaining skills
+            }
+        }
+        return installed
     }
 
     @objc private func resetPositions() {
