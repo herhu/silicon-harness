@@ -1,6 +1,8 @@
 ---
 name: sleep
-description: Run Hippocampal Sleep Consolidation inside Bionic using the already-loaded model (0 extra VRAM). Distills pending episodes into durable shared SQLite FTS5 memories.
+display-name: Sleep (Memory Consolidation)
+description: Consolidate pending Bionic chat episodes into durable shared SQLite memories using the loaded model.
+disable-model-invocation: true
 ---
 
 # Hippocampal Sleep Consolidation (`@sleep`)

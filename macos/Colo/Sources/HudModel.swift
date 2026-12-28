@@ -1519,15 +1519,31 @@ final class HudModel: ObservableObject {
         }
 
         app.activate(options: [])
+        let isBionicSkill = (activeHost == .bionic && command.hasPrefix("@"))
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
             Self.postKey(virtualKey: 9, flags: .maskCommand) // Cmd+V
-            if autoSubmit {
+            if isBionicSkill {
+                // Wait for Bionic's @ autocomplete popup to filter, then press Return to select the skill chip
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                    Self.postKey(virtualKey: 36, flags: []) // Return (select chip)
+                    if autoSubmit {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            Self.postKey(virtualKey: 36, flags: []) // Return (submit)
+                        }
+                    }
+                }
+            } else if autoSubmit {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                     Self.postKey(virtualKey: 36, flags: []) // Return
                 }
             }
         }
-        showToast(autoSubmit ? "Sent \(command) → \(targetName)" : "Pasted \(command) → \(targetName)")
+        let label = command.trimmingCharacters(in: .whitespaces)
+        if isBionicSkill {
+            showToast(autoSubmit ? "Triggered \(label) → \(targetName)" : "Selected \(label) → \(targetName)")
+        } else {
+            showToast(autoSubmit ? "Sent \(label) → \(targetName)" : "Pasted \(label) → \(targetName)")
+        }
     }
 
     private static func postKey(virtualKey: CGKeyCode, flags: CGEventFlags) {

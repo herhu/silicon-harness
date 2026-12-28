@@ -115,8 +115,8 @@ A lightweight native SwiftUI accessory app (`0` external dependencies) that live
    - **Auto Episode Sync (`--sync-bionic-sleep`):** Colo periodically runs the pure-Rust read-only SQLite ingester when Bionic is idle (`>= 60s` throttle, 0 GPU VRAM) to record completed Bionic turns into the shared `episodes` buffer and light up live **`X mem · Y pend`** counts.
    - *(Omit `--memory-only` only for bare MCP clients that don't have built-in shell/file tools — full `--mcp` exposes all 10 tools including `sh_exec`, `sh_job`, `sh_read`, `sh_grep`, and `sh_edit`.)*
    - Emits live tool telemetry strictly to `~/.silicon-harness/live-hud-bionic.json` so `Colo` animates during Bionic tool calls without touching LM Studio's `live-hud.json`.
-2. **Universal Agent Skills (`~/.agents/skills/`):**
-   Installs 5 Bionic-ready Agent Skills (**`@silicon-harness`**, **`@explore`** incl. `fuse 1+2`, **`@plan`** synced live to Colo, **`@learn`**, and **`@sleep`**) alongside `.silicon/skills/*.md`.
+2. **Global Bionic Agent Skills (`~/.lmstudio/skills/`):**
+   Installs 5 Bionic-native global skills (**`@silicon-harness`**, **`@explore`** incl. `fuse 1+2`, **`@plan`** synced live to Colo, **`@learn`**, and **`@sleep`**) into `~/.lmstudio/skills/<name>/SKILL.md` (available across every Bionic project with zero extra Settings toggles — type `@` in Bionic to trigger), plus mirrors into `~/.agents/skills/` for cross-harness compatibility.
 3. **Dual-Host `Colo` Monitoring (Zero Contention):**
    LM Studio writes to `~/.silicon-harness/live-hud.json` and Bionic's `--mcp` server writes to `~/.silicon-harness/live-hud-bionic.json` — so even with both apps open, they never overwrite each other or trigger resync jitter. Click the **`LMS ↔ BIONIC`** pill in the Colo header (or menu bar → **Switch Host**) to switch manually with zero-spawn `mtime`-gated idle polling. In Bionic mode, Colo also detects unanswered `elicitationRequest` rows (`<= 1s`) to fire a live **`Needs Action`** alert and 1-click **`Open Bionic ↗`** CTA.
 

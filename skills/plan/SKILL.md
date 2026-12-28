@@ -1,6 +1,8 @@
 ---
 name: plan
-description: Read-only architecture & implementation planning in Bionic. Recalls shared memory first, drafts a concrete plan, saves it live to Colo's Plans tab via sh_plan_save, and waits for explicit approval before editing.
+display-name: Plan (Colo Sync)
+description: Read-only planning that recalls shared memory, saves the plan live to Colo's Plans tab, and waits for approval.
+disable-model-invocation: true
 ---
 
 # Read-Only Planning Protocol (`@plan`)

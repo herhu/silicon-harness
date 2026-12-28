@@ -707,9 +707,9 @@ struct NotchIslandView: View {
                 Spacer()
             } else if model.activeHost == .bionic {
                 quickCmdButton("@sleep", display: "@sleep", icon: "moon.stars", autoSubmit: true)
-                quickCmdButton("@plan ", display: "@plan", icon: "lock.shield", autoSubmit: false)
-                quickCmdButton("@explore ", display: "@explore", icon: "sparkles", autoSubmit: false)
-                quickCmdButton("@learn ", display: "@learn", icon: "brain.head.profile", autoSubmit: false)
+                quickCmdButton("@plan", display: "@plan", icon: "lock.shield", autoSubmit: false)
+                quickCmdButton("@explore", display: "@explore", icon: "sparkles", autoSubmit: false)
+                quickCmdButton("@learn", display: "@learn", icon: "brain.head.profile", autoSubmit: false)
                 Button(action: { model.focusActiveHostApp() }) {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.up.right.square")
@@ -847,7 +847,7 @@ struct FloatingPetView: View {
                 }
 
             HStack(spacing: 2) {
-                let exploreCmd = model.activeHost == .bionic ? "@explore " : "/explore "
+                let exploreCmd = model.activeHost == .bionic ? "@explore" : "/explore "
                 let sleepCmd = model.activeHost == .bionic ? "@sleep" : "/sleep"
                 petIconButton("sparkles", help: "Send \(exploreCmd.trimmingCharacters(in: .whitespaces))") {
                     model.deliverCommand(exploreCmd, autoSubmit: false)

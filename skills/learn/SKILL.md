@@ -1,6 +1,8 @@
 ---
 name: learn
-description: Save a durable rule, architecture decision, constraint, or failed dead-end permanently into shared Silicon Harness SQLite memory (visible in both Bionic and LM Studio Desktop).
+display-name: Learn (Shared Memory)
+description: Save durable rules, decisions, or dead-ends to shared SQLite memory synced between Bionic and LM Studio Desktop.
+disable-model-invocation: true
 ---
 
 # Persistent Memory Capture (`@learn`)

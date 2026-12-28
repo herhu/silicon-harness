@@ -35,16 +35,19 @@ if [[ -d "$LEGACY_BIONIC_MCP_DIR" ]]; then
   echo "Removed stale legacy folder: $LEGACY_BIONIC_MCP_DIR"
 fi
 
-# Install all 5 universal Agent Skills cleanly (never touch Bionic's .internal/skills folder)
+# Install all 5 skills into Bionic's native global skills dir (~/.lmstudio/skills/<name>/SKILL.md)
+# plus ~/.agents/skills and ~/.silicon-harness/skills for cross-harness compatibility.
 install_skill() {
   local src="$1"
   local name="$2"
   if [[ -f "$src" ]]; then
+    mkdir -p "$HOME/.lmstudio/skills/$name"
+    cp "$src" "$HOME/.lmstudio/skills/$name/SKILL.md"
     mkdir -p "$HOME/.agents/skills/$name"
     cp "$src" "$HOME/.agents/skills/$name/SKILL.md"
     mkdir -p "$HOME/.silicon-harness/skills"
     cp "$src" "$HOME/.silicon-harness/skills/$name.md"
-    echo "Installed skill -> $HOME/.agents/skills/$name/SKILL.md"
+    echo "Installed global skill -> $HOME/.lmstudio/skills/$name/SKILL.md"
   fi
 }
 
@@ -65,8 +68,8 @@ Connect Silicon Harness to LM Studio Bionic (zero duplicate tools):
      (Or paste this into any Bionic chat to add it via mcp-management:)
        Install a local MCP server named "silicon-harness" using command $BIN with arg --mcp --arg --memory-only
 
-  2. Optional: Open Bionic -> Settings -> Skills -> enable ~/.agents/skills
-     Installed 5 companion skills:
+  2. All 5 companion skills are installed globally in ~/.lmstudio/skills/
+     (active across every Bionic project with zero extra Settings toggles — type @ to trigger):
        @silicon-harness  — shared cross-app memory guidance
        @explore          — 4-stage Latent Synthesis (+ fuse 1+2)
        @plan             — read-only plan saved live to Colo's Plans tab

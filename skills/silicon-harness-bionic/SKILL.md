@@ -1,6 +1,7 @@
 ---
 name: silicon-harness
-description: Shared cross-session Hippocampal SQLite memory (sh_memory_recall / sh_memory_record / sh_memory_list) shared between LM Studio Bionic and LM Studio Desktop.
+display-name: Silicon Harness Memory
+description: Recall and save shared cross-session decisions, constraints, and dead-ends between Bionic and LM Studio Desktop.
 ---
 
 Use the `silicon-harness` MCP memory tools to keep decisions, constraints, and dead-ends synced between **LM Studio Bionic** and **LM Studio Desktop** (~0.8 ms SQLite WAL + FTS5):
