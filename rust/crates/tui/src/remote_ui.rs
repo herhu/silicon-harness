@@ -45,15 +45,50 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     background: var(--bar); border-bottom: 1px solid var(--border);
     flex-shrink: 0;
   }
-  .hdr-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-  .hdr-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
-  #pet { width: 30px; height: 30px; image-rendering: pixelated; flex-shrink: 0; }
-  .title-wrap { min-width: 0; }
-  .title-line { display: flex; align-items: center; gap: 6px; font-size: 15px; font-weight: 600; }
+  .colo-island {
+    --island-accent: #73D1FF;
+    --island-glow: rgba(115, 209, 255, 0.14);
+    display: flex; align-items: center; gap: 8px;
+    padding: 6px 12px 6px 9px;
+    border-radius: 999px;
+    background: #050608;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 2px 14px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    transition: border-color 0.3s ease, box-shadow 0.3s ease;
+    overflow: hidden;
+  }
+  .colo-island.active {
+    border-color: color-mix(in srgb, var(--island-accent) 42%, rgba(255, 255, 255, 0.1));
+    box-shadow: 0 2px 16px rgba(0, 0, 0, 0.6), 0 0 18px var(--island-glow), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+  #pet { width: 28px; height: 28px; image-rendering: pixelated; flex-shrink: 0; }
+  .magic-stream {
+    flex: 1; height: 26px; min-width: 48px; display: block;
+    pointer-events: none;
+  }
+  .island-readout {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; font-weight: 650; font-variant-numeric: tabular-nums;
+    color: #E2E8F0; white-space: nowrap; flex-shrink: 0;
+    letter-spacing: -0.01em;
+    transition: color 0.25s ease, text-shadow 0.25s ease;
+  }
+  .colo-island.active .island-readout {
+    color: var(--island-accent);
+    text-shadow: 0 0 10px var(--island-glow);
+  }
   .dot { width: 7px; height: 7px; border-radius: 99px; background: var(--emerald); flex-shrink: 0; }
   .dot.pulse { animation: pulse 1.6s ease-in-out infinite; }
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
-  .verb { font-size: 12px; color: var(--sky); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sub-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    margin-top: 7px;
+  }
+  .session-title {
+    font-size: 13px; font-weight: 600; color: #CBD5E1;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+  }
+  .verb { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 170px; }
   .badge {
     font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 99px;
     border: 1px solid rgba(46,232,182,0.35); background: rgba(46,232,182,0.14); color: var(--emerald);
@@ -62,7 +97,8 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   .badge.direct { border-color: rgba(56,189,248,0.35); background: rgba(56,189,248,0.14); color: var(--sky); }
   .ctx-row {
     display: flex; justify-content: space-between; align-items: center;
-    margin-top: 8px; font-size: 11px; color: var(--muted); gap: 8px;
+    margin-top: 6px; font-size: 11px; color: var(--muted); gap: 8px;
+    font-variant-numeric: tabular-nums;
   }
   .bar-track {
     width: 100%; height: 5px; border-radius: 99px; background: rgba(255,255,255,0.1);
@@ -72,6 +108,10 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     height: 100%; border-radius: 99px; width: 0%;
     background: linear-gradient(90deg, var(--sky), var(--emerald));
     transition: width 0.25s ease;
+  }
+  .bar-fill.prefill {
+    background: linear-gradient(90deg, #0284C7, #38BDF8, #7DD3FC);
+    box-shadow: 0 0 8px rgba(56,189,248,0.45);
   }
   .bar-fill.warn { background: var(--amber); }
   .bar-fill.crit { background: var(--rose); }
@@ -269,17 +309,16 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
 <body>
 <div class="app">
   <header>
-    <div class="hdr-row">
-      <div class="hdr-left">
-        <canvas id="pet" width="16" height="16"></canvas>
-        <div class="title-wrap">
-          <div class="title-line">
-            <span id="session-title">Colo Remote</span>
-            <span id="conn-dot" class="dot pulse"></span>
-          </div>
-          <div id="verb" class="verb mono">Connecting…</div>
-        </div>
+    <div id="colo-island" class="colo-island">
+      <canvas id="pet" width="16" height="16"></canvas>
+      <canvas id="magic-stream" class="magic-stream"></canvas>
+      <div id="island-readout" class="island-readout mono">
+        <span id="conn-dot" class="dot pulse"></span>
+        <span id="verb" class="verb">Connecting…</span>
       </div>
+    </div>
+    <div class="sub-row">
+      <span id="session-title" class="session-title">Colo Remote</span>
       <span id="mode-badge" class="badge mono">Live Mirror</span>
     </div>
     <div class="ctx-row mono">
@@ -336,7 +375,10 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     { cmd: "/help", desc: "Show command reference", send: "/help" }
   ];
 
+  const islandEl = document.getElementById("colo-island");
   const petCanvas = document.getElementById("pet");
+  const streamCanvas = document.getElementById("magic-stream");
+  const connDot = document.getElementById("conn-dot");
   const chatEl = document.getElementById("chat");
   const gateEl = document.getElementById("gate");
   const footerEl = document.getElementById("footer");
@@ -352,7 +394,40 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   const metaLabel = document.getElementById("meta-label");
   const ctxBar = document.getElementById("ctx-bar");
 
+  const STATE_ACCENTS = {
+    prefilling: "#38BDF8",
+    thinking: "#B880FF",
+    generating: "#2EE8B6",
+    tool: "#FFB838",
+    loop_caught: "#FF8524",
+    plan_blocked: "#FB7185",
+    sleeping: "#818CF8",
+    needs_action: "#F472B6",
+    idle: "#73D1FF"
+  };
+
+  const SPINNER_VERBS = {
+    prefilling: ["Hydrating", "Ingesting", "Warming KV", "Scanning", "Indexing", "Absorbing", "Digesting", "Attending"],
+    thinking: ["Cogitating", "Pondering", "Simmering", "Brewing", "Percolating", "Synthesizing", "Mulling", "Deciphering", "Ruminating", "Tinkering"],
+    generating: ["Composing", "Weaving", "Crafting", "Streaming", "Forging", "Sculpting", "Polishing", "Spinning"],
+    tool: ["Executing", "Inspecting", "Probing", "Crunching", "Wrenching", "Grepping", "Compiling", "Orchestrating"],
+    loop_caught: ["Untangling!", "Unlooping!", "Rerouting!", "Escaping!", "Rescuing!"],
+    plan_blocked: ["Shielded!", "Guarding!", "Read-Only!", "Sandboxed!"],
+    sleeping: ["Dreaming", "Consolidating", "Distilling", "Stargazing", "Archiving"],
+    needs_action: ["Action!", "Approve?", "Confirm?", "Review?"]
+  };
+
+  function isActiveState(st) {
+    return Boolean(st && st !== "idle" && STATE_ACCENTS[st]);
+  }
+
   let petState = "idle";
+  let lastIslandState = "idle";
+  let verbIndex = 0;
+  let lastHud = null;
+  let liveActiveTool = "";
+  let manualVerbOverride = null;
+  let lastSendAtMs = 0;
   let petTick = 0;
   let streaming = false;
   let liveWrap = null;
@@ -450,17 +525,28 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     }
   }
 
+  function hexToRgba(hex, alpha) {
+    const clean = (hex || "#73D1FF").replace("#", "");
+    const n = parseInt(clean.length === 3 ? clean.replace(/(.)/g, "$1$1") : clean, 16);
+    const rv = (n >> 16) & 255, gv = (n >> 8) & 255, bv = n & 255;
+    return `rgba(${rv}, ${gv}, ${bv}, ${alpha})`;
+  }
+
   function drawPet() {
     const ctx = petCanvas.getContext("2d");
     ctx.clearRect(0, 0, 16, 16);
     const r = (x, y, w, h, c) => { ctx.fillStyle = c; ctx.fillRect(x, y, w, h); };
-    const map = { thinking: "#B880FF", generating: "#3DEBB8", tool: "#FFB838", loop_caught: "#FF8524", idle: "#73D1FF" };
-    const ac = map[petState] || map.idle;
+    const ac = STATE_ACCENTS[petState] || STATE_ACCENTS.idle;
     const bob = (petState === "generating" || petState === "tool") && (petTick % 2 === 1) ? 1 : 0;
     r(7, 1, 2, 1, "#5C6375"); r(petTick % 6 === 0 ? 9 : 8, 0, 1, 1, ac); r(7, 2, 1, 2, "#3B404D");
     r(3, 4, 10, 7, "#242630"); r(4, 3, 8, 1, "#5C6375");
     r(2, 5, 1, 5, "#3B404D"); r(13, 5, 1, 5, "#3B404D"); r(4, 11, 8, 1, "#242630"); r(4, 5, 8, 5, "#0D0F14");
-    if (petState === "thinking") {
+    if (petState === "prefilling") {
+      const scanX = 4 + (petTick % 7);
+      ctx.globalAlpha = 0.25; r(5, 7, 1, 1, ac); r(10, 7, 1, 1, ac);
+      ctx.globalAlpha = 0.45; r(scanX, 5, 2, 5, ac);
+      ctx.globalAlpha = 1; r(scanX, 7, 1, 1, ac);
+    } else if (petState === "thinking") {
       const p = petTick % 3;
       ctx.globalAlpha = p === 0 ? 1 : 0.3; r(5, 7, 1, 1, ac);
       ctx.globalAlpha = p === 1 ? 1 : 0.3; r(7, 7, 2, 1, ac);
@@ -471,6 +557,22 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     } else if (petState === "tool") {
       r(5, 6, 1, 1, ac); r(6, 7, 1, 1, ac); r(5, 8, 1, 1, ac);
       if (petTick % 2 === 0) r(8, 8, 3, 1, ac);
+    } else if (petState === "loop_caught") {
+      r(5, 6, 1, 1, ac); r(6, 7, 1, 1, ac); r(5, 8, 1, 1, ac);
+      r(10, 6, 1, 1, ac); r(9, 7, 1, 1, ac); r(10, 8, 1, 1, ac);
+    } else if (petState === "plan_blocked") {
+      r(7, 5, 2, 1, ac); r(6, 6, 4, 3, ac); r(7, 9, 2, 1, ac);
+      r(7, 6, 2, 2, "#0D0F14");
+    } else if (petState === "sleeping") {
+      r(5, 8, 2, 1, ac); r(9, 8, 2, 1, ac);
+      const zy = petTick % 4 < 2 ? 4 : 3;
+      r(12, zy, 1, 1, ac); r(13, zy - 1, 1, 1, ac);
+    } else if (petState === "needs_action") {
+      if (petTick % 2 === 0) {
+        r(7, 5, 2, 3, ac); r(7, 9, 2, 1, ac);
+      } else {
+        ctx.globalAlpha = 0.45; r(7, 5, 2, 3, ac); r(7, 9, 2, 1, ac); ctx.globalAlpha = 1;
+      }
     } else {
       if (petTick % 16 === 0) { r(5, 7, 2, 1, ac); r(9, 7, 2, 1, ac); }
       else { r(5, 6, 2, 2, ac); r(9, 6, 2, 2, ac); r(5, 6, 1, 1, "#FFF"); r(9, 6, 1, 1, "#FFF"); }
@@ -481,7 +583,205 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     petTick++;
   }
   drawPet();
-  setInterval(drawPet, 250);
+  setInterval(drawPet, 220);
+
+  // --- 60fps battery-friendly magic particle stream (active states only) ---
+  let particles = [];
+  let streamRaf = null;
+  let streamW = 0;
+  let streamH = 26;
+  let lastSpawnMs = 0;
+
+  function resizeStreamCanvas() {
+    const rect = streamCanvas.getBoundingClientRect();
+    const w = Math.max(48, Math.round(rect.width));
+    const h = Math.max(20, Math.round(rect.height || 26));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (streamCanvas.width !== Math.round(w * dpr) || streamCanvas.height !== Math.round(h * dpr)) {
+      streamCanvas.width = Math.round(w * dpr);
+      streamCanvas.height = Math.round(h * dpr);
+    }
+    streamW = w;
+    streamH = h;
+    const ctx = streamCanvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return ctx;
+  }
+
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => {
+      if (isActiveState(petState)) resizeStreamCanvas();
+    }).observe(streamCanvas);
+  }
+
+  function spawnParticle() {
+    const kindRoll = Math.random();
+    const kind = kindRoll < 0.48 ? "orb" : kindRoll < 0.8 ? "ring" : "spark";
+    const mid = streamH / 2;
+    return {
+      x: 4,
+      y: mid + (Math.random() - 0.5) * (streamH * 0.62),
+      vx: 0.7 + Math.random() * 1.2,
+      phase: Math.random() * Math.PI * 2,
+      amp: 0.14 + Math.random() * 0.22,
+      size: kind === "orb" ? 1.8 + Math.random() * 2.2 : kind === "ring" ? 2.1 + Math.random() * 2.2 : 2.3 + Math.random() * 2.0,
+      alpha: 0.55 + Math.random() * 0.45,
+      kind
+    };
+  }
+
+  function stepStream(now) {
+    const shouldRun = isActiveState(petState) && document.visibilityState === "visible";
+    if (!shouldRun) {
+      stopStream();
+      return;
+    }
+    const ctx = resizeStreamCanvas();
+    ctx.clearRect(0, 0, streamW, streamH);
+    const ac = STATE_ACCENTS[petState] || STATE_ACCENTS.idle;
+
+    const spawnGap = petState === "prefilling" || petState === "generating" ? 115 : 175;
+    if (now - lastSpawnMs >= spawnGap && particles.length < 18) {
+      particles.push(spawnParticle());
+      lastSpawnMs = now;
+    }
+
+    const next = [];
+    for (const p of particles) {
+      p.x += p.vx;
+      p.y += Math.sin(now * 0.006 + p.phase) * p.amp;
+      if (p.x > streamW + 8) continue;
+      const t = Math.max(0, Math.min(1, p.x / Math.max(1, streamW)));
+      const fadeIn = Math.min(1, t / 0.14);
+      const fadeOut = Math.min(1, (1 - t) / 0.28);
+      const a = Math.max(0, p.alpha * fadeIn * fadeOut);
+      if (a <= 0.02) { next.push(p); continue; }
+
+      ctx.save();
+      ctx.globalAlpha = a;
+      if (p.kind === "orb") {
+        ctx.shadowColor = ac;
+        ctx.shadowBlur = 7;
+        ctx.fillStyle = ac;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (p.kind === "ring") {
+        ctx.strokeStyle = ac;
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+        ctx.stroke();
+      } else {
+        const s = p.size;
+        ctx.fillStyle = "#E0F2FE";
+        ctx.shadowColor = ac;
+        ctx.shadowBlur = 6;
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y - s);
+        ctx.lineTo(p.x + s * 0.34, p.y - s * 0.34);
+        ctx.lineTo(p.x + s, p.y);
+        ctx.lineTo(p.x + s * 0.34, p.y + s * 0.34);
+        ctx.lineTo(p.x, p.y + s);
+        ctx.lineTo(p.x - s * 0.34, p.y + s * 0.34);
+        ctx.lineTo(p.x - s, p.y);
+        ctx.lineTo(p.x - s * 0.34, p.y - s * 0.34);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+      next.push(p);
+    }
+    particles = next;
+    streamRaf = requestAnimationFrame(stepStream);
+  }
+
+  function startStream() {
+    if (streamRaf != null || document.visibilityState !== "visible") return;
+    if (!particles.length) {
+      resizeStreamCanvas();
+      for (let i = 0; i < 6; i++) {
+        const p = spawnParticle();
+        p.x = 6 + (i / 6) * Math.max(30, streamW - 14);
+        particles.push(p);
+      }
+    }
+    streamRaf = requestAnimationFrame(stepStream);
+  }
+
+  function stopStream() {
+    if (streamRaf != null) {
+      cancelAnimationFrame(streamRaf);
+      streamRaf = null;
+    }
+    particles = [];
+    const ctx = streamCanvas.getContext("2d");
+    ctx.clearRect(0, 0, streamCanvas.width, streamCanvas.height);
+  }
+
+  function syncStreamState() {
+    if (isActiveState(petState) && document.visibilityState === "visible") startStream();
+    else stopStream();
+  }
+
+  function currentVerb(st) {
+    const list = SPINNER_VERBS[st];
+    if (!list || !list.length) return "Working";
+    return list[verbIndex % list.length];
+  }
+
+  function renderIsland() {
+    const st = petState || "idle";
+    if (st !== lastIslandState) {
+      lastIslandState = st;
+      verbIndex = 0;
+    }
+    const active = isActiveState(st);
+    const ac = STATE_ACCENTS[st] || STATE_ACCENTS.idle;
+    islandEl.style.setProperty("--island-accent", ac);
+    islandEl.style.setProperty("--island-glow", hexToRgba(ac, 0.24));
+    islandEl.classList.toggle("active", active);
+    connDot.style.background = active ? ac : "var(--emerald)";
+    connDot.classList.toggle("pulse", active);
+
+    if (manualVerbOverride) {
+      verbEl.textContent = manualVerbOverride;
+      syncStreamState();
+      return;
+    }
+
+    const h = lastHud || {};
+    const ctxPct = Math.max(0, Math.min(100, Math.round(h.contextPct || 0)));
+    const tpsNum = typeof h.tokensPerSec === "number" && h.tokensPerSec > 0 ? h.tokensPerSec : null;
+    const toolName = liveActiveTool || h.activeTool || "";
+
+    if (st === "prefilling") {
+      const pf = typeof h.prefillProgress === "number" ? h.prefillProgress : 0;
+      const pfPct = pf > 0 && pf < 1 ? Math.max(1, Math.min(100, Math.round(pf * 100))) : 0;
+      verbEl.textContent = pfPct > 0 ? `${currentVerb(st)} ${pfPct}%` : `${currentVerb(st)}…`;
+    } else if (st === "thinking") {
+      const metric = liveThinkBuf ? `${Math.max(1, Math.round(liveThinkBuf.length / 4))}t` : (h.contextPct != null ? `${ctxPct}%` : "");
+      verbEl.textContent = metric ? `${currentVerb(st)} ${metric}` : `${currentVerb(st)}…`;
+    } else if (st === "generating") {
+      const metric = tpsNum ? `${tpsNum.toFixed(1)}t/s` : (h.contextPct != null ? `${ctxPct}%` : "");
+      verbEl.textContent = metric ? `${currentVerb(st)} ${metric}` : `${currentVerb(st)}…`;
+    } else if (st === "tool") {
+      verbEl.textContent = toolName ? `${currentVerb(st)} · ${toolName}` : `${currentVerb(st)}…`;
+    } else if (active) {
+      verbEl.textContent = currentVerb(st);
+    } else {
+      verbEl.textContent = lastHud ? `Ready · ${ctxPct}%` : "Connected · Ready";
+    }
+    syncStreamState();
+  }
+
+  setInterval(() => {
+    if (isActiveState(petState)) {
+      verbIndex++;
+      if (!manualVerbOverride) renderIsland();
+    }
+  }, 3200);
+  renderIsland();
 
   function esc(s) {
     return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -686,8 +986,14 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   function setStreaming(on, label) {
     streaming = on;
     stopBtn.classList.toggle("hidden", !on);
-    if (label) verbEl.textContent = label;
-    if (!on) { petState = "idle"; verbEl.textContent = "Connected · Ready"; }
+    if (on) {
+      manualVerbOverride = label || null;
+    } else {
+      manualVerbOverride = null;
+      liveActiveTool = "";
+      petState = "idle";
+    }
+    renderIsland();
   }
 
   function applyMode(effectiveMode, screenLocked) {
@@ -699,16 +1005,42 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
 
   function applyHud(h) {
     if (!h) return;
-    const pct = Math.max(0, Math.min(100, Math.round(h.contextPct || 0)));
-    ctxBar.style.width = pct + "%";
-    ctxBar.className = "bar-fill" + (pct >= 80 ? " crit" : pct >= 65 ? " warn" : "");
+    lastHud = h;
+    const ctxPct = Math.max(0, Math.min(100, Math.round(h.contextPct || 0)));
     const tok = h.contextTokens ? `${Math.round(h.contextTokens / 1000)}k` : "—";
     const len = h.contextLength ? `${Math.round(h.contextLength / 1000)}k` : "—";
-    ctxLabel.textContent = `${pct}% · ${tok} / ${len}`;
     const kv = h.kvKeepPct != null ? `KV ~${Math.round(h.kvKeepPct)}%` : "KV —";
     const tps = h.tokensPerSec != null ? `${Number(h.tokensPerSec).toFixed(1)} t/s` : "— t/s";
-    metaLabel.textContent = `${kv} · ${tps}`;
-    if (h.state && !streaming) petState = h.state;
+    const isPrefill = h.state === "prefilling" && typeof h.prefillProgress === "number" && h.prefillProgress > 0 && h.prefillProgress < 1;
+
+    if (isPrefill) {
+      const pfPct = Math.max(1, Math.min(100, Math.round(h.prefillProgress * 100)));
+      ctxBar.style.width = pfPct + "%";
+      ctxBar.className = "bar-fill prefill";
+      ctxLabel.textContent = `Prefilling ${pfPct}% · ${tok} / ${len}`;
+      metaLabel.textContent = `${kv} · Ctx ${ctxPct}%`;
+    } else {
+      ctxBar.style.width = ctxPct + "%";
+      ctxBar.className = "bar-fill" + (ctxPct >= 80 ? " crit" : ctxPct >= 65 ? " warn" : "");
+      ctxLabel.textContent = `${ctxPct}% · ${tok} / ${len}`;
+      metaLabel.textContent = `${kv} · ${tps}`;
+    }
+
+    if (h.activeTool) liveActiveTool = h.activeTool;
+    if (h.state && isActiveState(h.state)) {
+      petState = h.state;
+      manualVerbOverride = null;
+      if (h.state === "prefilling" || h.state === "thinking" || h.state === "generating" || h.state === "tool") {
+        stopBtn.classList.remove("hidden");
+      }
+    } else if (h.state === "idle") {
+      if (!streaming && Date.now() - lastSendAtMs > 1500) {
+        petState = "idle";
+        liveActiveTool = "";
+        manualVerbOverride = null;
+      }
+    }
+    renderIsland();
   }
 
   function appendUser(text) {
@@ -840,26 +1172,34 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
           if (ev.effectiveMode) applyMode(ev.effectiveMode, Boolean(ev.screenLocked));
         } else if (ev.type === "turn_start") {
           liveWrap = null; ensureLiveWrap();
-          setStreaming(true, ev.mode === "direct" ? "Direct Rust…" : "Thinking…");
+          liveActiveTool = "";
+          manualVerbOverride = null;
           petState = "thinking";
+          setStreaming(true, ev.mode === "direct" ? "Direct Rust…" : null);
         } else if (ev.type === "thinking_delta") {
           liveThinkBuf += ev.delta || "";
+          manualVerbOverride = null;
           petState = "thinking";
-          verbEl.textContent = "Cogitating…";
+          renderIsland();
           updateLiveWrap();
         } else if (ev.type === "text_delta") {
           liveTextBuf += ev.delta || "";
+          manualVerbOverride = null;
           petState = "generating";
-          verbEl.textContent = "Composing…";
+          renderIsland();
           updateLiveWrap();
         } else if (ev.type === "tool_start") {
+          manualVerbOverride = null;
+          liveActiveTool = ev.name || "tool";
           petState = "tool";
-          verbEl.textContent = `Running ${ev.name || "tool"}…`;
-          liveTools.push({ name: ev.name || "tool", done: false, err: false });
+          liveTools.push({ name: liveActiveTool, done: false, err: false });
+          renderIsland();
           updateLiveWrap();
         } else if (ev.type === "tool_end") {
           const hit = [...liveTools].reverse().find(t => t.name === (ev.name || t.name) && !t.done);
           if (hit) { hit.done = true; hit.err = Boolean(ev.isErr); }
+          if (liveActiveTool === (ev.name || "")) liveActiveTool = "";
+          renderIsland();
           updateLiveWrap();
         } else if (ev.type === "turn_done") {
           liveWrap = null;
@@ -890,16 +1230,26 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
 
     const serverStreaming = Boolean(data.isStreaming);
     renderMessages(data.messages || []);
+    const hudState = data.hud && data.hud.state;
     if (serverStreaming && data.activeTurn) {
       liveWrap = null;
       liveThinkBuf = data.activeTurn.thinking || "";
       liveTextBuf = data.activeTurn.text || "";
       liveTools = (data.activeTurn.tools || []).map(t => ({ name: t.name, done: Boolean(t.done), err: Boolean(t.is_err) }));
-      setStreaming(true, liveTextBuf ? "Composing…" : "Thinking…");
-      petState = liveTextBuf ? "generating" : "thinking";
+      const nextState = isActiveState(hudState) ? hudState : (liveTextBuf ? "generating" : "thinking");
+      petState = nextState;
+      manualVerbOverride = null;
+      setStreaming(true, null);
       if (liveThinkBuf || liveTextBuf || liveTools.length) {
         updateLiveWrap();
       }
+    } else if (isActiveState(hudState)) {
+      liveWrap = null;
+      streaming = true;
+      petState = hudState;
+      manualVerbOverride = null;
+      stopBtn.classList.remove("hidden");
+      renderIsland();
     } else {
       liveWrap = null;
       setStreaming(false);
@@ -909,7 +1259,12 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   }
 
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") loadState();
+    if (document.visibilityState === "visible") {
+      syncStreamState();
+      loadState();
+    } else {
+      stopStream();
+    }
   });
   window.addEventListener("focus", () => loadState());
 
@@ -925,8 +1280,9 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     if (!lastUser || !lastUser.classList.contains("msg-user") || lastUser.textContent.trim() !== clean) {
       appendUser(clean);
     }
-    setStreaming(true, "Sending…");
+    lastSendAtMs = Date.now();
     petState = "thinking";
+    setStreaming(true, "Sending…");
     try {
       const clientMsgId = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
       const res = await fetch("/api/send", {
@@ -1002,7 +1358,14 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   stopBtn.onclick = async () => {
     await fetch("/api/stop", { method: "POST", credentials: "same-origin" }).catch(() => {});
     setStreaming(false);
-    verbEl.textContent = "Stopped";
+    manualVerbOverride = "Stopped";
+    renderIsland();
+    setTimeout(() => {
+      if (manualVerbOverride === "Stopped") {
+        manualVerbOverride = null;
+        renderIsland();
+      }
+    }, 1500);
   };
   document.getElementById("form").onsubmit = (e) => { e.preventDefault(); sendMessage(inputEl.value); };
 
@@ -1049,5 +1412,9 @@ mod tests {
         assert!(REMOTE_MOBILE_HTML.contains("mermaid@11/dist/mermaid.min.js"));
         assert!(REMOTE_MOBILE_HTML.contains("mermaidSvgCache"));
         assert!(REMOTE_MOBILE_HTML.contains("slash-pop"));
+        assert!(REMOTE_MOBILE_HTML.contains("colo-island"));
+        assert!(REMOTE_MOBILE_HTML.contains("magic-stream"));
+        assert!(REMOTE_MOBILE_HTML.contains("SPINNER_VERBS"));
+        assert!(REMOTE_MOBILE_HTML.contains("prefillProgress"));
     }
 }

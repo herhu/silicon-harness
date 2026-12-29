@@ -1103,7 +1103,7 @@ pub async fn run_remote_server(opts: RemoteServerOpts) -> Result<()> {
                 }
             }
 
-            if tick % 11 == 0 {
+            if tick % 6 == 0 {
                 let hud_path = tail_state.data_dir.join("live-hud.json");
                 if let Ok(raw) = std::fs::read_to_string(&hud_path)
                     && raw != last_hud_raw
