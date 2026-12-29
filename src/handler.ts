@@ -1715,6 +1715,9 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
             name: toolName,
             isErr: phase === "error",
             preview: meta?.outputPreview,
+            badge: meta?.outcomeBadge,
+            elapsedMs: meta?.elapsedMs,
+            output: meta?.uiOutput,
           });
         }
         publishLiveHud(
@@ -2725,7 +2728,11 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           }
         }
         ensureTermFeedSub(callId, "loading", `${actionTitle} (0s)`);
-        emitRemoteEvent({ type: "tool_start", name, label: actionTitle });
+        const remoteCmd =
+          typeof argsObj.command === "string"
+            ? argsObj.command.slice(0, 400)
+            : summarizeToolArgs(name, argsObj, 200) || undefined;
+        emitRemoteEvent({ type: "tool_start", name, label: actionTitle, command: remoteCmd });
         const b = mainBlock();
         recordToolBlock(callId, b, info.toolCallRequest.id);
         b.appendToolRequest({

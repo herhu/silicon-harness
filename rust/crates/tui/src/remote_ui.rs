@@ -278,6 +278,49 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   .tool-pill.err {
     background: rgba(251,113,133,0.14); border-color: rgba(251,113,133,0.3); color: #FECDD3;
   }
+  .term-card {
+    background: #07090F; border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 12px; overflow: hidden; width: 100%; max-width: 100%;
+  }
+  .term-hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 10px; background: rgba(255,255,255,0.045);
+    font-size: 11.5px; color: #CBD5E1; cursor: pointer; user-select: none;
+  }
+  .term-hdr-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .term-title { font-weight: 600; color: #E2E8F0; white-space: nowrap; }
+  .term-stats { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .term-chev { color: var(--muted); font-size: 11px; flex-shrink: 0; }
+  .term-step { border-top: 1px solid rgba(255,255,255,0.06); }
+  .term-step-btn {
+    display: flex; align-items: flex-start; gap: 7px; padding: 7px 10px;
+    width: 100%; background: none; border: none; color: #E2E8F0;
+    text-align: left; cursor: pointer; font-size: 12px; line-height: 1.35;
+  }
+  .term-step-btn:active { background: rgba(255,255,255,0.04); }
+  .t-dot { width: 13px; flex-shrink: 0; text-align: center; font-weight: 700; margin-top: 1px; }
+  .t-dot.run { color: var(--amber); animation: pulse 1.2s ease-in-out infinite; }
+  .t-dot.ok { color: var(--emerald); }
+  .t-dot.err { color: var(--rose); }
+  .t-dot.bg { color: var(--sky); }
+  .t-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .t-line { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; min-width: 0; }
+  .t-label { font-weight: 550; color: #F1F5F9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .t-meta { font-size: 10.5px; color: var(--muted); white-space: nowrap; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  .t-prev { font-size: 11px; color: #94A3B8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .t-exp { color: var(--muted); font-size: 11px; flex-shrink: 0; margin-top: 1px; }
+  .term-drawer { background: #040508; border-top: 1px solid rgba(255,255,255,0.06); }
+  .term-drawer-hdr {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 4px 10px; background: rgba(255,255,255,0.03);
+    font-size: 10.5px; color: var(--muted);
+  }
+  .term-out {
+    margin: 0; padding: 8px 10px; font-size: 11.5px; line-height: 1.42;
+    color: #A7F3D0; max-height: 220px; overflow: auto;
+    -webkit-overflow-scrolling: touch; white-space: pre-wrap; word-break: break-word;
+  }
+  .term-out.err { color: #FECDD3; }
   .footer {
     position: relative; background: var(--bar); border-top: 1px solid var(--border);
     padding: 8px 12px max(10px, env(safe-area-inset-bottom)); flex-shrink: 0;
@@ -500,6 +543,8 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   let liveTextBuf = "";
   let liveThinkBuf = "";
   let liveTools = [];
+  let liveTermCollapsed = false;
+  const openLiveToolKeys = new Set();
   let queuedMessages = [];
   let queuePaused = false;
   let queueCollapsed = false;
@@ -1308,6 +1353,189 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     return wrap;
   }
 
+  function stripUntrustedJS(text) {
+    return String(text || "")
+      .replace(/<untrusted_tool_output[^>]*>/gi, "")
+      .replace(/<\/untrusted_tool_output>/gi, "")
+      .trim();
+  }
+
+  function firstMeaningfulLineJS(text, maxChars) {
+    const lim = maxChars || 68;
+    const cleaned = stripUntrustedJS(text);
+    for (const raw of cleaned.split(/\r?\n/)) {
+      const line = raw.replace(/\s+/g, " ").trim();
+      if (!line || /^[=\-_─━*]{3,}$/.test(line)) continue;
+      return line.length > lim ? line.slice(0, lim - 1) + "…" : line;
+    }
+    return "";
+  }
+
+  function shortJS(s, maxChars) {
+    const clean = String(s || "").replace(/\s+/g, " ").trim();
+    return clean.length > maxChars ? clean.slice(0, maxChars - 1) + "…" : clean;
+  }
+
+  function parseArgsJS(argsRaw) {
+    if (!argsRaw) return {};
+    if (typeof argsRaw === "object") return argsRaw;
+    try { return JSON.parse(String(argsRaw)); } catch { return {}; }
+  }
+
+  function baseNameJS(p) {
+    if (typeof p !== "string" || !p.trim()) return "";
+    const parts = p.trim().replace(/[\\/]+$/, "").split(/[\\/]/);
+    return parts[parts.length - 1] || p;
+  }
+
+  function describeToolActionJS(toolName, argsRaw) {
+    const p = parseArgsJS(argsRaw);
+    if (toolName === "sh_exec") {
+      let clean = String(p.command || p.cmd || "").replace(/\s+/g, " ").trim();
+      if (!clean) return "💻 Run shell command";
+      while (/^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/.test(clean)) {
+        clean = clean.replace(/^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/, "");
+      }
+      while (/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s*(?:;|&&)\s*/.test(clean)) {
+        clean = clean.replace(/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s*(?:;|&&)\s*/, "");
+      }
+      const isAdb = /\badb\b|\$A\s+(?:shell|logcat|install|push|pull|devices|forward|reverse)\b/i.test(clean) || /\$A\s/i.test(String(p.command || ""));
+      if (isAdb) {
+        const mp = clean.match(/\bmonkey\s+-p\s+([A-Za-z0-9._]+)/i);
+        if (mp) return `📱 Launch ${mp[1]}`;
+        const am = clean.match(/\bam\s+start\b[^;|]*?(?:-n\s+([A-Za-z0-9._/$]+)|-p\s+([A-Za-z0-9._]+))/i);
+        if (am) return `📱 Launch ${am[1] || am[2]}`;
+        const ra = clean.match(/\brun-as\s+([A-Za-z0-9._]+)/i);
+        if (ra && /shared_prefs|databases|files|cat\s/i.test(clean)) return `📱 Inspect app data (${ra[1]})`;
+        const pf = clean.match(/\bpidof\s+([A-Za-z0-9._]+)/i);
+        if (pf) return `📱 Check process (${pf[1]})`;
+        if (/\blogcat\b/i.test(clean)) return "📱 Android logcat";
+        const sub = clean.match(/(?:adb|\$A)\s+(install|push|pull|devices|forward|reverse)\b/i);
+        if (sub) return `📱 ADB ${sub[1].toLowerCase()}`;
+        return `📱 ADB · ${shortJS(clean, 38)}`;
+      }
+      if (/^\s*(?:curl|wget)\b/i.test(clean)) {
+        const u = clean.match(/https?:\/\/([^\s'"`]+)/i);
+        return `🌐 HTTP · ${shortJS(u ? u[1] : clean, 40)}`;
+      }
+      if (/^\s*(?:grep|rg|find|fd)\b/i.test(clean)) return `🔍 Search · ${shortJS(clean, 40)}`;
+      const gs = clean.match(/^\s*git\s+([a-z-]+)/i);
+      if (gs) return `🌿 Git · ${gs[1]}`;
+      if (/\b(?:npm\s+test|cargo\s+test|pytest|go\s+test)\b/i.test(clean)) return `🧪 Test · ${shortJS(clean, 38)}`;
+      if (/\b(?:cargo\s+build|npm\s+run\s+build|swiftc|tsc)\b/i.test(clean)) return `🔨 Build · ${shortJS(clean, 38)}`;
+      if (/^\s*python3?\b/i.test(clean)) return `🐍 Python · ${shortJS(clean.replace(/^\s*python3?\s+/i, ""), 38)}`;
+      if (/^\s*node\b/i.test(clean)) return `⬢ Node · ${shortJS(clean.replace(/^\s*node\s+/i, ""), 38)}`;
+      return `💻 ${shortJS(clean, 46)}`;
+    }
+    if (toolName === "sh_job") return `⏳ Job ${p.action || "status"}${p.job_id ? " (" + p.job_id + ")" : ""}`;
+    if (toolName === "sh_read") return `${p.list_dir ? "📂 List" : "📄 Read"} ${baseNameJS(p.path) || "."}`;
+    if (toolName === "sh_grep") return `🔍 Grep "${shortJS(p.pattern || "", 26)}"`;
+    if (toolName === "sh_edit") return `${typeof p.write_content === "string" ? "📝 Write" : "✏️ Edit"} ${baseNameJS(p.path) || "file"}`;
+    if (toolName === "sh_fs") return `📁 ${p.action || "fs"} ${baseNameJS(p.source) || ""}`.trim();
+    return `🔧 ${toolName}`;
+  }
+
+  function extractOutcomePreviewJS(rawText) {
+    const clean = stripUntrustedJS(rawText);
+    if (!clean) return { err: false, badge: "", preview: "", full: "" };
+    try {
+      const obj = JSON.parse(clean);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        const ec = typeof obj.exitCode === "number" ? obj.exitCode : (typeof obj.exit_code === "number" ? obj.exit_code : undefined);
+        const st = typeof obj.status === "string" ? obj.status : "";
+        const out = typeof obj.output === "string" ? stripUntrustedJS(obj.output) : "";
+        if (obj.ok === false || (typeof obj.error === "string" && obj.error && !out)) {
+          return { err: true, badge: "error", preview: firstMeaningfulLineJS(obj.error), full: String(obj.error) };
+        }
+        if (ec !== undefined || st === "running" || out) {
+          const badge = st === "running" ? "bg" : (ec !== undefined ? `exit ${ec}` : st);
+          return { err: ec !== undefined && ec !== 0, badge, preview: firstMeaningfulLineJS(out), full: out || "(no output)" };
+        }
+      }
+    } catch {}
+    const isErr = /\[exit [1-9]\d*/i.test(clean) || /^exit_code:\s*[1-9]\d*/im.test(clean);
+    return { err: isErr, badge: "", preview: firstMeaningfulLineJS(clean), full: clean };
+  }
+
+  function buildTerminalCard(steps, opts) {
+    const isLive = Boolean(opts && opts.live);
+    const cardCollapsed = Boolean(opts && opts.collapsed);
+    let doneCnt = 0, errCnt = 0, bgCnt = 0, runCnt = 0;
+    for (const s of steps) {
+      if (!s.done) runCnt++;
+      else if (s.bg) bgCnt++;
+      else if (s.err) errCnt++;
+      else doneCnt++;
+    }
+    const parts = [];
+    if (doneCnt) parts.push(`${doneCnt} ✓`);
+    if (bgCnt) parts.push(`${bgCnt} bg`);
+    if (errCnt) parts.push(`${errCnt} err`);
+    if (runCnt) parts.push(`${runCnt} running`);
+
+    const card = document.createElement("div");
+    card.className = "term-card";
+    if (isLive) card.dataset.liveTerm = "1";
+
+    const hdr = document.createElement("div");
+    hdr.className = "term-hdr";
+    hdr.innerHTML =
+      `<div class="term-hdr-left">` +
+      `<span class="term-title">💻 Terminal · ${steps.length} step${steps.length === 1 ? "" : "s"}</span>` +
+      `<span class="term-stats mono">${esc(parts.join(" · "))}</span>` +
+      `</div>` +
+      `<span class="term-chev">${cardCollapsed ? "▸" : "▾"}</span>`;
+    card.appendChild(hdr);
+
+    const body = document.createElement("div");
+    body.className = "term-body" + (cardCollapsed ? " hidden" : "");
+
+    steps.forEach((s, idx) => {
+      const stepEl = document.createElement("div");
+      stepEl.className = "term-step";
+      const liveKey = `${idx}:${s.name}:${s.label || ""}`;
+      const drawerOpen = isLive ? openLiveToolKeys.has(liveKey) : false;
+      const dotCls = !s.done ? "run" : s.bg ? "bg" : s.err ? "err" : "ok";
+      const dotSym = !s.done ? "○" : s.bg ? "⏳" : s.err ? "✗" : "✓";
+      const metaParts = [];
+      if (typeof s.elapsedMs === "number" && s.elapsedMs > 0) metaParts.push(`${(s.elapsedMs / 1000).toFixed(1)}s`);
+      if (s.badge) metaParts.push(s.badge);
+      const expandableText = s.output || (s.command ? `$ ${s.command}` : "");
+      const hasDrawer = Boolean(expandableText);
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "term-step-btn";
+      if (isLive) btn.dataset.liveKey = liveKey;
+      btn.innerHTML =
+        `<span class="t-dot ${dotCls}">${dotSym}</span>` +
+        `<div class="t-main">` +
+        `<div class="t-line"><span class="t-label">${esc(s.label || s.name)}</span>` +
+        `${metaParts.length ? `<span class="t-meta mono">${esc(metaParts.join(" · "))}</span>` : ""}</div>` +
+        `${s.preview && !drawerOpen ? `<div class="t-prev mono">→ ${esc(s.preview)}</div>` : ""}` +
+        `</div>` +
+        `${hasDrawer ? `<span class="t-exp">${drawerOpen ? "▾" : "▸"}</span>` : ""}`;
+      stepEl.appendChild(btn);
+
+      if (hasDrawer) {
+        const drw = document.createElement("div");
+        drw.className = "term-drawer" + (drawerOpen ? "" : " hidden");
+        const fullDisplay = s.output
+          ? (s.command && !s.output.startsWith("$ ") ? `$ ${s.command}\n────────────────────────────────────────\n${s.output}` : s.output)
+          : `$ ${s.command}`;
+        drw.innerHTML =
+          `<div class="term-drawer-hdr mono"><span>${esc(s.name)}</span>` +
+          `<button type="button" class="hdr-btn term-copy">Copy</button></div>` +
+          `<pre class="term-out mono${s.err ? " err" : ""}">${esc(fullDisplay)}</pre>`;
+        stepEl.appendChild(drw);
+      }
+      body.appendChild(stepEl);
+    });
+
+    card.appendChild(body);
+    return card;
+  }
+
   function renderMessages(msgs) {
     chatEl.innerHTML = "";
     if (!msgs || !msgs.length) {
@@ -1315,19 +1543,80 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
       updateScrollBtn();
       return;
     }
-    for (const m of msgs) {
-      if (m.role === "user") appendUser(m.text);
-      else if (m.role === "assistant") {
-        const tools = (m.tool_calls || []).map(tc => ({ name: tc.name, done: true, err: false }));
-        createAssistantWrap(m.thinking || "", m.text || "", tools);
+    let i = 0;
+    while (i < msgs.length) {
+      const m = msgs[i];
+      if (m.role === "user") {
+        appendUser(m.text);
+        i++;
+      } else if (m.role === "assistant") {
+        const calls = (m.tool_calls || []).map(tc => {
+          const argsObj = parseArgsJS(tc.arguments);
+          const cmd = typeof argsObj.command === "string" ? argsObj.command : (typeof argsObj.cmd === "string" ? argsObj.cmd : "");
+          return {
+            name: tc.name || "tool",
+            label: describeToolActionJS(tc.name || "tool", argsObj),
+            command: cmd,
+            done: true,
+            err: false,
+            bg: false,
+            badge: "",
+            preview: "",
+            output: ""
+          };
+        });
+        // Consume immediately following role === "tool" results to pair with calls
+        let j = i + 1;
+        let tIdx = 0;
+        const orphanTools = [];
+        while (j < msgs.length && msgs[j].role === "tool") {
+          const tm = msgs[j];
+          const parsed = extractOutcomePreviewJS(tm.text || "");
+          if (tIdx < calls.length) {
+            calls[tIdx].err = parsed.err;
+            calls[tIdx].bg = parsed.badge === "bg";
+            calls[tIdx].badge = parsed.badge;
+            calls[tIdx].preview = parsed.preview;
+            calls[tIdx].output = parsed.full;
+            tIdx++;
+          } else {
+            orphanTools.push({
+              name: tm.tool_name || "tool",
+              label: `🔧 ${tm.tool_name || "tool"}`,
+              command: "",
+              done: true,
+              err: parsed.err,
+              bg: parsed.badge === "bg",
+              badge: parsed.badge,
+              preview: parsed.preview,
+              output: parsed.full
+            });
+          }
+          j++;
+        }
+        const wrap = createAssistantWrap(m.thinking || "", m.text || "", []);
+        const allSteps = calls.concat(orphanTools);
+        if (allSteps.length) {
+          wrap.appendChild(buildTerminalCard(allSteps, { live: false, collapsed: allSteps.length > 5 }));
+        }
+        i = j;
       } else if (m.role === "tool") {
-        const tr = document.createElement("div");
-        tr.className = "tool-row mono";
-        const p = document.createElement("span");
-        p.className = "tool-pill done";
-        p.textContent = `${m.tool_name || "tool"} result ✓`;
-        tr.appendChild(p);
-        chatEl.appendChild(tr);
+        const parsed = extractOutcomePreviewJS(m.text || "");
+        const card = buildTerminalCard([{
+          name: m.tool_name || "tool",
+          label: `🔧 ${m.tool_name || "tool"}`,
+          command: "",
+          done: true,
+          err: parsed.err,
+          bg: parsed.badge === "bg",
+          badge: parsed.badge,
+          preview: parsed.preview,
+          output: parsed.full
+        }], { live: false, collapsed: false });
+        chatEl.appendChild(card);
+        i++;
+      } else {
+        i++;
       }
     }
     renderMermaidBoxes(chatEl);
@@ -1339,6 +1628,8 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
       liveTextBuf = "";
       liveThinkBuf = "";
       liveTools = [];
+      liveTermCollapsed = false;
+      openLiveToolKeys.clear();
       liveWrap = document.createElement("div");
       liveWrap.className = "msg-asst-wrap";
       chatEl.appendChild(liveWrap);
@@ -1358,18 +1649,19 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
       w.appendChild(btn);
     }
     if (liveTools.length) {
-      const tr = document.createElement("div");
-      tr.className = "tool-row mono";
-      for (const t of liveTools) {
-        const p = document.createElement("span");
-        p.className = "tool-pill " + (t.err ? "err" : t.done ? "done" : "");
-        const display = t.label || t.name;
-        const badge = t.done ? (t.err ? " ✗" : " ✓") : "…";
-        p.textContent = `${display}${badge}`;
-        if (t.preview) p.title = t.preview;
-        tr.appendChild(p);
-      }
-      w.appendChild(tr);
+      const steps = liveTools.map(t => ({
+        name: t.name,
+        label: t.label || describeToolActionJS(t.name, t.command ? { command: t.command } : null),
+        command: t.command || "",
+        done: Boolean(t.done),
+        err: Boolean(t.err),
+        bg: Boolean(t.badge && String(t.badge).startsWith("bg")),
+        badge: t.badge || "",
+        elapsedMs: t.elapsedMs || 0,
+        preview: t.preview || "",
+        output: t.output || ""
+      }));
+      w.appendChild(buildTerminalCard(steps, { live: true, collapsed: liveTermCollapsed }));
     }
     if (liveTextBuf) {
       const box = document.createElement("div");
@@ -1414,7 +1706,17 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
           manualVerbOverride = null;
           liveActiveTool = ev.label || ev.name || "tool";
           petState = "tool";
-          liveTools.push({ name: ev.name || "tool", label: ev.label || "", preview: "", done: false, err: false });
+          liveTools.push({
+            name: ev.name || "tool",
+            label: ev.label || "",
+            command: ev.command || "",
+            preview: "",
+            badge: "",
+            elapsedMs: 0,
+            output: "",
+            done: false,
+            err: false
+          });
           renderIsland();
           updateLiveWrap();
         } else if (ev.type === "tool_end") {
@@ -1423,6 +1725,9 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
             hit.done = true;
             hit.err = Boolean(ev.isErr);
             if (ev.preview) hit.preview = ev.preview;
+            if (ev.badge) hit.badge = ev.badge;
+            if (typeof ev.elapsedMs === "number") hit.elapsedMs = ev.elapsedMs;
+            if (ev.output) hit.output = ev.output;
           }
           if (liveActiveTool === (ev.name || "") || (hit && liveActiveTool === hit.label)) liveActiveTool = "";
           renderIsland();
@@ -1482,7 +1787,11 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
       liveTools = (data.activeTurn.tools || []).map(t => ({
         name: t.name,
         label: t.label || "",
+        command: t.command || "",
         preview: t.preview || "",
+        badge: t.badge || "",
+        elapsedMs: t.elapsed_ms || 0,
+        output: t.output || "",
         done: Boolean(t.done),
         err: Boolean(t.is_err)
       }));
@@ -1602,6 +1911,42 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   document.addEventListener("click", (e) => { if (!footerEl.contains(e.target)) hideSlash(); });
 
   chatEl.addEventListener("click", (e) => {
+    const th = e.target.closest(".term-hdr");
+    if (th) {
+      const card = th.closest(".term-card");
+      const body = card?.querySelector(".term-body");
+      const chev = th.querySelector(".term-chev");
+      if (card && body) {
+        const closed = body.classList.toggle("hidden");
+        if (chev) chev.textContent = closed ? "▸" : "▾";
+        if (card.dataset.liveTerm === "1") liveTermCollapsed = closed;
+      }
+      return;
+    }
+    const tcopy = e.target.closest(".term-copy");
+    if (tcopy) {
+      const pre = tcopy.closest(".term-drawer")?.querySelector("pre");
+      if (pre && navigator.clipboard) navigator.clipboard.writeText(pre.textContent || "").catch(() => {});
+      tcopy.textContent = "Copied";
+      setTimeout(() => (tcopy.textContent = "Copy"), 1100);
+      return;
+    }
+    const tstep = e.target.closest(".term-step-btn");
+    if (tstep) {
+      const stepEl = tstep.closest(".term-step");
+      const drw = stepEl?.querySelector(".term-drawer");
+      if (drw) {
+        const closed = drw.classList.toggle("hidden");
+        const exp = tstep.querySelector(".t-exp");
+        if (exp) exp.textContent = closed ? "▸" : "▾";
+        const key = tstep.dataset.liveKey;
+        if (key) {
+          if (closed) openLiveToolKeys.delete(key);
+          else openLiveToolKeys.add(key);
+        }
+      }
+      return;
+    }
     const cp = e.target.closest(".copy-btn");
     if (cp) {
       const pre = cp.closest(".code-box, .mermaid-box")?.querySelector("pre");
@@ -1688,5 +2033,8 @@ mod tests {
         assert!(REMOTE_MOBILE_HTML.contains("/api/queue/"));
         assert!(REMOTE_MOBILE_HTML.contains("queue_sync"));
         assert!(REMOTE_MOBILE_HTML.contains("scroll-bottom"));
+        assert!(REMOTE_MOBILE_HTML.contains("term-card"));
+        assert!(REMOTE_MOBILE_HTML.contains("describeToolActionJS"));
+        assert!(REMOTE_MOBILE_HTML.contains("term-out"));
     }
 }

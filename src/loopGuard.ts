@@ -494,6 +494,7 @@ export interface ToolStatusMeta {
   actionTitle?: string;
   outcomeBadge?: string;
   outputPreview?: string;
+  uiOutput?: string;
   softError?: boolean;
   backgrounded?: boolean;
   error?: string;
@@ -817,6 +818,11 @@ export function wrapToolsForResilience(
               }
               const scrubbedRetry = scrubToolReturnValue(retried.value, toolName, hooks);
               const retryOutcome = summarizeToolOutcome(toolName, scrubbedRetry);
+              const retryUiOut = formatToolResultForUi(
+                scrubbedRetry,
+                toolName,
+                decision.toolArgsOverride ?? params,
+              ).slice(0, 2400);
               hooks.onToolStatus?.(
                 `${retryOutcome.status === "error" ? "✗" : "✓"} ${retried.actionTitle} (${(retried.elapsedMs / 1000).toFixed(1)}s)`,
                 {
@@ -828,6 +834,7 @@ export function wrapToolsForResilience(
                   actionTitle: retried.actionTitle,
                   outcomeBadge: retryOutcome.badge || undefined,
                   outputPreview: retryOutcome.preview || undefined,
+                  uiOutput: retryUiOut || undefined,
                   softError: retryOutcome.status === "error",
                   backgrounded: retryOutcome.status === "running",
                 },
@@ -855,6 +862,7 @@ export function wrapToolsForResilience(
         const scrubbedValue = scrubToolReturnValue(result.value, toolName, hooks);
         const outPreview = serializeResultText(scrubbedValue);
         const outcome = summarizeToolOutcome(toolName, scrubbedValue);
+        const uiOut = formatToolResultForUi(scrubbedValue, toolName, params).slice(0, 2400);
         const isSoftErr =
           outcome.status === "error" ||
           /"(?:ok|success)"\s*:\s*false\b|"exit_code"\s*:\s*[1-9]\d*\b/i.test(outPreview);
@@ -870,6 +878,7 @@ export function wrapToolsForResilience(
             actionTitle: result.actionTitle,
             outcomeBadge: outcome.badge || undefined,
             outputPreview: outcome.preview || undefined,
+            uiOutput: uiOut || undefined,
             softError: isSoftErr,
             backgrounded: outcome.status === "running",
             error: isSoftErr ? outcome.preview || outcome.badge || "exit non-zero" : undefined,

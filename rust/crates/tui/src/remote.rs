@@ -130,6 +130,14 @@ struct ActiveToolStatus {
     label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1286,6 +1294,10 @@ async fn run_direct_rust_turn(
                         is_err: false,
                         label: None,
                         preview: None,
+                        command: None,
+                        badge: None,
+                        elapsed_ms: None,
+                        output: None,
                     });
                     let _ = broadcast_tx
                         .send(json!({ "type": "tool_start", "name": name }).to_string());
@@ -1540,6 +1552,10 @@ pub async fn run_remote_server(opts: RemoteServerOpts) -> Result<()> {
                                                 .get("label")
                                                 .and_then(Value::as_str)
                                                 .map(ToString::to_string);
+                                            let command = v
+                                                .get("command")
+                                                .and_then(Value::as_str)
+                                                .map(ToString::to_string);
                                             tail_state.active_turn.lock().await.tools.push(
                                                 ActiveToolStatus {
                                                     name: n.to_string(),
@@ -1547,6 +1563,10 @@ pub async fn run_remote_server(opts: RemoteServerOpts) -> Result<()> {
                                                     is_err: false,
                                                     label,
                                                     preview: None,
+                                                    command,
+                                                    badge: None,
+                                                    elapsed_ms: None,
+                                                    output: None,
                                                 },
                                             );
                                         }
@@ -1561,6 +1581,16 @@ pub async fn run_remote_server(opts: RemoteServerOpts) -> Result<()> {
                                             .get("preview")
                                             .and_then(Value::as_str)
                                             .map(ToString::to_string);
+                                        let badge = v
+                                            .get("badge")
+                                            .and_then(Value::as_str)
+                                            .map(ToString::to_string);
+                                        let elapsed_ms =
+                                            v.get("elapsedMs").and_then(Value::as_u64);
+                                        let output = v
+                                            .get("output")
+                                            .and_then(Value::as_str)
+                                            .map(ToString::to_string);
                                         let mut ab = tail_state.active_turn.lock().await;
                                         if let Some(tl) =
                                             ab.tools.iter_mut().rev().find(|tl| tl.name == n && !tl.done)
@@ -1568,6 +1598,9 @@ pub async fn run_remote_server(opts: RemoteServerOpts) -> Result<()> {
                                             tl.done = true;
                                             tl.is_err = is_err;
                                             tl.preview = preview;
+                                            tl.badge = badge;
+                                            tl.elapsed_ms = elapsed_ms;
+                                            tl.output = output;
                                         }
                                     }
                                     "turn_done" => {
