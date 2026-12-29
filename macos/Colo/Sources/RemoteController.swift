@@ -30,6 +30,7 @@ enum RemoteExecMode: String, CaseIterable {
 
 private struct RemoteStatePayload: Decodable {
     let active: Bool?
+    let pid: Int?
     let port: Int?
     let transport: String?
     let mode: String?
@@ -71,6 +72,7 @@ final class RemoteController: ObservableObject {
 
     private var serverProcess: Process?
     private var pollTimer: Timer?
+    private var externalWatcherTimer: Timer?
     private var stateDirURL: URL
     private var controlToken: String = ""
     private var serverPort: Int = 0
@@ -97,6 +99,48 @@ final class RemoteController: ObservableObject {
         self.activeChatIdProvider = activeChatId
         self.toastHandler = toast
         writeHostStatus()
+        startExternalWatcher()
+    }
+
+    private func startExternalWatcher() {
+        externalWatcherTimer?.invalidate()
+        let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.checkForExternalRemoteSession()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        externalWatcherTimer = timer
+        checkForExternalRemoteSession()
+    }
+
+    private func isPidAlive(_ pid: Int) -> Bool {
+        guard pid > 0 else { return false }
+        return kill(pid_t(pid), 0) == 0
+    }
+
+    private func checkForExternalRemoteSession() {
+        guard !isEnabled, serverProcess == nil else { return }
+        guard let data = try? Data(contentsOf: stateFileURL),
+              let st = try? JSONDecoder().decode(RemoteStatePayload.self, from: data),
+              st.active == true,
+              let pid = st.pid,
+              isPidAlive(pid) else {
+            return
+        }
+        isEnabled = true
+        isStarting = false
+        serverPort = st.port ?? 0
+        controlToken = st.controlToken ?? ""
+        baseURL = st.url ?? ""
+        pairingURL = st.pairingUrl ?? ""
+        pairingExpiresAtMs = st.pairingExpiresAtMs ?? 0
+        isPaired = st.paired ?? false
+        pairedDevice = st.pairedDevice ?? "Phone"
+        blockedAttempts = st.blockedAttempts ?? 0
+        effectiveMode = st.effectiveMode ?? "mirror"
+        startPolling()
+        pollTick()
     }
 
     private var stateFileURL: URL { stateDirURL.appendingPathComponent("remote-state.json") }
@@ -297,6 +341,14 @@ final class RemoteController: ObservableObject {
         if let data = try? Data(contentsOf: stateFileURL),
            let st = try? JSONDecoder().decode(RemoteStatePayload.self, from: data),
            st.active == true {
+            if serverProcess == nil, let pid = st.pid, !isPidAlive(pid) {
+                pollTimer?.invalidate()
+                pollTimer = nil
+                isEnabled = false
+                isStarting = false
+                isPaired = false
+                return
+            }
             isStarting = false
             serverPort = st.port ?? serverPort
             controlToken = st.controlToken ?? controlToken
@@ -313,6 +365,13 @@ final class RemoteController: ObservableObject {
             } else {
                 remainingSeconds = 0
             }
+        } else if serverProcess == nil {
+            pollTimer?.invalidate()
+            pollTimer = nil
+            isEnabled = false
+            isStarting = false
+            isPaired = false
+            return
         }
         checkInbox()
     }

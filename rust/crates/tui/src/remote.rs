@@ -597,6 +597,7 @@ async fn stop_stale_remote_server(data_dir: &Path) {
             }
         })
         .await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
     }
 }
 
@@ -765,12 +766,21 @@ async fn handle_events(State(state): State<RemoteAppState>, headers: HeaderMap) 
         return (StatusCode::UNAUTHORIZED, "Not paired").into_response();
     }
     let rx = state.tx.subscribe();
-    let stream = stream::unfold(rx, |mut rx| async move {
+    let shutdown = state.shutdown_notify.clone();
+    let stream = stream::unfold((rx, shutdown), |(mut rx, shutdown)| async move {
         loop {
-            match rx.recv().await {
-                Ok(payload) => return Some((Ok::<Event, Infallible>(Event::default().data(payload)), rx)),
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return None,
+            tokio::select! {
+                _ = shutdown.notified() => return None,
+                msg = rx.recv() => match msg {
+                    Ok(payload) => {
+                        return Some((
+                            Ok::<Event, Infallible>(Event::default().data(payload)),
+                            (rx, shutdown),
+                        ));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
             }
         }
     });
