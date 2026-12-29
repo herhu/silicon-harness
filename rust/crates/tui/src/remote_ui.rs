@@ -1355,8 +1355,7 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
 
   function stripUntrustedJS(text) {
     return String(text || "")
-      .replace(/<untrusted_tool_output[^>]*>/gi, "")
-      .replace(/<\/untrusted_tool_output>/gi, "")
+      .replace(/<\/?untrusted_tool_(?:output|result)[^>]*>/gi, "")
       .trim();
   }
 

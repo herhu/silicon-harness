@@ -168,8 +168,7 @@ function serializeResultText(res: unknown): string {
 
 function stripUntrustedTags(text: string): string {
   return text
-    .replace(/<untrusted_tool_output[^>]*>/gi, "")
-    .replace(/<\/untrusted_tool_output>/gi, "")
+    .replace(/<\/?untrusted_tool_(?:output|result)[^>]*>/gi, "")
     .trim();
 }
 
@@ -824,11 +823,11 @@ export function wrapToolsForResilience(
                 decision.toolArgsOverride ?? params,
               ).slice(0, 2400);
               hooks.onToolStatus?.(
-                `${retryOutcome.status === "error" ? "✗" : "✓"} ${retried.actionTitle} (${(retried.elapsedMs / 1000).toFixed(1)}s)`,
+                `${retried.actionTitle} (${(retried.elapsedMs / 1000).toFixed(1)}s${retryOutcome.badge && retryOutcome.badge !== "exit 0" ? ` · ${retryOutcome.badge}` : ""})${retryOutcome.preview ? ` → ${retryOutcome.preview}` : ""}`,
                 {
                   callId,
                   toolName,
-                  phase: retryOutcome.status === "error" ? "error" : "done",
+                  phase: "done",
                   elapsedMs: retried.elapsedMs,
                   argPreview: retried.argPreview || undefined,
                   actionTitle: retried.actionTitle,
@@ -867,12 +866,16 @@ export function wrapToolsForResilience(
           outcome.status === "error" ||
           /"(?:ok|success)"\s*:\s*false\b|"exit_code"\s*:\s*[1-9]\d*\b/i.test(outPreview);
         const secStr = (result.elapsedMs / 1000).toFixed(1);
+        const badgeSuffix =
+          outcome.badge && outcome.badge !== "exit 0" ? ` · ${outcome.badge}` : "";
         hooks.onToolStatus?.(
-          `${isSoftErr ? "✗" : "✓"} ${result.actionTitle} (${secStr}s${outcome.badge ? ` · ${outcome.badge}` : ""})${outcome.preview ? ` → ${outcome.preview}` : ""}`,
+          `${result.actionTitle} (${secStr}s${badgeSuffix})${outcome.preview ? ` → ${outcome.preview}` : ""}`,
           {
             callId,
             toolName,
-            phase: isSoftErr ? "error" : "done",
+            // Only hard thrown exceptions / MCP timeouts use phase: "error" so normal
+            // shell non-zero exit codes (e.g. grep/pidof returning exit 1) stay clean.
+            phase: "done",
             elapsedMs: result.elapsedMs,
             argPreview: result.argPreview || undefined,
             actionTitle: result.actionTitle,
@@ -881,7 +884,6 @@ export function wrapToolsForResilience(
             uiOutput: uiOut || undefined,
             softError: isSoftErr,
             backgrounded: outcome.status === "running",
-            error: isSoftErr ? outcome.preview || outcome.badge || "exit non-zero" : undefined,
           },
         );
         hooks.onToolEvent?.({

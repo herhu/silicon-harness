@@ -1570,75 +1570,21 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     toolBlocks.set(callId, { block, reqId });
   };
 
-  let termFeed:
-    | {
-        parent: ReturnType<typeof ctl.createStatus>;
-        items: Map<number, ReturnType<ReturnType<typeof ctl.createStatus>["addSubStatus"]>>;
-        finished: Set<number>;
-        total: number;
-        done: number;
-        errors: number;
-        bg: number;
-        startedAtMs: number;
-      }
-    | undefined;
-  const updateTermFeedHeader = () => {
-    if (!termFeed) return;
-    const totalSec = ((Date.now() - termFeed.startedAtMs) / 1000).toFixed(1);
-    const running = Math.max(0, termFeed.total - termFeed.done - termFeed.errors - termFeed.bg);
-    const parts: string[] = [];
-    if (termFeed.done > 0) parts.push(`${termFeed.done} ✓`);
-    if (termFeed.bg > 0) parts.push(`${termFeed.bg} bg`);
-    if (termFeed.errors > 0) parts.push(`${termFeed.errors} err`);
-    if (running > 0) parts.push(`${running} running`);
-    const summary = parts.length ? parts.join(" · ") : "running";
-    const status: "loading" | "done" | "error" =
-      running > 0
-        ? "loading"
-        : termFeed.errors > 0 && termFeed.errors === termFeed.total
-          ? "error"
-          : "done";
-    try {
-      termFeed.parent.setState({
-        status,
-        text: `💻 Terminal · ${termFeed.total} step${termFeed.total === 1 ? "" : "s"} (${summary} · ${totalSec}s)`,
-      });
-    } catch {
-      // Ignore
-    }
-  };
-  const ensureTermFeedSub = (
+  const toolLineMap = new Map<number, ReturnType<typeof ctl.createStatus>>();
+  const upsertToolLine = (
     callId: number,
-    initialStatus: "loading" | "done" | "error",
+    status: "loading" | "done" | "error",
     text: string,
   ) => {
     try {
-      if (!termFeed) {
-        const parent = ctl.createStatus({
-          status: "loading",
-          text: "💻 Terminal · 1 step (1 running)",
-        });
-        termFeed = {
-          parent,
-          items: new Map(),
-          finished: new Set(),
-          total: 0,
-          done: 0,
-          errors: 0,
-          bg: 0,
-          startedAtMs: Date.now(),
-        };
-      }
-      const existing = termFeed.items.get(callId);
+      const existing = toolLineMap.get(callId);
       if (existing) {
-        existing.setState({ status: initialStatus, text });
+        existing.setState({ status, text });
         return existing;
       }
-      const sub = termFeed.parent.addSubStatus({ status: initialStatus, text });
-      termFeed.items.set(callId, sub);
-      termFeed.total++;
-      updateTermFeedHeader();
-      return sub;
+      const created = ctl.createStatus({ status, text });
+      toolLineMap.set(callId, created);
+      return created;
     } catch {
       return undefined;
     }
@@ -1713,7 +1659,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           emitRemoteEvent({
             type: "tool_end",
             name: toolName,
-            isErr: phase === "error",
+            isErr: phase === "error" || Boolean(meta?.softError),
             preview: meta?.outputPreview,
             badge: meta?.outcomeBadge,
             elapsedMs: meta?.elapsedMs,
@@ -1739,25 +1685,20 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
       if (meta?.callId !== undefined) {
         if (phase === "running") {
-          ensureTermFeedSub(meta.callId, "loading", `${actionTitle} (${sec}s)`);
+          upsertToolLine(meta.callId, "loading", `${actionTitle} (${sec}s)`);
         } else {
+          // Never prepend ✓/✗ — LM Studio's StatusStepState draws the single crisp status icon.
           const isBg = Boolean(meta.backgrounded);
-          const isErr = phase === "error";
-          const badge = meta.outcomeBadge ? ` · ${meta.outcomeBadge}` : "";
+          const isHardErr = phase === "error";
+          const showBadge = meta.outcomeBadge && meta.outcomeBadge !== "exit 0";
+          const badge = showBadge ? ` · ${meta.outcomeBadge}` : "";
           const arrow = meta.outputPreview ? ` → ${meta.outputPreview}` : "";
-          const subText = isBg
-            ? `⏳ ${actionTitle} (${sec}s${badge})${arrow}`
-            : isErr
-              ? `✗ ${actionTitle} (${sec}s${badge})${arrow}`
-              : `✓ ${actionTitle} (${sec}s${badge})${arrow}`;
-          ensureTermFeedSub(meta.callId, isErr ? "error" : "done", subText);
-          if (termFeed && !termFeed.finished.has(meta.callId)) {
-            termFeed.finished.add(meta.callId);
-            if (isBg) termFeed.bg++;
-            else if (isErr) termFeed.errors++;
-            else termFeed.done++;
-          }
-          updateTermFeedHeader();
+          const prefix = isBg ? "⏳ " : "";
+          upsertToolLine(
+            meta.callId,
+            isHardErr ? "error" : "done",
+            `${prefix}${actionTitle} (${sec}s${badge})${arrow}`,
+          );
         }
       }
 
@@ -2644,7 +2585,6 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         if (fragment.reasoningType === "none") {
           thinkingBlock = undefined;
           if (!activeBlock) {
-            termFeed = undefined;
             activeToolResultBlock = undefined;
           }
           mainBlock().appendText(fragment.content, { tokensCount: fragment.tokensCount });
@@ -2727,7 +2667,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
             // Ignore
           }
         }
-        ensureTermFeedSub(callId, "loading", `${actionTitle} (0s)`);
+        upsertToolLine(callId, "loading", `${actionTitle} (0s)`);
         const remoteCmd =
           typeof argsObj.command === "string"
             ? argsObj.command.slice(0, 400)

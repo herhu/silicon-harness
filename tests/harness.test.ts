@@ -399,7 +399,7 @@ describe("Accuracy & KV protection: loop recovery alternation, inline 16KB tool 
       status: "completed",
       jobId: "job_1",
       exitCode: 0,
-      output: "<untrusted_tool_output tool=\"sh_exec\">\n===\n14892\n</untrusted_tool_output>",
+      output: '<untrusted_tool_result tool="sh_exec">\n===\n14892\n</untrusted_tool_result>',
     });
     assert.equal(outcome.status, "ok");
     assert.equal(outcome.badge, "exit 0");
@@ -410,7 +410,7 @@ describe("Accuracy & KV protection: loop recovery alternation, inline 16KB tool 
         status: "completed",
         jobId: "job_1",
         exitCode: 0,
-        output: "<untrusted_tool_output>14892</untrusted_tool_output>",
+        output: '<untrusted_tool_result tool="sh_exec">14892</untrusted_tool_result>',
       },
       "sh_exec",
       { command: "adb shell pidof com.msandroid.mobile" },
@@ -418,7 +418,7 @@ describe("Accuracy & KV protection: loop recovery alternation, inline 16KB tool 
     assert.ok(transcript.includes("$ adb shell pidof com.msandroid.mobile"));
     assert.ok(transcript.includes("[exit 0 · completed · job_1]"));
     assert.ok(transcript.includes("14892"));
-    assert.ok(!transcript.includes("untrusted_tool_output"));
+    assert.ok(!transcript.includes("untrusted_tool_result"));
   });
 
   it("compacts long tool histories preserving objective & recent tail without losing fidelity", () => {
