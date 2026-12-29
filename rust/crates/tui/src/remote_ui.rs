@@ -1,5 +1,6 @@
 /// Self-contained mobile-first dark-obsidian PWA served directly by `silicon-harness --remote`.
-/// Zero external CDNs, zero build step — works offline over Wi-Fi LAN or Cloudflare Tunnel.
+/// Supports rich Markdown (headings, lists, task items, blockquotes, GFM tables, safe links,
+/// code blocks with Copy) and lazy-loaded, cached dark-themed Mermaid diagrams (`securityLevel: "strict"`).
 pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -89,31 +90,104 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     background: rgba(56,189,248,0.2); border: 1px solid rgba(56,189,248,0.34);
     font-size: 14px; line-height: 1.45; white-space: pre-wrap; word-break: break-word;
   }
-  .msg-asst-wrap { display: flex; flex-direction: column; gap: 6px; max-width: 94%; align-self: flex-start; }
+  .msg-asst-wrap { display: flex; flex-direction: column; gap: 6px; max-width: 96%; width: fit-content; align-self: flex-start; min-width: 0; }
   .msg-asst {
-    padding: 10px 13px; border-radius: 16px 16px 16px 4px;
+    padding: 11px 14px; border-radius: 16px 16px 16px 4px;
     background: rgba(255,255,255,0.045); border: 1px solid var(--border);
-    font-size: 14px; line-height: 1.5; word-break: break-word;
+    font-size: 14px; line-height: 1.52; word-break: break-word; max-width: 100%; overflow: hidden;
   }
+  /* --- Rich Markdown Typography --- */
   .msg-asst p { margin: 0 0 8px; }
   .msg-asst p:last-child { margin-bottom: 0; }
+  .msg-asst h1, .msg-asst h2, .msg-asst h3, .msg-asst h4 {
+    margin: 12px 0 6px; font-weight: 650; line-height: 1.3; color: #FFFFFF;
+  }
+  .msg-asst h1:first-child, .msg-asst h2:first-child, .msg-asst h3:first-child, .msg-asst h4:first-child {
+    margin-top: 0;
+  }
+  .msg-asst h1 { font-size: 17px; padding-bottom: 4px; border-bottom: 1px solid rgba(255,255,255,0.12); }
+  .msg-asst h2 { font-size: 15.5px; padding-bottom: 3px; border-bottom: 1px solid rgba(255,255,255,0.08); }
+  .msg-asst h3 { font-size: 14.5px; color: #E2E8F0; }
+  .msg-asst h4 { font-size: 13.5px; color: #CBD5E1; text-transform: uppercase; letter-spacing: 0.03em; }
+  .msg-asst hr {
+    border: none; border-top: 1px solid rgba(255,255,255,0.12); margin: 10px 0;
+  }
+  .msg-asst blockquote {
+    margin: 8px 0; padding: 7px 11px;
+    border-left: 3px solid var(--sky);
+    background: rgba(56,189,248,0.08);
+    border-radius: 0 8px 8px 0;
+    color: #CBD5E1;
+  }
+  .msg-asst ul, .msg-asst ol {
+    margin: 6px 0 8px; padding-left: 20px;
+  }
+  .msg-asst li { margin: 3px 0; }
+  .msg-asst li.task { list-style: none; margin-left: -16px; display: flex; gap: 7px; align-items: flex-start; }
+  .msg-asst .chk {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 15px; height: 15px; border-radius: 4px; margin-top: 2px; flex-shrink: 0;
+    font-size: 11px; font-weight: 700;
+    border: 1px solid rgba(255,255,255,0.28); color: transparent;
+  }
+  .msg-asst .chk.done {
+    background: rgba(46,232,182,0.22); border-color: var(--emerald); color: var(--emerald);
+  }
+  .msg-asst a {
+    color: var(--sky); text-decoration: underline; text-decoration-color: rgba(56,189,248,0.45);
+    word-break: break-all;
+  }
+  .msg-asst del { color: var(--muted); text-decoration: line-through; }
   .msg-asst code.inline {
     background: rgba(255,255,255,0.09); padding: 1px 5px; border-radius: 5px;
     font-size: 12.5px; color: #A7F3D0;
   }
-  .code-box {
+  .md-table-wrap {
+    margin: 8px 0; overflow-x: auto; -webkit-overflow-scrolling: touch;
+    border-radius: 10px; border: 1px solid rgba(255,255,255,0.12);
+    background: #080A0E; max-width: 100%;
+  }
+  .md-table {
+    width: 100%; border-collapse: collapse; font-size: 12.5px; min-width: 240px;
+  }
+  .md-table th, .md-table td {
+    padding: 7px 10px; border-bottom: 1px solid rgba(255,255,255,0.08);
+    text-align: left; vertical-align: top;
+  }
+  .md-table th {
+    background: rgba(255,255,255,0.06); color: #E2E8F0; font-weight: 600; white-space: nowrap;
+  }
+  .md-table tr:last-child td { border-bottom: none; }
+  .code-box, .mermaid-box {
     margin: 8px 0; border-radius: 10px; overflow: hidden;
-    background: #050608; border: 1px solid rgba(255,255,255,0.1);
+    background: #050608; border: 1px solid rgba(255,255,255,0.12);
+    max-width: 100%;
   }
   .code-hdr {
-    display: flex; justify-content: space-between; align-items: center;
-    padding: 5px 10px; background: rgba(255,255,255,0.05);
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    padding: 5px 10px; background: rgba(255,255,255,0.055);
     font-size: 11px; color: var(--muted);
   }
-  .copy-btn {
-    background: none; border: none; color: var(--emerald); font-size: 11px; font-weight: 600; cursor: pointer; padding: 2px 6px;
+  .code-actions { display: inline-flex; align-items: center; gap: 6px; }
+  .hdr-btn {
+    background: none; border: none; color: var(--emerald); font-size: 11px; font-weight: 600;
+    cursor: pointer; padding: 2px 6px; border-radius: 5px;
   }
-  .code-box pre { margin: 0; padding: 10px; overflow-x: auto; font-size: 12px; color: #A7F3D0; line-height: 1.45; }
+  .hdr-btn.sec { color: var(--sky); }
+  .hdr-btn:active { background: rgba(255,255,255,0.08); }
+  .code-box pre, .mermaid-box pre {
+    margin: 0; padding: 10px; overflow-x: auto; font-size: 12px; color: #A7F3D0; line-height: 1.45;
+  }
+  .mermaid-svg {
+    padding: 12px; overflow-x: auto; -webkit-overflow-scrolling: touch;
+    background: #050608; text-align: center;
+  }
+  .mermaid-svg svg {
+    max-width: 100%; height: auto; display: inline-block;
+  }
+  .mermaid-status {
+    padding: 10px 12px; font-size: 12px; color: var(--muted); text-align: center;
+  }
   .think-btn {
     align-self: flex-start; display: inline-flex; align-items: center; gap: 6px;
     padding: 5px 10px; border-radius: 10px; font-size: 12px;
@@ -287,6 +361,95 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   let liveTools = [];
   let es = null;
 
+  // --- Lazy-loaded Mermaid v11 engine with SVG cache ---
+  let mermaidPromise = null;
+  let mermaidReady = false;
+  let mermaidSeq = 0;
+  const mermaidSvgCache = new Map();
+
+  function loadMermaid() {
+    if (mermaidReady && window.mermaid) return Promise.resolve(window.mermaid);
+    if (mermaidPromise) return mermaidPromise;
+    mermaidPromise = new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js";
+      s.async = true;
+      s.onload = () => {
+        try {
+          window.mermaid.initialize({
+            startOnLoad: false,
+            securityLevel: "strict",
+            theme: "dark",
+            themeVariables: {
+              background: "#050608",
+              primaryColor: "#141720",
+              primaryTextColor: "#F4F7FC",
+              primaryBorderColor: "#2EE8B6",
+              lineColor: "#38BDF8",
+              secondaryColor: "#1B2030",
+              tertiaryColor: "#0D0F14",
+              fontFamily: "-apple-system, BlinkMacSystemFont, SF Pro Text, sans-serif"
+            }
+          });
+          mermaidReady = true;
+          resolve(window.mermaid);
+        } catch (err) {
+          reject(err);
+        }
+      };
+      s.onerror = () => reject(new Error("mermaid offline"));
+      document.head.appendChild(s);
+    });
+    return mermaidPromise;
+  }
+
+  async function renderMermaidBoxes(root) {
+    const boxes = (root || chatEl).querySelectorAll(".mermaid-box[data-rendered='0']");
+    if (!boxes.length) return;
+    let mm = null;
+    try {
+      mm = await loadMermaid();
+    } catch {
+      for (const box of boxes) {
+        box.dataset.rendered = "err";
+        const svgDiv = box.querySelector(".mermaid-svg");
+        const pre = box.querySelector("pre");
+        if (svgDiv) svgDiv.classList.add("hidden");
+        if (pre) pre.classList.remove("hidden");
+      }
+      return;
+    }
+    for (const box of boxes) {
+      const pre = box.querySelector("pre");
+      const svgDiv = box.querySelector(".mermaid-svg");
+      const toggleBtn = box.querySelector(".mm-toggle");
+      if (!pre || !svgDiv) continue;
+      const code = pre.textContent || "";
+      if (!code.trim()) continue;
+      if (mermaidSvgCache.has(code)) {
+        svgDiv.innerHTML = mermaidSvgCache.get(code);
+        box.dataset.rendered = "1";
+        continue;
+      }
+      try {
+        const id = "mm-colo-" + (++mermaidSeq);
+        const out = await mm.render(id, code);
+        if (out && out.svg) {
+          mermaidSvgCache.set(code, out.svg);
+          svgDiv.innerHTML = out.svg;
+          box.dataset.rendered = "1";
+          if (toggleBtn) toggleBtn.classList.remove("hidden");
+        }
+      } catch {
+        // Invalid syntax or partial diagram: cleanly show raw source instead of error SVG
+        box.dataset.rendered = "err";
+        svgDiv.classList.add("hidden");
+        pre.classList.remove("hidden");
+        if (toggleBtn) toggleBtn.classList.add("hidden");
+      }
+    }
+  }
+
   function drawPet() {
     const ctx = petCanvas.getContext("2d");
     ctx.clearRect(0, 0, 16, 16);
@@ -324,26 +487,183 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
-  function renderMd(raw) {
-    const parts = String(raw || "").split(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g);
-    let html = "";
-    for (let i = 0; i < parts.length; i++) {
-      if (i % 3 === 0) {
-        const block = parts[i].trim();
-        if (!block) continue;
-        const formatted = esc(block)
-          .replace(/`([^`\n]+)`/g, '<code class="inline mono">$1</code>')
-          .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
-          .replace(/\n/g, '<br>');
-        html += `<p>${formatted}</p>`;
-      } else if (i % 3 === 1) {
-        const lang = esc(parts[i] || "code");
-        const code = parts[i + 1] || "";
-        html += `<div class="code-box"><div class="code-hdr mono"><span>${lang}</span><button type="button" class="copy-btn">Copy</button></div><pre class="mono">${esc(code)}</pre></div>`;
+  function renderInline(raw) {
+    // Extract inline code spans first so markdown chars inside backticks stay literal
+    const codeSpans = [];
+    let s = String(raw || "").replace(/`([^`\n]+)`/g, (_, c) => {
+      codeSpans.push(`<code class="inline mono">${esc(c)}</code>`);
+      return `\x00IC${codeSpans.length - 1}\x00`;
+    });
+    s = esc(s);
+    // Safe http/https links only
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+      '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/__([^_\n]+)__/g, "<strong>$1</strong>");
+    s = s.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
+    s = s.replace(/(^|[^\*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+    s = s.replace(/\x00IC(\d+)\x00/g, (_, idx) => codeSpans[Number(idx)] || "");
+    return s;
+  }
+
+  function splitTableRow(line) {
+    let t = line.trim();
+    if (t.startsWith("|")) t = t.slice(1);
+    if (t.endsWith("|")) t = t.slice(0, -1);
+    return t.split("|").map(c => c.trim());
+  }
+
+  function isTableSep(line) {
+    const t = line.trim();
+    if (!t.includes("-")) return false;
+    return /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$/.test(t);
+  }
+
+  function renderBlocks(text, fences) {
+    const lines = text.split("\n");
+    const out = [];
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i];
+      const trimmed = line.trim();
+
+      if (!trimmed) { i++; continue; }
+
+      // Placeholder for fenced code / mermaid block
+      const fm = /^\x00FC(\d+)\x00$/.exec(trimmed);
+      if (fm) {
+        out.push(fences[Number(fm[1])] || "");
+        i++; continue;
+      }
+
+      // Horizontal rule
+      if (/^(\*{3,}|-{3,}|_{3,})$/.test(trimmed)) {
+        out.push("<hr>");
+        i++; continue;
+      }
+
+      // Headings h1..h4
+      const hm = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+      if (hm) {
+        const lvl = hm[1].length;
+        out.push(`<h${lvl}>${renderInline(hm[2])}</h${lvl}>`);
+        i++; continue;
+      }
+
+      // Blockquote
+      if (trimmed.startsWith(">")) {
+        const bq = [];
+        while (i < lines.length && lines[i].trim().startsWith(">")) {
+          bq.push(renderInline(lines[i].trim().replace(/^>\s?/, "")));
+          i++;
+        }
+        out.push(`<blockquote>${bq.join("<br>")}</blockquote>`);
+        continue;
+      }
+
+      // GFM Table
+      if (trimmed.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+        const headers = splitTableRow(lines[i]);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].trim().includes("|") && lines[i].trim() !== "") {
+          rows.push(splitTableRow(lines[i]));
+          i++;
+        }
+        let tbl = '<div class="md-table-wrap"><table class="md-table"><thead><tr>';
+        for (const h of headers) tbl += `<th>${renderInline(h)}</th>`;
+        tbl += "</tr></thead><tbody>";
+        for (const row of rows) {
+          tbl += "<tr>";
+          for (let c = 0; c < headers.length; c++) tbl += `<td>${renderInline(row[c] || "")}</td>`;
+          tbl += "</tr>";
+        }
+        tbl += "</tbody></table></div>";
+        out.push(tbl);
+        continue;
+      }
+
+      // Unordered / Task list
+      if (/^[-*•]\s+/.test(trimmed)) {
+        let ul = "<ul>";
+        while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
+          const item = lines[i].trim().replace(/^[-*•]\s+/, "");
+          const tm = /^\[(x|X| )\]\s+(.*)$/.exec(item);
+          if (tm) {
+            const done = tm[1].toLowerCase() === "x";
+            ul += `<li class="task"><span class="chk${done ? " done" : ""}">${done ? "✓" : ""}</span><span>${renderInline(tm[2])}</span></li>`;
+          } else {
+            ul += `<li>${renderInline(item)}</li>`;
+          }
+          i++;
+        }
+        ul += "</ul>";
+        out.push(ul);
+        continue;
+      }
+
+      // Ordered list
+      if (/^\d+\.\s+/.test(trimmed)) {
+        let ol = "<ol>";
+        while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+          const item = lines[i].trim().replace(/^\d+\.\s+/, "");
+          ol += `<li>${renderInline(item)}</li>`;
+          i++;
+        }
+        ol += "</ol>";
+        out.push(ol);
+        continue;
+      }
+
+      // Regular paragraph
+      const para = [];
+      while (i < lines.length) {
+        const cur = lines[i].trim();
+        if (!cur || /^\x00FC\d+\x00$/.test(cur) || /^(#{1,4})\s+/.test(cur) ||
+            cur.startsWith(">") || /^[-*•]\s+/.test(cur) || /^\d+\.\s+/.test(cur) ||
+            /^(\*{3,}|-{3,}|_{3,})$/.test(cur) ||
+            (cur.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1]))) {
+          break;
+        }
+        para.push(renderInline(lines[i]));
         i++;
       }
+      if (para.length) out.push(`<p>${para.join("<br>")}</p>`);
     }
-    return html || `<p>${esc(raw)}</p>`;
+    return out.join("");
+  }
+
+  function renderMd(raw) {
+    const fences = [];
+    // Only extract CLOSED fenced blocks (safe during live streaming)
+    const replaced = String(raw || "").replace(/```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)```/g, (_, lang, code) => {
+      const cleanLang = (lang || "").trim().toLowerCase();
+      const idx = fences.length;
+      if (cleanLang === "mermaid") {
+        const cached = mermaidSvgCache.get(code);
+        fences.push(
+          `<div class="mermaid-box" data-rendered="${cached ? "1" : "0"}">` +
+          `<div class="code-hdr mono"><span>mermaid</span><span class="code-actions">` +
+          `<button type="button" class="hdr-btn sec mm-toggle${cached ? "" : " hidden"}">Source</button>` +
+          `<button type="button" class="hdr-btn copy-btn">Copy</button>` +
+          `</span></div>` +
+          `<div class="mermaid-svg">${cached || '<div class="mermaid-status mono">Rendering diagram…</div>'}</div>` +
+          `<pre class="mono hidden">${esc(code)}</pre>` +
+          `</div>`
+        );
+      } else {
+        fences.push(
+          `<div class="code-box">` +
+          `<div class="code-hdr mono"><span>${esc(cleanLang || "code")}</span>` +
+          `<button type="button" class="hdr-btn copy-btn">Copy</button></div>` +
+          `<pre class="mono">${esc(code)}</pre>` +
+          `</div>`
+        );
+      }
+      return `\n\x00FC${idx}\x00\n`;
+    });
+    return renderBlocks(replaced, fences) || `<p>${esc(raw)}</p>`;
   }
 
   function showGate(code, title, desc, isInfo) {
@@ -433,6 +753,7 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
       box.className = "msg-asst";
       box.innerHTML = renderMd(text);
       wrap.appendChild(box);
+      renderMermaidBoxes(box);
     }
     chatEl.appendChild(wrap);
     chatEl.scrollTop = chatEl.scrollHeight;
@@ -460,6 +781,7 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
         chatEl.appendChild(tr);
       }
     }
+    renderMermaidBoxes(chatEl);
     chatEl.scrollTop = chatEl.scrollHeight;
   }
 
@@ -501,6 +823,7 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
       box.className = "msg-asst";
       box.innerHTML = renderMd(liveTextBuf);
       w.appendChild(box);
+      renderMermaidBoxes(box);
     }
     chatEl.scrollTop = chatEl.scrollHeight;
   }
@@ -508,10 +831,7 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   function connectSSE() {
     if (es) es.close();
     es = new EventSource("/api/events");
-    es.onopen = () => {
-      // Catch up immediately whenever Safari wakes or reconnects SSE
-      loadState();
-    };
+    es.onopen = () => { loadState(); };
     es.onmessage = (e) => {
       try {
         const ev = JSON.parse(e.data);
@@ -568,7 +888,6 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     applyMode(data.effectiveMode || "mirror", Boolean(data.screenLocked));
     applyHud(data.hud);
 
-    // Always reconcile from server truth so finished turns appear immediately after iOS wake
     const serverStreaming = Boolean(data.isStreaming);
     renderMessages(data.messages || []);
     if (serverStreaming && data.activeTurn) {
@@ -629,7 +948,6 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     }
   }
 
-  // --- Interactive `/` Slash Command Popover ---
   function hideSlash() { slashPop.classList.add("hidden"); slashPop.innerHTML = ""; }
   function renderSlash() {
     const val = inputEl.value;
@@ -658,10 +976,22 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   chatEl.addEventListener("click", (e) => {
     const cp = e.target.closest(".copy-btn");
     if (cp) {
-      const pre = cp.closest(".code-box")?.querySelector("pre");
+      const pre = cp.closest(".code-box, .mermaid-box")?.querySelector("pre");
       if (pre && navigator.clipboard) navigator.clipboard.writeText(pre.textContent || "").catch(() => {});
       cp.textContent = "Copied";
       setTimeout(() => (cp.textContent = "Copy"), 1100);
+      return;
+    }
+    const tg = e.target.closest(".mm-toggle");
+    if (tg) {
+      const box = tg.closest(".mermaid-box");
+      if (!box) return;
+      const svgDiv = box.querySelector(".mermaid-svg");
+      const pre = box.querySelector("pre");
+      const showingSource = !pre.classList.contains("hidden");
+      pre.classList.toggle("hidden", showingSource);
+      svgDiv.classList.toggle("hidden", !showingSource);
+      tg.textContent = showingSource ? "Source" : "Diagram";
     }
   });
 
@@ -706,3 +1036,18 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
 </body>
 </html>
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_html_includes_markdown_mermaid_and_slash_menu() {
+        assert!(REMOTE_MOBILE_HTML.contains(".md-table"));
+        assert!(REMOTE_MOBILE_HTML.contains("blockquote"));
+        assert!(REMOTE_MOBILE_HTML.contains("securityLevel: \"strict\""));
+        assert!(REMOTE_MOBILE_HTML.contains("mermaid@11/dist/mermaid.min.js"));
+        assert!(REMOTE_MOBILE_HTML.contains("mermaidSvgCache"));
+        assert!(REMOTE_MOBILE_HTML.contains("slash-pop"));
+    }
+}
