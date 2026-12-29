@@ -307,16 +307,14 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   .slash-item:active, .slash-item.active { background: rgba(56,189,248,0.16); }
   .slash-cmd { color: var(--emerald); font-weight: 600; flex-shrink: 0; }
   .slash-desc { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .chips {
-    display: flex; gap: 6px; overflow-x: auto; padding-bottom: 8px; scrollbar-width: none;
+  .stop-btn {
+    width: 38px; height: 38px; border-radius: 999px;
+    background: rgba(251,113,133,0.18); border: 1px solid rgba(251,113,133,0.42);
+    color: #FECDD3; font-size: 14px; line-height: 1;
+    display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer; flex-shrink: 0;
   }
-  .chips::-webkit-scrollbar { display: none; }
-  .chip {
-    padding: 5px 11px; border-radius: 99px; font-size: 12px; white-space: nowrap; flex-shrink: 0;
-    background: rgba(255,255,255,0.06); border: 1px solid var(--border); color: var(--text); cursor: pointer;
-  }
-  .chip.approve { background: rgba(46,232,182,0.14); border-color: rgba(46,232,182,0.34); color: var(--emerald); }
-  .chip.stop { background: rgba(251,113,133,0.16); border-color: rgba(251,113,133,0.36); color: #FECDD3; }
+  .stop-btn:active { background: rgba(251,113,133,0.34); }
   form.composer { display: flex; gap: 8px; align-items: center; }
   #input {
     flex: 1; min-width: 0; border-radius: 99px; padding: 10px 15px; font-size: 15px;
@@ -384,16 +382,9 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   <footer id="footer" class="footer hidden">
     <div id="slash-pop" class="slash-pop hidden" role="listbox" aria-label="Slash commands"></div>
     <div id="queue-tray" class="queue-tray hidden"></div>
-    <div class="chips mono">
-      <button type="button" class="chip approve" data-send="/approve">/approve</button>
-      <button type="button" class="chip" data-insert="/plan ">/plan</button>
-      <button type="button" class="chip" data-send="/sleep">/sleep</button>
-      <button type="button" class="chip" data-send="/compact">/compact</button>
-      <button type="button" class="chip" data-send="/status">/status</button>
-      <button type="button" id="stop-btn" class="chip stop hidden">■ Stop</button>
-    </div>
     <form id="form" class="composer">
       <input id="input" type="text" autocomplete="off" autocapitalize="sentences" placeholder="Message or type / for commands…" />
+      <button type="button" id="stop-btn" class="stop-btn hidden" aria-label="Stop" title="Stop current turn">■</button>
       <button id="send" type="submit">Send</button>
     </form>
   </footer>
@@ -782,6 +773,7 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
 
   function updateComposerBusyUI() {
     const busy = isModelBusyUI();
+    stopBtn.classList.toggle("hidden", !busy);
     sendBtn.textContent = busy ? "Queue" : "Send";
     sendBtn.classList.toggle("queue-mode", busy);
     inputEl.placeholder = busy
@@ -1555,10 +1547,6 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     }
   });
 
-  document.querySelectorAll(".chip[data-send]").forEach(b => b.onclick = () => sendMessage(b.dataset.send));
-  document.querySelectorAll(".chip[data-insert]").forEach(b => b.onclick = () => {
-    inputEl.value = b.dataset.insert; inputEl.focus(); hideSlash();
-  });
   stopBtn.onclick = async () => {
     await fetch("/api/stop", { method: "POST", credentials: "same-origin" }).catch(() => {});
     setStreaming(false);
