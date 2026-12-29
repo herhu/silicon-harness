@@ -7,9 +7,9 @@
 <p><strong>Fast, KV-cache-friendly agent harness for LM Studio Desktop &amp; LM Studio Bionic</strong> — powered by a persistent Pure Rust Tokio daemon and native macOS Dynamic Island HUD.</p>
 
 <p>
-  <a href="https://github.com/herhu/silicon-harness/releases/tag/v4.3.2"><img src="https://img.shields.io/badge/release-v4.3.2-2EE8B6?style=flat-square&amp;labelColor=0E1320" alt="Release v4.3.2" /></a>
+  <a href="https://github.com/herhu/silicon-harness/releases/tag/v4.4.0"><img src="https://img.shields.io/badge/release-v4.4.0-2EE8B6?style=flat-square&amp;labelColor=0E1320" alt="Release v4.4.0" /></a>
   <a href="https://lmstudio.ai/hernanhumana/silicon-harness"><img src="https://img.shields.io/badge/LM%20Studio-hernanhumana%2Fsilicon--harness-38BDF8?style=flat-square&amp;labelColor=0E1320" alt="LM Studio Hub" /></a>
-  <a href="https://github.com/herhu/harness-compact"><img src="https://img.shields.io/badge/engine-Rust%20Tokio%20daemon-A855F7?style=flat-square&amp;labelColor=0E1320" alt="Rust Engine" /></a>
+  <a href="https://github.com/herhu/silicon-harness/tree/main/rust"><img src="https://img.shields.io/badge/engine-Rust%20Tokio%20daemon-A855F7?style=flat-square&amp;labelColor=0E1320" alt="Rust Engine" /></a>
   <img src="https://img.shields.io/badge/platform-macOS%2014%2B%20%C2%B7%20Linux%20%C2%B7%20Windows-94A3B8?style=flat-square&amp;labelColor=0E1320" alt="Platforms" />
   <a href="https://github.com/herhu/silicon-harness/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-475569?style=flat-square&amp;labelColor=0E1320" alt="MIT License" /></a>
 </p>
@@ -45,15 +45,27 @@
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    LMS["LM Studio Desktop"] -->|"predictionLoopHandler"| Plugin["silicon-harness plugin\n(/plan /project /explore /sleep /colo)"]
-    Bionic["LM Studio Bionic"] -->|"stdio MCP (--mcp)"| Rust["Rust Engine\nharness-compact"]
-    Plugin -->|"warm NDJSON (--daemon)"| Rust
-    Rust --> State[("Shared Local State\n~/.silicon-harness/\nmemory.sqlite · live-hud*.json · plans/")]
-    State --> Colo["Colo.app\n(macOS 14+ Dynamic Island)"]
-    LMS -. "conversations + server-logs" .-> Colo
-    Bionic -. "ng-sessions.sqlite + server-logs" .-> Colo
+Everything lives in one self-contained repository (`rust/` + `src/` + `macos/Colo/`):
+
+```text
+┌───────────────────┐   predictionLoopHandler   ┌────────────────────────────────────┐
+│ LM Studio Desktop │ ────────────────────────► │ silicon-harness plugin (TS bridge) │
+└───────────────────┘                           │ /plan /project /explore /sleep     │
+         ┆ conversations + server-logs          └─────────────────┬──────────────────┘
+         ┆                                                        │ warm NDJSON (--daemon)
+         ┆                                                        ▼
+┌───────────────────┐     stdio MCP (--mcp)     ┌────────────────────────────────────┐
+│ LM Studio Bionic  │ ────────────────────────► │ Rust Engine  (rust/)               │
+└───────────────────┘                           │ compaction · tools · FTS5 memory   │
+         ┆ ng-sessions.sqlite + server-logs     └─────────────────┬──────────────────┘
+         ┆                                                        ▼
+         ┆                                      ┌────────────────────────────────────┐
+         ┆                                      │ Shared Local State                 │
+         ┆                                      │ ~/.silicon-harness/                │
+         ┆                                      │ memory.sqlite · live-hud*.json     │
+         ┆                                      └─────────────────┬──────────────────┘
+         └────────────────────────────────────────────────────────┼──► Colo.app
+                                                                       (macOS 14+ HUD & Pet)
 ```
 
 ---
@@ -88,26 +100,25 @@ Head-to-head comparison of an **unharnessed local loop** vs **Silicon Harness** 
 
 ## Quick Start
 
-### 1. Install the LM Studio Plugin
+**All-in-one package — no second repo, no Rust/Cargo required.**
+
+### 1. Install the LM Studio Plugin *(Auto-installs Rust Engine)*
 Search **`hernanhumana/silicon-harness`** in LM Studio Plugins, or run:
 
 ```bash
 lms get hernanhumana/silicon-harness
 ```
 
-Enable it and start chatting. Without the optional Rust binary, compaction, `/plan`, `/project`, `/learn`, `/explore`, `/rescue`, loop-breaking, and `sh_read` work via the built-in TypeScript fallback.
+Enable it and start chatting. On **macOS &amp; Linux**, the plugin automatically downloads the **SHA-256 verified prebuilt Rust binary** (`silicon-harness-macos-arm64`, `macos-x86_64`, or `linux-x86_64`) from GitHub Releases into `~/.silicon-harness/bin/silicon-harness` on first run (`autoDownloadRustEngine`, default `true`).
 
-### 2. Build the Optional Rust Turbo Engine *(Recommended)*
-Unlocks parallel Tokio tool execution, auto-backgrounding past 20s, FuzzyCascade editing, SQLite FTS5 Sleep Memory, and the `--mcp` server for LM Studio Bionic:
+*(Prefer manual install or building from source right inside this repo?)*
 
 ```bash
-git clone https://github.com/herhu/harness-compact ~/projects/harness-compact
-cd ~/projects/harness-compact && cargo build --release --bin silicon-harness
+bash scripts/install-rust-engine.sh                 # download prebuilt (zero Cargo)
+bash scripts/install-rust-engine.sh --from-source   # compile rust/ locally with Cargo
 ```
 
-Auto-discovered immediately (or override with `SILICON_HARNESS_BIN=/path/to/silicon-harness`).
-
-### 3. Install Colo on macOS 14+ *(Optional)*
+### 2. Install Colo on macOS 14+ *(Optional)*
 Inside any LM Studio chat:
 
 ```text
@@ -121,6 +132,13 @@ bash macos/Colo/install.sh
 ```
 
 *(Pass `--system` to install to `/Applications/Colo.app` instead of `~/Applications/Colo.app`. Upgrading from older builds automatically removes &amp; unregisters `SiliconNotch.app` so Spotlight shows only `Colo`.)*
+
+### 3. Connect LM Studio Bionic *(Optional)*
+Automatically installs the prebuilt Rust binary (if missing) + all 5 global `@` skills:
+
+```bash
+bash scripts/install-bionic-mcp.sh
+```
 
 ---
 
@@ -173,13 +191,13 @@ A lightweight native SwiftUI accessory app (`0` external dependencies) that live
    - Click the **`LMS ↔ BIONIC`** pill in Colo's header (or menu bar → **Switch Host**) to switch manually with zero-spawn `mtime`-gated idle polling.
 
 ### 2-Step Bionic Setup
-1. **Install all 5 global companion skills & clean any legacy MCP folder:**
+1. **Install the Rust binary (if missing) + all 5 global companion skills:**
    ```bash
    bash scripts/install-bionic-mcp.sh
    ```
 2. **Connect in Bionic (`Settings → MCP → + Add custom MCP`):**
    - **Name:** `silicon-harness`
-   - **Command:** `~/projects/harness-compact/target/release/silicon-harness` *(use the full path printed by `install-bionic-mcp.sh`)*
+   - **Command:** `~/.silicon-harness/bin/silicon-harness` *(use the full path printed by `install-bionic-mcp.sh`)*
    - **Arguments:** `--mcp --memory-only`
 
 *(Omit `--memory-only` only for bare MCP clients that lack built-in shell/file tools — full `--mcp` exposes all 10 tools including `sh_exec`, `sh_job`, `sh_read`, `sh_grep`, and `sh_edit`.)*
@@ -307,8 +325,8 @@ npm test
 ```
 
 - **Local macOS Colo build:** `bash macos/Colo/build.sh` (add `--universal` for `arm64` + `x86_64`).
-- **CI:** Every push/PR to `main` builds the Rust daemon, runs `typecheck` + TS/daemon tests on `ubuntu-24.04` &amp; `macos-15`, and verifies `Colo.app` compiles on `macos-15`.
-- **Releases:** Pushing a `v*` tag triggers `.github/workflows/release.yml` to build and attach universal `Colo-macOS.zip` + `SHA256SUMS.txt`.
+- **CI:** Every push/PR to `main` builds &amp; tests `rust/` (`cargo test` + `cargo build --release`), runs `typecheck` + TS/daemon tests on `ubuntu-24.04` &amp; `macos-15`, and verifies `Colo.app` compiles on `macos-15`.
+- **Releases:** Pushing a `v*` tag triggers `.github/workflows/release.yml` to build &amp; attach prebuilt Rust binaries (`silicon-harness-macos-arm64.tar.gz`, `silicon-harness-macos-x86_64.tar.gz`, `silicon-harness-linux-x86_64.tar.gz`), universal `Colo-macOS.zip`, and unified `SHA256SUMS.txt`.
 
 </details>
 

@@ -33,6 +33,8 @@ import {
   wrapToolsForResilience,
 } from "../src/loopGuard";
 import { buildNativeWorkspaceTools } from "../src/nativeTools";
+import { getManagedRustBinPath, resolveRustBinPath } from "../src/rustBridge";
+import { parseSha256Sums, resolveReleaseAssetName } from "../src/rustInstaller";
 import { findInstalledNotchApp } from "../src/notch";
 import {
   approveActivePlan,
@@ -910,6 +912,43 @@ describe("/project sandboxed coding workspace, write confinement, project skills
     assert.equal(loaded.ok, true);
     if (loaded.ok) {
       assert.ok(loaded.body.includes("sh_memory_recall"));
+    }
+  });
+
+  it("maps prebuilt Rust release assets, parses SHA256SUMS.txt, and resolves binary paths cleanly", () => {
+    assert.equal(resolveReleaseAssetName("darwin", "arm64"), "silicon-harness-macos-arm64.tar.gz");
+    assert.equal(resolveReleaseAssetName("darwin", "x64"), "silicon-harness-macos-x86_64.tar.gz");
+    assert.equal(resolveReleaseAssetName("linux", "x64"), "silicon-harness-linux-x86_64.tar.gz");
+    assert.equal(resolveReleaseAssetName("win32", "x64"), null);
+
+    const goodHash = "a".repeat(64);
+    const sums = [
+      `${"b".repeat(64)}  Colo-macOS.zip`,
+      `${goodHash}  silicon-harness-macos-arm64.tar.gz`,
+      "invalid-line",
+    ].join("\n");
+    assert.equal(parseSha256Sums(sums, "silicon-harness-macos-arm64.tar.gz"), goodHash);
+    assert.equal(parseSha256Sums(sums, "missing.tar.gz"), null);
+    assert.equal(
+      parseSha256Sums("not-a-hash  silicon-harness-macos-arm64.tar.gz", "silicon-harness-macos-arm64.tar.gz"),
+      null,
+    );
+
+    const origEnv = process.env.SILICON_HARNESS_BIN;
+    try {
+      const explicit = path.join(TEST_HOME, "custom-rust-bin");
+      process.env.SILICON_HARNESS_BIN = explicit;
+      assert.equal(resolveRustBinPath(), explicit);
+
+      delete process.env.SILICON_HARNESS_BIN;
+      const managed = getManagedRustBinPath();
+      fs.mkdirSync(path.dirname(managed), { recursive: true });
+      fs.writeFileSync(managed, "#!/bin/sh\n", "utf8");
+      fs.chmodSync(managed, 0o755);
+      assert.equal(resolveRustBinPath(), managed);
+    } finally {
+      if (origEnv === undefined) delete process.env.SILICON_HARNESS_BIN;
+      else process.env.SILICON_HARNESS_BIN = origEnv;
     }
   });
 });

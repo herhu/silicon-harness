@@ -6,8 +6,10 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 find_rust_bin() {
   local candidates=(
     "${SILICON_HARNESS_BIN:-}"
-    "$HOME/projects/harness-compact/target/release/silicon-harness"
     "$HOME/.silicon-harness/bin/silicon-harness"
+    "$REPO_ROOT/rust/target/release/silicon-harness"
+    "$HOME/projects/silicon-harness/rust/target/release/silicon-harness"
+    "$HOME/projects/harness-compact/target/release/silicon-harness"
   )
   for c in "${candidates[@]}"; do
     if [[ -n "$c" && -x "$c" ]]; then
@@ -24,7 +26,12 @@ find_rust_bin() {
 
 BIN="$(find_rust_bin || true)"
 if [[ -z "$BIN" ]]; then
-  echo "silicon-harness Rust binary not found. Build harness-compact with: cargo build --release --bin silicon-harness" >&2
+  echo "silicon-harness Rust binary not found — installing prebuilt binary (no Cargo needed)..."
+  bash "$REPO_ROOT/scripts/install-rust-engine.sh"
+  BIN="$(find_rust_bin || true)"
+fi
+if [[ -z "$BIN" ]]; then
+  echo "Failed to install silicon-harness Rust binary. Run: bash scripts/install-rust-engine.sh --from-source" >&2
   exit 1
 fi
 

@@ -21,7 +21,7 @@ VERSION="${NOTCH_VERSION:-}"
 if [[ -z "$VERSION" && -f "$ROOT/../../package.json" ]]; then
   VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/../../package.json" | head -n 1)"
 fi
-VERSION="${VERSION:-4.3.2}"
+VERSION="${VERSION:-4.4.0}"
 
 SOURCES=(
   "$ROOT/Sources/SpinnerVerbs.swift"

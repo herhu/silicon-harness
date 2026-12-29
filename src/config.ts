@@ -117,6 +117,16 @@ export const configSchematics = createConfigSchematics()
     true,
   )
   .field(
+    "autoDownloadRustEngine",
+    "boolean",
+    {
+      displayName: "Auto-install Rust engine (macOS/Linux)",
+      subtitle:
+        "Downloads the SHA-256 verified prebuilt Rust binary from GitHub Releases into ~/.silicon-harness/bin/ if missing (zero Cargo needed).",
+    },
+    true,
+  )
+  .field(
     "proactiveCommandTips",
     "boolean",
     {

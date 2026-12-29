@@ -121,7 +121,7 @@ export function buildNativeWorkspaceTools(options: NativeToolsOptions = {}): Too
       if (res) return res;
       return {
         error:
-          "Rust silicon-harness binary not found. Build `harness-compact` (`cargo build --release --bin silicon-harness`) or set SILICON_HARNESS_BIN.",
+          "Rust silicon-harness binary not found at ~/.silicon-harness/bin/silicon-harness. Run `bash scripts/install-rust-engine.sh` (prebuilt, no Cargo needed), build from source (`cd rust && cargo build --release --bin silicon-harness`), or set SILICON_HARNESS_BIN.",
       };
     },
   });

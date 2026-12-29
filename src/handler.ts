@@ -83,6 +83,7 @@ import {
   undoProjectEdits,
 } from "./project";
 import { callRustDaemon, getRustDaemonInfo, hasRustEngine } from "./rustBridge";
+import { ensureRustEngineInstalled, getRustInstallStatus } from "./rustInstaller";
 import {
   clearExplicitScopePin,
   listScopedPlanIds,
@@ -103,7 +104,7 @@ import {
 } from "./sleep";
 import { matchSlashTypo, predictProactiveTip } from "./suggestions";
 
-const HARNESS_VERSION = "4.3.2";
+const HARNESS_VERSION = "4.4.0";
 
 /**
  * Compacts messages over the warm persistent Rust Tokio daemon (`op: "compact"`, ~0.15 ms),
@@ -544,6 +545,9 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   const cfg = ctl.getPluginConfig(configSchematics);
   if (cfg.get("autoLaunchNotch")) {
     ensureNotchLaunched();
+  }
+  if (cfg.get("autoDownloadRustEngine") && !hasRustEngine()) {
+    void ensureRustEngineInstalled(HARNESS_VERSION);
   }
   sleepEnabled = cfg.get("sleepConsolidation");
   sleepIdleMin = cfg.get("sleepIdleMinutes");
@@ -1249,10 +1253,13 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       const estTotalTok = sentTok + toolSchemaTok;
       const estTotalPct = Math.round((estTotalTok / contextLength) * 100);
       const dInfo = getRustDaemonInfo();
+      const rustSt = resp.engine === "rust" ? null : getRustInstallStatus();
       const engineLine =
         resp.engine === "rust"
           ? `Rust Tokio daemon (v${dInfo.version || HARNESS_VERSION}, proto ${dInfo.protocol || 5}, warm persistent IPC)`
-          : "TypeScript built-in fallback";
+          : rustSt?.state === "downloading"
+            ? "TypeScript built-in fallback (downloading prebuilt Rust binary...)"
+            : "TypeScript built-in fallback (run bash scripts/install-rust-engine.sh)";
       const sleepModeStr = !cfg.get("sleepConsolidation")
         ? "off"
         : cfg.get("sleepIdleMinutes") > 0

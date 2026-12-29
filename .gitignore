@@ -4,3 +4,4 @@ node_modules/
 dist/
 macos/SiliconNotch/build/
 macos/Colo/build/
+rust/target/

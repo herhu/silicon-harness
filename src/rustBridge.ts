@@ -8,18 +8,37 @@ export const MIN_DAEMON_PROTOCOL = 3;
 export const WARM_COMPACT_PROTOCOL = 4;
 export const HIPPOCAMPUS_PROTOCOL = 5;
 
+export function getManagedRustBinPath(): string {
+  const exe = process.platform === "win32" ? "silicon-harness.exe" : "silicon-harness";
+  return path.join(os.homedir(), ".silicon-harness", "bin", exe);
+}
+
+function isExecutableFile(p: string): boolean {
+  try {
+    const st = fs.statSync(p);
+    if (!st.isFile()) return false;
+    return process.platform === "win32" || (st.mode & 0o111) !== 0;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveRustBinPath(): string {
-  return (
-    process.env.SILICON_HARNESS_BIN?.trim() ||
-    path.join(
-      os.homedir(),
-      "projects",
-      "harness-compact",
-      "target",
-      "release",
-      "silicon-harness",
-    )
-  );
+  const envOverride = process.env.SILICON_HARNESS_BIN?.trim();
+  if (envOverride) {
+    return envOverride;
+  }
+  const exe = process.platform === "win32" ? "silicon-harness.exe" : "silicon-harness";
+  const candidates = [
+    getManagedRustBinPath(),
+    path.resolve(__dirname, "..", "rust", "target", "release", exe),
+    path.join(os.homedir(), "projects", "silicon-harness", "rust", "target", "release", exe),
+    path.join(os.homedir(), "projects", "harness-compact", "target", "release", exe),
+  ];
+  for (const c of candidates) {
+    if (isExecutableFile(c)) return c;
+  }
+  return candidates[0];
 }
 
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
@@ -29,14 +48,7 @@ const MAX_PENDING_CALLS = 64;
 const MAX_CONSECUTIVE_TIMEOUTS = 2;
 
 export function hasRustEngine(): boolean {
-  const binPath = resolveRustBinPath();
-  try {
-    const st = fs.statSync(binPath);
-    if (!st.isFile()) return false;
-    return process.platform === "win32" || (st.mode & 0o111) !== 0;
-  } catch {
-    return false;
-  }
+  return isExecutableFile(resolveRustBinPath());
 }
 
 interface PendingDaemonCall {

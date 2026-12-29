@@ -890,8 +890,9 @@ final class HudModel: ObservableObject {
         if let envBin, !envBin.isEmpty {
             candidates.append(envBin)
         }
-        candidates.append("\(home)/projects/harness-compact/target/release/silicon-harness")
         candidates.append("\(home)/.silicon-harness/bin/silicon-harness")
+        candidates.append("\(home)/projects/silicon-harness/rust/target/release/silicon-harness")
+        candidates.append("\(home)/projects/harness-compact/target/release/silicon-harness")
         for c in candidates where FileManager.default.isExecutableFile(atPath: c) {
             return c
         }
