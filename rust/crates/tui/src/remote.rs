@@ -48,6 +48,7 @@ const QUEUE_IDLE_SETTLE_MS: i64 = 750;
 pub enum RemoteTransport {
     Lan,
     Cloudflare,
+    Ngrok,
 }
 
 impl RemoteTransport {
@@ -55,10 +56,13 @@ impl RemoteTransport {
         match self {
             Self::Lan => "lan",
             Self::Cloudflare => "cloudflare",
+            Self::Ngrok => "ngrok",
         }
     }
     pub fn from_str_lossy(s: &str) -> Self {
-        if s.eq_ignore_ascii_case("cloudflare") || s.eq_ignore_ascii_case("wan") {
+        if s.eq_ignore_ascii_case("ngrok") {
+            Self::Ngrok
+        } else if s.eq_ignore_ascii_case("cloudflare") || s.eq_ignore_ascii_case("wan") {
             Self::Cloudflare
         } else {
             Self::Lan
@@ -377,6 +381,79 @@ fn find_cloudflared() -> Option<String> {
     None
 }
 
+fn find_ngrok() -> Option<String> {
+    for c in ["/opt/homebrew/bin/ngrok", "/usr/local/bin/ngrok", "ngrok"] {
+        if c == "ngrok" {
+            if std::process::Command::new("which")
+                .arg("ngrok")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                return Some(c.to_string());
+            }
+        } else if Path::new(c).exists() {
+            return Some(c.to_string());
+        }
+    }
+    None
+}
+
+fn extract_ngrok_https_url(line: &str) -> Option<String> {
+    if let Ok(v) = serde_json::from_str::<Value>(line)
+        && v.get("msg").and_then(Value::as_str) == Some("started tunnel")
+        && let Some(u) = v.get("url").and_then(Value::as_str)
+        && u.starts_with("https://")
+    {
+        return Some(u.trim_end_matches('/').to_string());
+    }
+    let pos = line.find("https://")?;
+    let url: String = line[pos..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.' | '-' | '_'))
+        .collect();
+    if url.contains(".ngrok") {
+        Some(url.trim_end_matches('/').to_string())
+    } else {
+        None
+    }
+}
+
+async fn start_ngrok_tunnel(local_port: u16) -> Result<(Child, String)> {
+    let bin = find_ngrok().context("ngrok not found (install via `brew install ngrok`)")?;
+    let mut child = Command::new(bin)
+        .args([
+            "http",
+            &format!("127.0.0.1:{local_port}"),
+            "--log=stdout",
+            "--log-format=json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("failed to spawn ngrok")?;
+
+    let stdout = child.stdout.take().context("ngrok stdout unavailable")?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    let found_url = tokio::time::timeout(Duration::from_secs(12), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(url) = extract_ngrok_https_url(&line) {
+                return Ok::<String, anyhow::Error>(url);
+            }
+        }
+        anyhow::bail!("ngrok exited before publishing an HTTPS tunnel URL")
+    })
+    .await
+    .context("timed out waiting for ngrok HTTPS tunnel URL (12s)")??;
+
+    // Drain remaining stdout so pipe never blocks
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    Ok((child, found_url))
+}
+
 async fn start_cloudflared_tunnel(local_port: u16) -> Result<(Child, String)> {
     let bin = find_cloudflared()
         .context("cloudflared not found (install via `brew install cloudflared`)")?;
@@ -386,6 +463,8 @@ async fn start_cloudflared_tunnel(local_port: u16) -> Result<(Child, String)> {
             "--url",
             &format!("http://127.0.0.1:{local_port}"),
             "--no-autoupdate",
+            "--protocol",
+            "http2",
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -399,9 +478,13 @@ async fn start_cloudflared_tunnel(local_port: u16) -> Result<(Child, String)> {
         .context("cloudflared stderr unavailable")?;
     let mut lines = BufReader::new(stderr).lines();
 
-    let found_url = tokio::time::timeout(Duration::from_secs(18), async {
+    let found_url = tokio::time::timeout(Duration::from_secs(12), async {
+        let mut url_opt: Option<String> = None;
+        let mut url_seen_at: Option<tokio::time::Instant> = None;
         while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(pos) = line.find("https://") {
+            if url_opt.is_none()
+                && let Some(pos) = line.find("https://")
+            {
                 let tail = &line[pos..];
                 let url: String = tail
                     .chars()
@@ -410,18 +493,111 @@ async fn start_cloudflared_tunnel(local_port: u16) -> Result<(Child, String)> {
                     })
                     .collect();
                 if url.contains(".trycloudflare.com") {
-                    return Ok::<String, anyhow::Error>(url.trim_end_matches('/').to_string());
+                    url_opt = Some(url.trim_end_matches('/').to_string());
+                    url_seen_at = Some(tokio::time::Instant::now());
                 }
             }
+            if url_opt.is_some()
+                && (line.contains("Registered tunnel connection")
+                    || (line.contains("Connection") && line.contains("registered")))
+            {
+                return Ok::<String, anyhow::Error>(url_opt.unwrap());
+            }
+            if let (Some(u), Some(t0)) = (&url_opt, url_seen_at)
+                && t0.elapsed() >= Duration::from_secs(4)
+            {
+                return Ok::<String, anyhow::Error>(u.clone());
+            }
+        }
+        if let Some(u) = url_opt {
+            return Ok::<String, anyhow::Error>(u);
         }
         anyhow::bail!("cloudflared exited before publishing a trycloudflare.com URL")
     })
     .await
-    .context("timed out waiting for cloudflared tunnel URL (18s)")??;
+    .context("timed out waiting for cloudflared tunnel URL (12s)")??;
 
     // Drain remaining stderr in background so pipe never fills
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-    Ok((child, found_url))
+
+    // Wait 3s before first DNS query to avoid poisoning trycloudflare.com's 60s SOA negative cache
+    let host = found_url.trim_start_matches("https://").to_string();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(mut addrs) = tokio::net::lookup_host((host.as_str(), 443)).await
+            && addrs.next().is_some()
+        {
+            return Ok((child, found_url));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    let _ = child.kill().await;
+    anyhow::bail!("trycloudflare.com DNS did not resolve for {host}")
+}
+
+async fn start_wan_tunnel(local_port: u16) -> Result<(Child, String, RemoteTransport)> {
+    match start_cloudflared_tunnel(local_port).await {
+        Ok((child, url)) => Ok((child, url, RemoteTransport::Cloudflare)),
+        Err(cf_err) => {
+            if find_ngrok().is_some() {
+                match start_ngrok_tunnel(local_port).await {
+                    Ok((child, url)) => {
+                        eprintln!(
+                            "Cloudflare quick tunnel unavailable ({cf_err}); using ngrok WAN tunnel: {url}"
+                        );
+                        Ok((child, url, RemoteTransport::Ngrok))
+                    }
+                    Err(ng_err) => {
+                        anyhow::bail!("WAN tunnel failed — Cloudflare: {cf_err}; ngrok: {ng_err}")
+                    }
+                }
+            } else {
+                Err(cf_err)
+            }
+        }
+    }
+}
+
+async fn stop_stale_remote_server(data_dir: &Path) {
+    let sp = state_file(data_dir);
+    let Ok(raw) = std::fs::read_to_string(&sp) else {
+        return;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    if !v.get("active").and_then(Value::as_bool).unwrap_or(false) {
+        return;
+    }
+    let old_pid = v.get("pid").and_then(Value::as_u64).unwrap_or(0);
+    if old_pid == 0 || old_pid == std::process::id() as u64 {
+        return;
+    }
+    let old_port = v.get("port").and_then(Value::as_u64).unwrap_or(0);
+    let tok = v
+        .get("controlToken")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if old_port > 0 && !tok.is_empty() {
+        let addr = format!("127.0.0.1:{old_port}");
+        let req = format!(
+            "POST /api/control/stop HTTP/1.1\r\nHost: 127.0.0.1:{old_port}\r\nX-Control-Token: {tok}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            use tokio::io::AsyncWriteExt;
+            if let Ok(mut stream) = tokio::net::TcpStream::connect(&addr).await {
+                let _ = stream.write_all(req.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        })
+        .await;
+    }
 }
 
 fn spawn_caffeinate_guard() -> Option<Child> {
@@ -1174,21 +1350,30 @@ async fn handle_control_stop(State(state): State<RemoteAppState>, headers: Heade
 pub async fn run_remote_server(opts: RemoteServerOpts) -> Result<()> {
     let data_dir = default_data_dir();
     std::fs::create_dir_all(&data_dir)?;
+    stop_stale_remote_server(&data_dir).await;
 
     let bind_ip = match opts.transport {
         RemoteTransport::Lan => "0.0.0.0:0",
-        RemoteTransport::Cloudflare => "127.0.0.1:0",
+        RemoteTransport::Cloudflare | RemoteTransport::Ngrok => "127.0.0.1:0",
     };
     let listener = tokio::net::TcpListener::bind(bind_ip).await?;
     let port = listener.local_addr()?.port();
 
-    let mut cloudflared_child: Option<Child> = None;
-    let base_url = match opts.transport {
-        RemoteTransport::Lan => format!("http://{}:{port}", detect_lan_ipv4()),
+    let mut tunnel_child: Option<Child> = None;
+    let (base_url, active_transport) = match opts.transport {
+        RemoteTransport::Lan => (
+            format!("http://{}:{port}", detect_lan_ipv4()),
+            RemoteTransport::Lan,
+        ),
         RemoteTransport::Cloudflare => {
-            let (child, url) = start_cloudflared_tunnel(port).await?;
-            cloudflared_child = Some(child);
-            url
+            let (child, url, actual_transport) = start_wan_tunnel(port).await?;
+            tunnel_child = Some(child);
+            (url, actual_transport)
+        }
+        RemoteTransport::Ngrok => {
+            let (child, url) = start_ngrok_tunnel(port).await?;
+            tunnel_child = Some(child);
+            (url, RemoteTransport::Ngrok)
         }
     };
 
@@ -1201,7 +1386,7 @@ pub async fn run_remote_server(opts: RemoteServerOpts) -> Result<()> {
     let (tx, _) = broadcast::channel::<String>(256);
     let state = RemoteAppState {
         data_dir: data_dir.clone(),
-        transport: opts.transport,
+        transport: active_transport,
         mode: opts.mode,
         keep_awake: opts.keep_awake,
         port,
@@ -1449,8 +1634,8 @@ pub async fn run_remote_server(opts: RemoteServerOpts) -> Result<()> {
     if let Some(h) = state.active_direct_task.lock().await.take() {
         h.abort();
     }
-    if let Some(mut cf) = cloudflared_child {
-        let _ = cf.kill().await;
+    if let Some(mut tc) = tunnel_child {
+        let _ = tc.kill().await;
     }
     if let Some(mut caf) = caffeinate_child.take() {
         let _ = caf.kill().await;
@@ -1736,5 +1921,16 @@ mod tests {
         assert_eq!(jsn["queuedMessages"].as_array().unwrap().len(), 0);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_ngrok_url_and_transport() {
+        let line = r#"{"lvl":"info","msg":"started tunnel","url":"https://curious-unbenumbed-rex.ngrok-free.dev"}"#;
+        assert_eq!(
+            extract_ngrok_https_url(line).as_deref(),
+            Some("https://curious-unbenumbed-rex.ngrok-free.dev")
+        );
+        assert_eq!(RemoteTransport::from_str_lossy("ngrok"), RemoteTransport::Ngrok);
+        assert_eq!(RemoteTransport::Ngrok.as_str(), "ngrok");
     }
 }
