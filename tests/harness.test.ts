@@ -28,8 +28,10 @@ import {
 } from "../src/learn";
 import {
   ThinkingLoopWatchdog,
+  type ToolStatusMeta,
   capToolOutputText,
   formatToolResultForUi,
+  summarizeToolArgs,
   wrapToolsForResilience,
 } from "../src/loopGuard";
 import { buildNativeWorkspaceTools } from "../src/nativeTools";
@@ -342,6 +344,46 @@ describe("Accuracy & KV protection: loop recovery alternation, inline 16KB tool 
     await impl({ cmd: "ls" }, {});
     await impl({ cmd: "ls" }, {});
     assert.ok(JSON.parse(await impl({ cmd: "ls" }, {})).error.includes("Loop guard"));
+  });
+
+  it("summarizes tool args and emits structured running/done/error status metadata", async () => {
+    assert.equal(
+      summarizeToolArgs("sh_exec", { command: "curl -s https://example.com\n| head" }),
+      "curl -s https://example.com | head",
+    );
+    const events: ToolStatusMeta[] = [];
+    const fakeCtl = { abortSignal: { aborted: false }, createStatus: () => ({ setState: () => {} }) } as never;
+    const wrapped = wrapToolsForResilience(
+      [
+        {
+          name: "sh_exec",
+          description: "exec",
+          implementation: async (p: Record<string, unknown>) => {
+            if (p.boom) throw new Error("kaboom\nmore");
+            return "ok";
+          },
+        } as unknown as Tool,
+      ],
+      fakeCtl,
+      {
+        maxIdenticalCalls: 5,
+        onToolStatus: (_text, meta) => {
+          if (meta) events.push(meta);
+        },
+      },
+    );
+    const impl = (wrapped[0] as unknown as { implementation: (p: Record<string, unknown>, c: unknown) => Promise<string> }).implementation;
+    await impl({ command: "ls -la" }, { callId: 7 });
+    await impl({ boom: true, command: "bad-cmd" }, { callId: 8 });
+    assert.equal(events[0]?.phase, "running");
+    assert.equal(events[0]?.callId, 7);
+    assert.equal(events[0]?.argPreview, "ls -la");
+    assert.equal(events[1]?.phase, "done");
+    assert.equal(events[1]?.callId, 7);
+    assert.equal(events[2]?.phase, "running");
+    assert.equal(events[2]?.callId, 8);
+    assert.equal(events[3]?.phase, "error");
+    assert.equal(events[3]?.error, "kaboom");
   });
 
   it("compacts long tool histories preserving objective & recent tail without losing fidelity", () => {

@@ -219,10 +219,66 @@ export function formatToolResultForUi(res: unknown): string {
   }
 }
 
+export interface ToolStatusMeta {
+  callId?: number;
+  toolName: string;
+  phase: "running" | "done" | "error";
+  elapsedMs: number;
+  argPreview?: string;
+  error?: string;
+}
+
+const TOOL_ARG_PRIORITY_KEYS = [
+  "command",
+  "cmd",
+  "path",
+  "file_path",
+  "filepath",
+  "file",
+  "pattern",
+  "query",
+  "url",
+  "target",
+  "address",
+  "symbol",
+  "name",
+];
+
+/**
+ * Extracts a concise single-line preview of what a tool call is operating on
+ * (e.g. shell command, file path, search query, or URL) for live UI status rows.
+ */
+export function summarizeToolArgs(
+  _toolName: string,
+  params?: Record<string, unknown>,
+  maxChars = 64,
+): string {
+  if (!params || typeof params !== "object") return "";
+  let raw = "";
+  for (const key of TOOL_ARG_PRIORITY_KEYS) {
+    const val = params[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      raw = val;
+      break;
+    }
+  }
+  if (!raw) {
+    for (const val of Object.values(params)) {
+      if (typeof val === "string" && val.trim().length > 0) {
+        raw = val;
+        break;
+      }
+    }
+  }
+  const clean = raw.replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  return clean.length > maxChars ? `${clean.slice(0, maxChars - 1)}…` : clean;
+}
+
 export interface ResilienceHooks {
   maxIdenticalCalls?: number;
   onToolResult?: (callId: number | undefined, formattedUiText: string) => void;
-  onToolStatus?: (text: string) => void;
+  onToolStatus?: (text: string, meta?: ToolStatusMeta) => void;
   onSecretsRedacted?: (toolName: string, count: number, kinds: string[]) => void;
   /** Captures compact tool outcome events for episodic memory consolidation (0 ms I/O). */
   onToolEvent?: (event: {
@@ -358,34 +414,70 @@ export function wrapToolsForResilience(
         // Layer 2 & 3: Execute with live timer HUD + MCP timeout shield + interactive device-reconnect pause
         const isNativeTool = toolName.startsWith("sh_");
         const limitLabel = isNativeTool ? "auto-backgrounds at 20s" : "60s MCP limit";
+        const callId =
+          ctx && typeof ctx === "object" && "callId" in ctx && typeof (ctx as { callId: unknown }).callId === "number"
+            ? (ctx as { callId: number }).callId
+            : undefined;
         const runOnce = async (overrideParams: Record<string, unknown>) => {
           const toolStart = Date.now();
+          const argPreview = summarizeToolArgs(toolName, overrideParams);
+          const label = argPreview ? `'${toolName}' (${argPreview})` : `'${toolName}'`;
           let timerHandle: ReturnType<typeof setInterval> | undefined;
           if (hooks.onToolStatus) {
-            hooks.onToolStatus(`⏳ Running '${toolName}' (0s · ${limitLabel})...`);
+            hooks.onToolStatus(`⏳ Running ${label} (0s · ${limitLabel})...`, {
+              callId,
+              toolName,
+              phase: "running",
+              elapsedMs: 0,
+              argPreview: argPreview || undefined,
+            });
             timerHandle = setInterval(() => {
               if (ctl.abortSignal.aborted) return;
-              const sec = Math.round((Date.now() - toolStart) / 1000);
-              hooks.onToolStatus?.(`⏳ Running '${toolName}' (${sec}s · ${limitLabel})...`);
+              const elapsedMs = Date.now() - toolStart;
+              const sec = Math.round(elapsedMs / 1000);
+              hooks.onToolStatus?.(`⏳ Running ${label} (${sec}s · ${limitLabel})...`, {
+                callId,
+                toolName,
+                phase: "running",
+                elapsedMs,
+                argPreview: argPreview || undefined,
+              });
             }, 3000);
           }
           try {
             const val = await origImpl(overrideParams, ctx);
             if (hooks.onToolStatus) {
-              const sec = ((Date.now() - toolStart) / 1000).toFixed(1);
-              hooks.onToolStatus(`✓ '${toolName}' finished (${sec}s)`);
+              const elapsedMs = Date.now() - toolStart;
+              const sec = (elapsedMs / 1000).toFixed(1);
+              hooks.onToolStatus(`✓ ${label} finished (${sec}s)`, {
+                callId,
+                toolName,
+                phase: "done",
+                elapsedMs,
+                argPreview: argPreview || undefined,
+              });
             }
             return { ok: true as const, value: val };
           } catch (err) {
             if (ctl.abortSignal.aborted) throw err;
+            const elapsedMs = Date.now() - toolStart;
             const rawMsg = err instanceof Error ? err.message : String(err);
+            const shortErr = rawMsg.split(/\r?\n/)[0].slice(0, 140);
             const isTimeout = /32001|timed?\s*out|ETIMEDOUT/i.test(rawMsg);
+            hooks.onToolStatus?.(`⚠️ ${label} failed`, {
+              callId,
+              toolName,
+              phase: "error",
+              elapsedMs,
+              argPreview: argPreview || undefined,
+              error: shortErr,
+            });
             try {
               ctl.createStatus({
                 status: "error",
                 text: isTimeout
                   ? `⏱️ Tool '${toolName}' hit MCP 60s timeout (-32001) — recovering cleanly`
-                  : `⚠️ Tool '${toolName}' error: ${rawMsg.split(/\r?\n/)[0].slice(0, 140)}`,
+                  : `⚠️ Tool '${toolName}' error: ${shortErr}`,
               });
             } catch {
               // Ignore

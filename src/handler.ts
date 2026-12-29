@@ -51,6 +51,7 @@ import {
 import {
   DEFAULT_MAX_TOOL_OUTPUT_CHARS,
   ThinkingLoopWatchdog,
+  summarizeToolArgs,
   wrapToolsForResilience,
 } from "./loopGuard";
 import { buildNativeWorkspaceTools } from "./nativeTools";
@@ -1582,6 +1583,30 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       // Ignore
     }
   };
+  const resetHudStatus = () => {
+    try {
+      hudStatus?.remove();
+    } catch {
+      // Ignore
+    }
+    hudStatus = undefined;
+  };
+
+  const toolStatusMap = new Map<number, ReturnType<typeof ctl.createToolStatus>>();
+  const ensureToolStatus = (
+    callId: number,
+    initial: Parameters<typeof ctl.createToolStatus>[1],
+  ) => {
+    const existing = toolStatusMap.get(callId);
+    if (existing) return existing;
+    try {
+      const created = ctl.createToolStatus(callId, initial);
+      toolStatusMap.set(callId, created);
+      return created;
+    } catch {
+      return undefined;
+    }
+  };
 
   const hudMemCounts = { consolidated: 0, pending: 0 };
   const hudWorkspaceName = workspaceRoot ? path.basename(workspaceRoot) : scopeId;
@@ -1602,17 +1627,44 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   const resilientTools = wrapToolsForResilience(effectiveTools, ctl, {
     maxIdenticalCalls: 3,
     maxToolOutputChars: DEFAULT_MAX_TOOL_OUTPUT_CHARS,
-    onToolStatus: (text) => {
-      setHudText("loading", text);
-      const toolMatch = text.match(/'([^']+)'/);
-      publishLiveHud(
-        {
-          state: "tool",
-          activeTool: toolMatch?.[1],
-          statusLine: text,
-        },
-        true,
-      );
+    onToolStatus: (text, meta) => {
+      const toolName = meta?.toolName ?? text.match(/'([^']+)'/)?.[1];
+      const phase = meta?.phase ?? "running";
+      if (phase === "done" || phase === "error") {
+        if (toolName) {
+          emitRemoteEvent({ type: "tool_end", name: toolName, isErr: phase === "error" });
+        }
+        publishLiveHud({ statusLine: text }, true);
+      } else {
+        publishLiveHud(
+          {
+            state: "tool",
+            activeTool: toolName,
+            statusLine: text,
+          },
+          true,
+        );
+      }
+      const ts = meta?.callId !== undefined ? toolStatusMap.get(meta.callId) : undefined;
+      if (ts) {
+        try {
+          if (phase === "running") {
+            const sec = Math.round((meta?.elapsedMs ?? 0) / 1000);
+            ts.setCustomStatusText(meta?.argPreview ? `${meta.argPreview} · ${sec}s` : `${sec}s`);
+          } else if (phase === "done") {
+            ts.setStatus({ type: "toolCallSucceeded", timeMs: meta?.elapsedMs ?? 0 });
+          } else {
+            ts.setStatus({ type: "toolCallFailed", error: meta?.error ?? "Tool call failed" });
+          }
+        } catch {
+          // Ignore UI status errors
+        }
+      } else {
+        setHudText(
+          phase === "done" ? "done" : phase === "error" ? "error" : "loading",
+          text,
+        );
+      }
     },
     onToolEvent: (ev) => {
       if (turnToolEvents.length < 12) turnToolEvents.push(ev);
@@ -1992,7 +2044,9 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       ? `Thinking ${watchdog.totalReasoningTokens.toLocaleString()}${capStr} tok`
       : `Generating ${genTokInRound} tok`;
     const line = `${modeTag} · Round ${currentRound} · ${detail} · ${tps} tok/s`;
-    setHudText("loading", line);
+    if (!activeBlock) {
+      setHudText("loading", line);
+    }
     publishLiveHud({
       state: isThinking ? "thinking" : "generating",
       mode: hudMode,
@@ -2364,6 +2418,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
 
   let activeBlock: ReturnType<typeof ctl.createContentBlock> | undefined;
   let thinkingBlock: ReturnType<typeof ctl.createContentBlock> | undefined;
+  let roundStreamingStarted = false;
   const mainBlock = () => (activeBlock ??= ctl.createContentBlock());
 
   try {
@@ -2372,7 +2427,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       allowParallelToolExecution: true,
       contextOverflowPolicy: "stopAtLimit",
       guardToolCall: isReadOnlyPlanMode
-        ? (_roundIndex, _callId, controller) => {
+        ? (_roundIndex, callId, controller) => {
             const req = controller.toolCallRequest;
             const verdict = evaluatePlanToolCallGuard(
               req.name,
@@ -2381,6 +2436,12 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
             );
             if (verdict.allowed) controller.allow();
             else {
+              const reason = verdict.reason ?? "Blocked in read-only /plan mode.";
+              try {
+                toolStatusMap.get(callId)?.setStatus({ type: "toolCallDenied", denyReason: reason });
+              } catch {
+                // Ignore
+              }
               publishLiveHud(
                 {
                   state: "plan_blocked",
@@ -2390,7 +2451,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
                 true,
               );
               ctl.createStatus({ status: "error", text: `🔒 ${verdict.reason}` });
-              controller.deny(verdict.reason ?? "Blocked in read-only /plan mode.");
+              controller.deny(reason);
             }
           }
         : undefined,
@@ -2408,11 +2469,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         const text = (predictionResult.nonReasoningContent || predictionResult.content || "").trim();
         if (text) generatedOutput = text;
         renderFinalReceipt(predictionResult.stats);
-        const s = predictionResult.stats;
-        setHudText(
-          "done",
-          `${phase.phase === "fast_exec" ? "⚡ FAST" : "🧠 DEEP"} · Round ${currentRound} · ${s?.predictedTokensCount ?? genTokInRound} tok @ ${(s?.tokensPerSecond ?? 0).toFixed(1)} tok/s`,
-        );
+        resetHudStatus();
       },
       handleInvalidToolRequest: (error, request) => {
         markPrefillDone();
@@ -2429,8 +2486,11 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         currentRound = roundIndex + 1;
         genTokInRound = 0;
         genStartMs = Date.now();
+        roundStreamingStarted = false;
         if (roundIndex > 0) {
           activeBlock = undefined;
+          thinkingBlock = undefined;
+          resetHudStatus();
           setHudText(
             "loading",
             `${phase.phase === "fast_exec" ? "⚡ FAST" : "🧠 DEEP"} · Round ${currentRound} starting...`,
@@ -2443,6 +2503,10 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         if (consumeRemoteCancel(remoteTurnStartedAtMs)) {
           loopAbort.abort();
           return;
+        }
+        if (!roundStreamingStarted) {
+          roundStreamingStarted = true;
+          resetHudStatus();
         }
         genTokInRound += Math.max(1, fragment.tokensCount || 1);
         if (fragment.reasoningType === "none") {
@@ -2468,19 +2532,73 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           }
         }
       },
+      onToolCallRequestStart: (_roundIndex, callId) => {
+        markPrefillDone();
+        resetHudStatus();
+        ensureToolStatus(callId, { type: "generatingToolCall" });
+      },
+      onToolCallRequestNameReceived: (_roundIndex, callId, name) => {
+        const pluginIdentifier = toolPluginMap.get(name);
+        const ts = ensureToolStatus(callId, {
+          type: "generatingToolCall",
+          name,
+          pluginIdentifier,
+        });
+        try {
+          ts?.setStatus({ type: "generatingToolCall", name, pluginIdentifier });
+        } catch {
+          // Ignore
+        }
+      },
+      onToolCallRequestArgumentFragmentGenerated: (_roundIndex, callId, content) => {
+        try {
+          toolStatusMap.get(callId)?.appendArgumentFragment(content);
+        } catch {
+          // Ignore
+        }
+      },
+      onToolCallRequestFailure: (_roundIndex, callId, error) => {
+        try {
+          toolStatusMap.get(callId)?.setStatus({
+            type: "toolCallGenerationFailed",
+            error: error.message || String(error),
+          });
+        } catch {
+          // Ignore
+        }
+      },
       onToolCallRequestFinalized: (_roundIndex, callId, info) => {
         markPrefillDone();
+        resetHudStatus();
         if (loopAbort.signal.aborted) return;
         remoteBatcher.flush();
-        emitRemoteEvent({ type: "tool_start", name: info.toolCallRequest.name });
+        const name = info.toolCallRequest.name;
+        const argsObj = (info.toolCallRequest.arguments ?? {}) as Record<string, unknown>;
+        const pluginIdentifier = toolPluginMap.get(name);
+        const ts = ensureToolStatus(callId, {
+          type: "generatingToolCall",
+          name,
+          pluginIdentifier,
+          argumentsString: JSON.stringify(argsObj, null, 2),
+        });
+        if (ts) {
+          try {
+            const preview = summarizeToolArgs(name, argsObj);
+            if (preview) ts.setCustomStatusText(preview);
+            ts.setStatus({ type: "callingTool" });
+          } catch {
+            // Ignore
+          }
+        }
+        emitRemoteEvent({ type: "tool_start", name });
         const b = mainBlock();
         recordToolBlock(callId, b, info.toolCallRequest.id);
         b.appendToolRequest({
           callId,
           toolCallRequestId: info.toolCallRequest.id,
-          name: info.toolCallRequest.name,
-          parameters: info.toolCallRequest.arguments ?? {},
-          pluginIdentifier: toolPluginMap.get(info.toolCallRequest.name),
+          name,
+          parameters: argsObj,
+          pluginIdentifier,
         });
       },
     });
