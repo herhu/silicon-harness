@@ -63,10 +63,10 @@ struct RemoteTabView: View {
     }
 
     private var headerSubtitle: String {
-        if !remote.isEnabled { return "1 phone only · zero open ports" }
+        if !remote.isEnabled { return "Control this session from your phone" }
         if remote.isStarting { return "Starting \(remote.transport.label) server…" }
-        if remote.isPaired { return "Exclusive 1:1 lock active" }
-        return "1 phone only · locks on scan"
+        if remote.isPaired { return "Phone connected · private session" }
+        return "Scan with your phone to connect"
     }
 
     private var statusPill: some View {
@@ -76,10 +76,10 @@ struct RemoteTabView: View {
             label = "Off"
             color = .white.opacity(0.5)
         } else if remote.isPaired {
-            label = "1:1"
+            label = "Connected"
             color = Color(red: 0.18, green: 0.91, blue: 0.71)
         } else {
-            label = "Waiting"
+            label = "Pairing"
             color = Color(red: 0.22, green: 0.74, blue: 0.97)
         }
         return Text(label)
@@ -207,7 +207,7 @@ struct RemoteTabView: View {
                             .clipShape(Capsule())
                     }
                 }
-                Text(remote.transport == .lan ? "Wi-Fi LAN · locks 1:1 on scan" : "Cloudflare HTTPS · locks 1:1 on scan")
+                Text(remote.transport == .lan ? "Wi-Fi LAN · private link" : "Cloudflare HTTPS · private link")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.white.opacity(0.55))
                     .lineLimit(1)
@@ -243,8 +243,8 @@ struct RemoteTabView: View {
         let isDirect = remote.effectiveMode == "direct" || remote.screenLocked
         return VStack(spacing: 8) {
             HStack(spacing: 10) {
-                Text("1:1")
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                Image(systemName: "iphone.radiowaves.left.and.right")
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(emerald)
                     .frame(width: 34, height: 34)
                     .background(emerald.opacity(0.16))
@@ -290,7 +290,7 @@ struct RemoteTabView: View {
     }
 
     private var blockedBanner: some View {
-        Text("Blocked \(remote.blockedAttempts) extra device attempt(s) — 1:1 lock active")
+        Text("Blocked \(remote.blockedAttempts) other device(s) while connected")
             .font(.system(size: 10, weight: .medium, design: .monospaced))
             .foregroundColor(Color(red: 1.0, green: 0.72, blue: 0.74))
             .padding(.horizontal, 10)

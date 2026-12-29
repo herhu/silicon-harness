@@ -316,6 +316,15 @@ pub fn parse_lms_conversation_for_remote(raw: &str) -> Result<RemoteConversation
                 .and_then(|s| s.get("type"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            if style_type == "customLabel"
+                && step
+                    .get("style")
+                    .and_then(|s| s.get("label"))
+                    .and_then(Value::as_str)
+                    == Some("silicon-hud")
+            {
+                continue;
+            }
             let Some(items) = step.get("content").and_then(Value::as_array) else {
                 continue;
             };

@@ -220,9 +220,9 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   </div>
 
   <div id="gate" class="gate hidden">
-    <div id="gate-code" class="gate-code mono">1:1</div>
+    <div id="gate-code" class="gate-code mono">●</div>
     <h2 id="gate-title">Waiting for QR Pairing</h2>
-    <p id="gate-desc">Open Colo → Remote on your Mac and scan the QR code to connect exclusively 1:1.</p>
+    <p id="gate-desc">Open Colo → Remote on your Mac and scan the QR code to connect privately.</p>
   </div>
 
   <main id="chat"></main>
@@ -367,7 +367,7 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     streaming = on;
     stopBtn.classList.toggle("hidden", !on);
     if (label) verbEl.textContent = label;
-    if (!on) { petState = "idle"; verbEl.textContent = "Ready · 1:1"; }
+    if (!on) { petState = "idle"; verbEl.textContent = "Connected · Ready"; }
   }
 
   function applyMode(effectiveMode, screenLocked) {
@@ -508,6 +508,10 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   function connectSSE() {
     if (es) es.close();
     es = new EventSource("/api/events");
+    es.onopen = () => {
+      // Catch up immediately whenever Safari wakes or reconnects SSE
+      loadState();
+    };
     es.onmessage = (e) => {
       try {
         const ev = JSON.parse(e.data);
@@ -551,11 +555,11 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   async function loadState() {
     const res = await fetch("/api/state", { credentials: "same-origin" });
     if (res.status === 401) {
-      showGate("401", "Not Paired", "Open Colo → Remote on your Mac and scan the QR code to pair 1:1.", true);
+      showGate("401", "Not Connected", "Open Colo → Remote on your Mac and scan the QR code to connect.", true);
       return false;
     }
     if (res.status === 403) {
-      showGate("403", "Session Already Paired (1:1)", "Another device holds the exclusive lock. Click New QR in Colo on your Mac to switch phones.", false);
+      showGate("403", "Already Connected Elsewhere", "Another device holds the active session. Click New QR in Colo on your Mac to switch phones.", false);
       return false;
     }
     if (!res.ok) return false;
@@ -563,10 +567,32 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     titleEl.textContent = data.sessionTitle || "Colo Remote";
     applyMode(data.effectiveMode || "mirror", Boolean(data.screenLocked));
     applyHud(data.hud);
-    if (!streaming) renderMessages(data.messages || []);
+
+    // Always reconcile from server truth so finished turns appear immediately after iOS wake
+    const serverStreaming = Boolean(data.isStreaming);
+    renderMessages(data.messages || []);
+    if (serverStreaming && data.activeTurn) {
+      liveWrap = null;
+      liveThinkBuf = data.activeTurn.thinking || "";
+      liveTextBuf = data.activeTurn.text || "";
+      liveTools = (data.activeTurn.tools || []).map(t => ({ name: t.name, done: Boolean(t.done), err: Boolean(t.is_err) }));
+      setStreaming(true, liveTextBuf ? "Composing…" : "Thinking…");
+      petState = liveTextBuf ? "generating" : "thinking";
+      if (liveThinkBuf || liveTextBuf || liveTools.length) {
+        updateLiveWrap();
+      }
+    } else {
+      liveWrap = null;
+      setStreaming(false);
+    }
     showChat();
     return true;
   }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") loadState();
+  });
+  window.addEventListener("focus", () => loadState());
 
   async function sendMessage(text) {
     const clean = text.trim();
@@ -576,7 +602,10 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     sendBtn.disabled = true;
     const empty = chatEl.querySelector(".empty");
     if (empty) empty.remove();
-    appendUser(clean);
+    const lastUser = chatEl.lastElementChild;
+    if (!lastUser || !lastUser.classList.contains("msg-user") || lastUser.textContent.trim() !== clean) {
+      appendUser(clean);
+    }
     setStreaming(true, "Sending…");
     petState = "thinking";
     try {
@@ -660,7 +689,7 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
         body: JSON.stringify({ token })
       });
       if (pairRes.status === 403) {
-        showGate("403", "Session Already Paired (1:1)", "Another device already holds the exclusive pairing lock. Click New QR in Colo on your Mac to switch phones.", false);
+        showGate("403", "Already Connected Elsewhere", "Another device holds the active session. Click New QR in Colo on your Mac to switch phones.", false);
         return;
       }
       if (!pairRes.ok) {

@@ -121,18 +121,16 @@ struct NotchIslandView: View {
                     .transition(.opacity)
                 }
                 if model.remote.isPaired {
-                    HStack(spacing: 3) {
-                        Circle()
-                            .fill(Color(red: 0.18, green: 0.91, blue: 0.71))
-                            .frame(width: 5, height: 5)
-                        Text("1:1")
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .foregroundColor(Color(red: 0.18, green: 0.91, blue: 0.71))
-                    }
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(Color(red: 0.18, green: 0.91, blue: 0.71).opacity(0.16))
-                    .clipShape(Capsule())
+                    Image(systemName: "iphone.radiowaves.left.and.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Color(red: 0.18, green: 0.91, blue: 0.71))
+                        .shadow(
+                            color: Color(red: 0.18, green: 0.91, blue: 0.71).opacity(0.55),
+                            radius: 4,
+                            x: 0,
+                            y: 0
+                        )
+                        .fixedSize()
                 }
                 Text(model.wingReadoutText)
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
@@ -184,7 +182,11 @@ struct NotchIslandView: View {
             tabPill(.hud, label: "HUD", icon: "gauge.medium")
             tabPill(.plans, label: "Plans (\(model.plans.count))", icon: "doc.text")
             tabPill(.project, label: "Project", icon: "folder")
-            tabPill(.remote, label: model.remote.isPaired ? "1:1" : "Remote", icon: "iphone")
+            tabPill(
+                .remote,
+                label: "Remote",
+                icon: model.remote.isPaired ? "iphone.radiowaves.left.and.right" : "iphone"
+            )
 
             Spacer(minLength: 8)
 

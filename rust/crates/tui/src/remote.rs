@@ -37,7 +37,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify, broadcast, mpsc};
 use tokio::task::JoinHandle;
 
-const MIRROR_ACK_TIMEOUT_MS: u64 = 3_500;
+const MIRROR_ACK_TIMEOUT_MS: u64 = 8_000;
 const MAX_RECENT_MSG_IDS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +113,22 @@ struct LedgerEntry {
     ts_ms: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ActiveToolStatus {
+    name: String,
+    done: bool,
+    is_err: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ActiveTurnBuffer {
+    active: bool,
+    mode: String,
+    thinking: String,
+    text: String,
+    tools: Vec<ActiveToolStatus>,
+}
+
 #[derive(Clone)]
 struct RemoteAppState {
     data_dir: PathBuf,
@@ -128,6 +144,7 @@ struct RemoteAppState {
     tx: broadcast::Sender<String>,
     recent_msg_ids: Arc<Mutex<VecDeque<String>>>,
     last_turn_start_ms: Arc<Mutex<i64>>,
+    active_turn: Arc<Mutex<ActiveTurnBuffer>>,
     active_direct_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     shutdown_notify: Arc<Notify>,
     disable_dispatch_for_test: bool,
@@ -494,8 +511,18 @@ async fn handle_state(State(state): State<RemoteAppState>, headers: HeaderMap) -
         messages = view.messages;
     }
 
-    // Append any Direct Rust ledger turns recorded while Mac was locked
+    // Append any Direct Rust ledger turns not already present in the trailing conversation JSON
+    let trailing_keys: Vec<(String, String)> = messages
+        .iter()
+        .rev()
+        .take(6)
+        .map(|m| (m.role.clone(), m.text.trim().to_lowercase()))
+        .collect();
     for entry in read_ledger_entries(&state.data_dir, &session_id) {
+        let key = (entry.role.clone(), entry.text.trim().to_lowercase());
+        if trailing_keys.contains(&key) {
+            continue;
+        }
         messages.push(RemoteMessage {
             index: messages.len(),
             role: entry.role,
@@ -511,6 +538,14 @@ async fn handle_state(State(state): State<RemoteAppState>, headers: HeaderMap) -
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| json!({}));
 
+    let active_turn_snap = state.active_turn.lock().await.clone();
+    let is_streaming = active_turn_snap.active;
+    let active_turn_json = if is_streaming {
+        serde_json::to_value(&active_turn_snap).ok()
+    } else {
+        None
+    };
+
     let (eff, screen_locked) = compute_effective_mode(&state);
     Json(json!({
         "sessionId": session_id,
@@ -518,6 +553,8 @@ async fn handle_state(State(state): State<RemoteAppState>, headers: HeaderMap) -
         "modelId": model_id,
         "effectiveMode": eff,
         "screenLocked": screen_locked,
+        "isStreaming": is_streaming,
+        "activeTurn": active_turn_json,
         "hud": hud,
         "messages": messages,
     }))
@@ -600,7 +637,9 @@ async fn handle_send(
             &serde_json::to_string(&inbox_payload).unwrap_or_default(),
         );
 
-        // Spawn non-blocking ACK watchdog: if LM Studio doesn't start within 3.5s, auto-fallback to Direct Rust
+        // Spawn non-blocking ACK watchdog: if LM Studio doesn't start within 8s
+        // (checked via BOTH remote-events.jsonl turn_start AND active live-hud.json),
+        // auto-fallback to Direct Rust so prompts are never lost on a locked screen.
         let st = state.clone();
         let text_fallback = text.clone();
         let sid = session_id.clone();
@@ -611,7 +650,17 @@ async fn handle_send(
             if last_start >= sent_at {
                 return;
             }
-            // LM Studio didn't acknowledge (e.g. screen just locked or Accessibility denied) -> Direct Rust fallback
+            if let Ok(raw) = std::fs::read_to_string(st.data_dir.join("live-hud.json"))
+                && let Ok(v) = serde_json::from_str::<Value>(&raw)
+            {
+                let updated = v.get("updatedAtMs").and_then(Value::as_f64).unwrap_or(0.0) as i64;
+                let st_name = v.get("state").and_then(Value::as_str).unwrap_or("idle");
+                if updated >= sent_at
+                    && matches!(st_name, "prefilling" | "thinking" | "generating" | "tool")
+                {
+                    return;
+                }
+            }
             run_direct_rust_turn(st, sid, spath, text_fallback).await;
         });
 
@@ -644,23 +693,6 @@ async fn run_direct_rust_turn(
     source_path: Option<PathBuf>,
     user_text: String,
 ) {
-    let _ = state.tx.send(
-        json!({ "type": "turn_start", "mode": "direct", "ts": Utc::now().timestamp_millis() })
-            .to_string(),
-    );
-
-    let now_ms = Utc::now().timestamp_millis();
-    append_ledger_entry(
-        &state.data_dir,
-        &session_id,
-        &LedgerEntry {
-            role: "user".into(),
-            text: user_text.clone(),
-            thinking: None,
-            ts_ms: now_ms,
-        },
-    );
-
     let client = match LlmClient::with_api_key(&state.lms_base_url, state.lms_api_key.clone()) {
         Ok(c) => c,
         Err(e) => {
@@ -687,6 +719,34 @@ async fn run_direct_rust_turn(
             return;
         }
     };
+
+    {
+        let mut buf = state.active_turn.lock().await;
+        *buf = ActiveTurnBuffer {
+            active: true,
+            mode: "direct".into(),
+            thinking: String::new(),
+            text: String::new(),
+            tools: Vec::new(),
+        };
+    }
+    let _ = state.tx.send(
+        json!({ "type": "turn_start", "mode": "direct", "ts": Utc::now().timestamp_millis() })
+            .to_string(),
+    );
+
+    // Only write user turn into the Direct Rust ledger AFTER confirming LM Studio API is reachable
+    let now_ms = Utc::now().timestamp_millis();
+    append_ledger_entry(
+        &state.data_dir,
+        &session_id,
+        &LedgerEntry {
+            role: "user".into(),
+            text: user_text.clone(),
+            thinking: None,
+            ts_ms: now_ms,
+        },
+    );
 
     let cwd = read_bound_project_root(&state.data_dir)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
@@ -756,12 +816,14 @@ async fn run_direct_rust_turn(
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
     let broadcast_tx = state.tx.clone();
+    let active_buf_ref = Arc::clone(&state.active_turn);
     let collector = tokio::spawn(async move {
         let mut final_reply = String::new();
         while let Some(ev) = ev_rx.recv().await {
             match ev {
                 AgentEvent::AssistantDelta(delta) => {
                     final_reply.push_str(&delta);
+                    active_buf_ref.lock().await.text.push_str(&delta);
                     let _ = broadcast_tx
                         .send(json!({ "type": "text_delta", "delta": delta }).to_string());
                 }
@@ -771,10 +833,23 @@ async fn run_direct_rust_turn(
                     }
                 }
                 AgentEvent::ToolStart { name, .. } => {
+                    active_buf_ref.lock().await.tools.push(ActiveToolStatus {
+                        name: name.clone(),
+                        done: false,
+                        is_err: false,
+                    });
                     let _ = broadcast_tx
                         .send(json!({ "type": "tool_start", "name": name }).to_string());
                 }
                 AgentEvent::ToolDone { name, is_err, .. } => {
+                    {
+                        let mut b = active_buf_ref.lock().await;
+                        if let Some(t) = b.tools.iter_mut().rev().find(|t| t.name == name && !t.done)
+                        {
+                            t.done = true;
+                            t.is_err = is_err;
+                        }
+                    }
                     let _ = broadcast_tx.send(
                         json!({ "type": "tool_end", "name": name, "isErr": is_err }).to_string(),
                     );
@@ -815,6 +890,7 @@ async fn run_direct_rust_turn(
         &out_path,
     );
 
+    *state.active_turn.lock().await = ActiveTurnBuffer::default();
     let _ = state.tx.send(json!({ "type": "turn_done" }).to_string());
 }
 
@@ -829,6 +905,7 @@ async fn handle_stop(State(state): State<RemoteAppState>, headers: HeaderMap) ->
     if let Some(h) = state.active_direct_task.lock().await.take() {
         h.abort();
     }
+    *state.active_turn.lock().await = ActiveTurnBuffer::default();
     let _ = state.tx.send(json!({ "type": "turn_done" }).to_string());
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
@@ -902,6 +979,7 @@ pub async fn run_remote_server(opts: RemoteServerOpts) -> Result<()> {
         tx: tx.clone(),
         recent_msg_ids: Arc::new(Mutex::new(VecDeque::new())),
         last_turn_start_ms: Arc::new(Mutex::new(0)),
+        active_turn: Arc::new(Mutex::new(ActiveTurnBuffer::default())),
         active_direct_task: Arc::new(Mutex::new(None)),
         shutdown_notify: Arc::new(Notify::new()),
         disable_dispatch_for_test: false,
@@ -909,11 +987,13 @@ pub async fn run_remote_server(opts: RemoteServerOpts) -> Result<()> {
 
     write_remote_state_snapshot(&state, true).await;
 
-    // Background tailer: forward LM Studio plugin events & live HUD updates over SSE
+    // Background tailer: forward LM Studio plugin events, live HUD updates & .conversation.json flushes over SSE
     let tail_state = state.clone();
     let tailer = tokio::spawn(async move {
         let mut offset: u64 = 0;
+        let mut last_first_line = String::new();
         let mut last_hud_raw = String::new();
+        let mut last_conv_sig: (u64, u64) = (0, 0);
         let mut tick: u32 = 0;
         loop {
             tokio::time::sleep(Duration::from_millis(45)).await;
@@ -922,7 +1002,26 @@ pub async fn run_remote_server(opts: RemoteServerOpts) -> Result<()> {
             let ev_path = events_file(&tail_state.data_dir);
             if let Ok(meta) = std::fs::metadata(&ev_path) {
                 let len = meta.len();
-                if len < offset {
+                let mut reset_needed = len < offset;
+                if !reset_needed && len > 0
+                    && let Ok(mut f0) = std::fs::File::open(&ev_path)
+                {
+                    let mut head_buf = vec![0u8; len.min(256) as usize];
+                    if f0.read(&mut head_buf).is_ok() {
+                        let first_line = String::from_utf8_lossy(&head_buf)
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        if !last_first_line.is_empty() && first_line != last_first_line {
+                            reset_needed = true;
+                        }
+                        if reset_needed || last_first_line.is_empty() {
+                            last_first_line = first_line;
+                        }
+                    }
+                }
+                if reset_needed {
                     offset = 0;
                 }
                 if len > offset
@@ -938,9 +1037,64 @@ pub async fn run_remote_server(opts: RemoteServerOpts) -> Result<()> {
                                 continue;
                             }
                             if let Ok(v) = serde_json::from_str::<Value>(t) {
-                                if v.get("type").and_then(Value::as_str) == Some("turn_start") {
-                                    *tail_state.last_turn_start_ms.lock().await =
-                                        Utc::now().timestamp_millis();
+                                let ev_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+                                match ev_type {
+                                    "turn_start" => {
+                                        *tail_state.last_turn_start_ms.lock().await =
+                                            Utc::now().timestamp_millis();
+                                        let mode = v
+                                            .get("mode")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("mirror")
+                                            .to_string();
+                                        *tail_state.active_turn.lock().await = ActiveTurnBuffer {
+                                            active: true,
+                                            mode,
+                                            thinking: String::new(),
+                                            text: String::new(),
+                                            tools: Vec::new(),
+                                        };
+                                    }
+                                    "thinking_delta" => {
+                                        if let Some(d) = v.get("delta").and_then(Value::as_str) {
+                                            tail_state.active_turn.lock().await.thinking.push_str(d);
+                                        }
+                                    }
+                                    "text_delta" => {
+                                        if let Some(d) = v.get("delta").and_then(Value::as_str) {
+                                            tail_state.active_turn.lock().await.text.push_str(d);
+                                        }
+                                    }
+                                    "tool_start" => {
+                                        if let Some(n) = v.get("name").and_then(Value::as_str) {
+                                            tail_state.active_turn.lock().await.tools.push(
+                                                ActiveToolStatus {
+                                                    name: n.to_string(),
+                                                    done: false,
+                                                    is_err: false,
+                                                },
+                                            );
+                                        }
+                                    }
+                                    "tool_end" => {
+                                        let n = v.get("name").and_then(Value::as_str).unwrap_or("");
+                                        let is_err = v
+                                            .get("isErr")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        let mut ab = tail_state.active_turn.lock().await;
+                                        if let Some(tl) =
+                                            ab.tools.iter_mut().rev().find(|tl| tl.name == n && !tl.done)
+                                        {
+                                            tl.done = true;
+                                            tl.is_err = is_err;
+                                        }
+                                    }
+                                    "turn_done" => {
+                                        *tail_state.active_turn.lock().await =
+                                            ActiveTurnBuffer::default();
+                                    }
+                                    _ => {}
                                 }
                                 let _ = tail_state.tx.send(t.to_string());
                             }
@@ -968,6 +1122,27 @@ pub async fn run_remote_server(opts: RemoteServerOpts) -> Result<()> {
                         );
                     }
                 }
+            }
+
+            // Poll active .conversation.json (mtime, size) every ~1.2s so phone catches up on LM Studio flushes
+            if tick % 26 == 0
+                && let Some((_, conv_path)) = resolve_active_session_file(
+                    &tail_state.data_dir,
+                    tail_state.session_override.as_deref(),
+                )
+                && let Ok(meta) = std::fs::metadata(&conv_path)
+            {
+                let mtime_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let sig = (mtime_ms, meta.len());
+                if last_conv_sig != (0, 0) && sig != last_conv_sig {
+                    let _ = tail_state.tx.send(json!({ "type": "state_sync" }).to_string());
+                }
+                last_conv_sig = sig;
             }
         }
     });
@@ -1027,6 +1202,7 @@ mod tests {
             tx,
             recent_msg_ids: Arc::new(Mutex::new(VecDeque::new())),
             last_turn_start_ms: Arc::new(Mutex::new(0)),
+            active_turn: Arc::new(Mutex::new(ActiveTurnBuffer::default())),
             active_direct_task: Arc::new(Mutex::new(None)),
             shutdown_notify: Arc::new(Notify::new()),
             disable_dispatch_for_test: true,

@@ -569,6 +569,17 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     loadExplicitScopePin(rawWorkingDir),
   );
   const scopeId = resolvedScope.scopeId;
+  const remoteTurnStartedAtMs = Date.now();
+  const lastWireContent = String(wireMessages[wireMessages.length - 1]?.content ?? "").trim();
+  const earlyRemoteAckSent = !lastWireContent.startsWith("/");
+  if (earlyRemoteAckSent) {
+    emitRemoteEvent({
+      type: "turn_start",
+      mode: "mirror",
+      sessionId: scopeId,
+      ts: remoteTurnStartedAtMs,
+    });
+  }
   sleepScope = scopeId;
   let boundProject = loadBoundProject(scopeId);
   let workspaceRoot = boundProject?.rootPath ?? rawWorkingDir;
@@ -1725,9 +1736,15 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       : "none";
 
   const prefillStartMs = Date.now();
-  const remoteTurnStartedAtMs = Date.now();
   const remoteBatcher = createRemoteDeltaBatcher();
-  emitRemoteEvent({ type: "turn_start", mode: "mirror", sessionId: scopeId, ts: remoteTurnStartedAtMs });
+  if (!earlyRemoteAckSent) {
+    emitRemoteEvent({
+      type: "turn_start",
+      mode: "mirror",
+      sessionId: scopeId,
+      ts: remoteTurnStartedAtMs,
+    });
+  }
   const logStartOffset = currentLogByteOffset();
   publishLiveHud(
     {
@@ -2256,11 +2273,17 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       onPredictionFragment: (fragment) => {
         markPrefillDone();
         if (loopAbort.signal.aborted) return;
+        if (consumeRemoteCancel(remoteTurnStartedAtMs)) {
+          loopAbort.abort();
+          void pred.cancel();
+          return;
+        }
         genTokInRound += Math.max(1, fragment.tokensCount || 1);
         if (fragment.reasoningType === "none") {
           thinkingBlock = undefined;
           generatedOutput += fragment.content;
           mainBlock().appendText(fragment.content, { tokensCount: fragment.tokensCount });
+          remoteBatcher.pushText(fragment.content);
           updateGenHud(false);
         } else {
           thinkingBlock ??= ctl.createContentBlock({
@@ -2268,7 +2291,10 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
             style: { type: "thinking" },
           });
           const cleanThink = cleanStreamReasoningChunk(fragment.content);
-          if (cleanThink) thinkingBlock.appendText(cleanThink, { tokensCount: fragment.tokensCount });
+          if (cleanThink) {
+            thinkingBlock.appendText(cleanThink, { tokensCount: fragment.tokensCount });
+            remoteBatcher.pushThinking(cleanThink);
+          }
           if (fragment.reasoningType === "reasoning") {
             updateGenHud(true);
             if (watchdog.feed(cleanThink, fragment.tokensCount)) {
