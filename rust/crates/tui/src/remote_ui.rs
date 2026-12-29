@@ -120,9 +120,37 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     background: rgba(56,189,248,0.14); border-bottom: 1px solid rgba(56,189,248,0.28); color: #BAE6FD;
   }
   .hidden { display: none !important; }
+  .chat-stage {
+    position: relative; flex: 1; min-height: 0;
+    display: flex; flex-direction: column;
+  }
   #chat {
     flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch;
-    padding: 14px 12px; display: flex; flex-direction: column; gap: 12px;
+    padding: 14px 12px 54px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .scroll-bottom {
+    position: absolute; left: 50%; bottom: 12px;
+    transform: translate(-50%, 10px);
+    width: 36px; height: 36px; border-radius: 999px;
+    background: rgba(20, 23, 32, 0.88);
+    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    color: #F4F7FC; font-size: 16px; font-weight: 600; line-height: 1;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+    display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer; z-index: 15;
+    opacity: 0; pointer-events: none;
+    transition: opacity 0.18s ease, transform 0.18s ease;
+  }
+  .scroll-bottom.show {
+    opacity: 1; pointer-events: auto;
+    transform: translate(-50%, 0);
+  }
+  .scroll-bottom:active { background: rgba(56, 189, 248, 0.28); }
+  .scroll-bottom.has-new::after {
+    content: ""; position: absolute; top: -2px; right: -2px;
+    width: 8px; height: 8px; border-radius: 999px;
+    background: var(--emerald); border: 1.5px solid #09090B;
   }
   .msg-user {
     align-self: flex-end; max-width: 85%;
@@ -377,7 +405,10 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     <p id="gate-desc">Open Colo → Remote on your Mac and scan the QR code to connect privately.</p>
   </div>
 
-  <main id="chat"></main>
+  <div class="chat-stage">
+    <main id="chat"></main>
+    <button type="button" id="scroll-bottom" class="scroll-bottom" aria-label="Scroll to bottom" title="Jump to bottom">↓</button>
+  </div>
 
   <footer id="footer" class="footer hidden">
     <div id="slash-pop" class="slash-pop hidden" role="listbox" aria-label="Slash commands"></div>
@@ -413,6 +444,7 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   const streamCanvas = document.getElementById("magic-stream");
   const connDot = document.getElementById("conn-dot");
   const chatEl = document.getElementById("chat");
+  const scrollBtn = document.getElementById("scroll-bottom");
   const gateEl = document.getElementById("gate");
   const footerEl = document.getElementById("footer");
   const inputEl = document.getElementById("input");
@@ -1158,6 +1190,23 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     lockedBanner.classList.toggle("hidden", !direct);
   }
 
+  function isNearBottom() {
+    return chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight <= 80;
+  }
+  function updateScrollBtn() {
+    const away = !isNearBottom();
+    scrollBtn.classList.toggle("show", away);
+    if (!away) scrollBtn.classList.remove("has-new");
+  }
+  function scrollToBottom(smooth) {
+    if (smooth && chatEl.scrollTo) chatEl.scrollTo({ top: chatEl.scrollHeight, behavior: "smooth" });
+    else chatEl.scrollTop = chatEl.scrollHeight;
+    scrollBtn.classList.remove("has-new");
+    updateScrollBtn();
+  }
+  chatEl.addEventListener("scroll", updateScrollBtn, { passive: true });
+  scrollBtn.addEventListener("click", () => scrollToBottom(true));
+
   function applyHud(h) {
     if (!h) return;
     lastHud = h;
@@ -1181,14 +1230,21 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
       metaLabel.textContent = `${kv} · ${tps}`;
     }
 
-    if (h.activeTool) liveActiveTool = h.activeTool;
-    if (h.state && isActiveState(h.state)) {
-      petState = h.state;
+    const hudUpdatedMs = Number(h.updatedAtMs || 0);
+    const hudAgeMs = hudUpdatedMs > 0 ? Date.now() - hudUpdatedMs : Infinity;
+    const statusStr = String(h.statusLine || "");
+    const finishedTool = statusStr.trim().startsWith("✓") && hudAgeMs >= 15000;
+    const hudStale = hudAgeMs > 120000 || finishedTool;
+    const effectiveHudState = (h.state && isActiveState(h.state) && hudStale && !streaming) ? "idle" : h.state;
+
+    if (effectiveHudState && isActiveState(effectiveHudState)) {
+      if (h.activeTool) liveActiveTool = h.activeTool;
+      petState = effectiveHudState;
       manualVerbOverride = null;
-      if (h.state === "prefilling" || h.state === "thinking" || h.state === "generating" || h.state === "tool") {
+      if (effectiveHudState === "prefilling" || effectiveHudState === "thinking" || effectiveHudState === "generating" || effectiveHudState === "tool") {
         stopBtn.classList.remove("hidden");
       }
-    } else if (h.state === "idle") {
+    } else if (effectiveHudState === "idle") {
       if (!streaming && Date.now() - lastSendAtMs > 1500) {
         petState = "idle";
         liveActiveTool = "";
@@ -1199,11 +1255,13 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   }
 
   function appendUser(text) {
+    const stick = isNearBottom();
     const el = document.createElement("div");
     el.className = "msg-user";
     el.textContent = text;
     chatEl.appendChild(el);
-    chatEl.scrollTop = chatEl.scrollHeight;
+    if (stick) scrollToBottom(false);
+    else { scrollBtn.classList.add("has-new"); updateScrollBtn(); }
     return el;
   }
 
@@ -1243,8 +1301,10 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
       wrap.appendChild(box);
       renderMermaidBoxes(box);
     }
+    const stick = isNearBottom();
     chatEl.appendChild(wrap);
-    chatEl.scrollTop = chatEl.scrollHeight;
+    if (stick) scrollToBottom(false);
+    else { scrollBtn.classList.add("has-new"); updateScrollBtn(); }
     return wrap;
   }
 
@@ -1252,6 +1312,7 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     chatEl.innerHTML = "";
     if (!msgs || !msgs.length) {
       chatEl.innerHTML = '<div class="empty">No messages yet. Type below or enter <code>/</code> for commands.</div>';
+      updateScrollBtn();
       return;
     }
     for (const m of msgs) {
@@ -1270,7 +1331,7 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
       }
     }
     renderMermaidBoxes(chatEl);
-    chatEl.scrollTop = chatEl.scrollHeight;
+    scrollToBottom(false);
   }
 
   function ensureLiveWrap() {
@@ -1286,6 +1347,7 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   }
 
   function updateLiveWrap() {
+    const stick = isNearBottom();
     const w = ensureLiveWrap();
     w.innerHTML = "";
     if (liveThinkBuf) {
@@ -1313,7 +1375,8 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
       w.appendChild(box);
       renderMermaidBoxes(box);
     }
-    chatEl.scrollTop = chatEl.scrollHeight;
+    if (stick) scrollToBottom(false);
+    else { scrollBtn.classList.add("has-new"); updateScrollBtn(); }
   }
 
   function connectSSE() {
@@ -1611,5 +1674,6 @@ mod tests {
         assert!(REMOTE_MOBILE_HTML.contains("queue-tray"));
         assert!(REMOTE_MOBILE_HTML.contains("/api/queue/"));
         assert!(REMOTE_MOBILE_HTML.contains("queue_sync"));
+        assert!(REMOTE_MOBILE_HTML.contains("scroll-bottom"));
     }
 }

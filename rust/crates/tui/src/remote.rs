@@ -727,13 +727,13 @@ async fn handle_state(State(state): State<RemoteAppState>, headers: HeaderMap) -
         });
     }
 
+    let active_turn_snap = state.active_turn.lock().await.clone();
+    let is_streaming = active_turn_snap.active;
     let hud: Value = std::fs::read_to_string(state.data_dir.join("live-hud.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| json!({}));
-
-    let active_turn_snap = state.active_turn.lock().await.clone();
-    let is_streaming = active_turn_snap.active;
+    let hud = normalize_hud_freshness(hud, is_streaming);
     let active_turn_json = if is_streaming {
         serde_json::to_value(&active_turn_snap).ok()
     } else {
@@ -780,6 +780,30 @@ async fn handle_events(State(state): State<RemoteAppState>, headers: HeaderMap) 
         .into_response()
 }
 
+fn normalize_hud_freshness(mut hud: Value, turn_active: bool) -> Value {
+    if turn_active {
+        return hud;
+    }
+    let Some(obj) = hud.as_object_mut() else {
+        return hud;
+    };
+    let st_name = obj.get("state").and_then(Value::as_str).unwrap_or("idle");
+    if !matches!(st_name, "prefilling" | "thinking" | "generating" | "tool") {
+        return hud;
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    let updated = obj.get("updatedAtMs").and_then(Value::as_f64).unwrap_or(0.0) as i64;
+    let status_line = obj.get("statusLine").and_then(Value::as_str).unwrap_or("");
+    let finished_tool = status_line.trim_start().starts_with('✓') && (now_ms - updated) >= 15_000;
+    let stale = updated <= 0 || (now_ms - updated) >= HUD_BUSY_FRESH_MS || finished_tool;
+    if stale {
+        obj.insert("state".into(), json!("idle"));
+        obj.insert("activeTool".into(), Value::Null);
+        obj.insert("statusLine".into(), json!("Ready"));
+    }
+    hud
+}
+
 async fn is_model_busy(state: &RemoteAppState) -> bool {
     if state.active_turn.lock().await.active {
         return true;
@@ -802,8 +826,12 @@ async fn is_model_busy(state: &RemoteAppState) -> bool {
     {
         let st_name = v.get("state").and_then(Value::as_str).unwrap_or("idle");
         let updated = v.get("updatedAtMs").and_then(Value::as_f64).unwrap_or(0.0) as i64;
+        let status_line = v.get("statusLine").and_then(Value::as_str).unwrap_or("");
+        let finished_tool =
+            status_line.trim_start().starts_with('✓') && (now_ms - updated) >= 15_000;
         if matches!(st_name, "prefilling" | "thinking" | "generating" | "tool")
             && (now_ms - updated) < HUD_BUSY_FRESH_MS
+            && !finished_tool
         {
             return true;
         }
@@ -1535,6 +1563,8 @@ pub async fn run_remote_server(opts: RemoteServerOpts) -> Result<()> {
                 {
                     last_hud_raw = raw.clone();
                     if let Ok(hud) = serde_json::from_str::<Value>(&raw) {
+                        let turn_active = tail_state.active_turn.lock().await.active;
+                        let hud = normalize_hud_freshness(hud, turn_active);
                         let (eff, locked) = compute_effective_mode(&tail_state);
                         let _ = tail_state.tx.send(
                             json!({
@@ -1932,5 +1962,27 @@ mod tests {
         );
         assert_eq!(RemoteTransport::from_str_lossy("ngrok"), RemoteTransport::Ngrok);
         assert_eq!(RemoteTransport::Ngrok.as_str(), "ngrok");
+    }
+
+    #[test]
+    fn normalizes_stale_active_hud_to_idle() {
+        let now = Utc::now().timestamp_millis();
+        let stale = json!({
+            "state": "tool",
+            "activeTool": "sh_exec",
+            "statusLine": "✓ 'sh_exec' finished (0.4s)",
+            "updatedAtMs": now - 300_000,
+        });
+        let out_stale = normalize_hud_freshness(stale, false);
+        assert_eq!(out_stale["state"], "idle");
+        assert!(out_stale["activeTool"].is_null());
+
+        let fresh = json!({
+            "state": "prefilling",
+            "statusLine": "Prefilling 37%",
+            "updatedAtMs": now - 5_000,
+        });
+        let out_fresh = normalize_hud_freshness(fresh, false);
+        assert_eq!(out_fresh["state"], "prefilling");
     }
 }

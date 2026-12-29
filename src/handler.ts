@@ -1955,6 +1955,16 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         // Ignore
       }
     }
+    publishLiveHud(
+      {
+        state: "idle",
+        activeTool: undefined,
+        statusLine: "Stopped",
+      },
+      true,
+    );
+    remoteBatcher.flush();
+    emitRemoteEvent({ type: "turn_done" });
   });
 
   const effectiveThinkingCap =
