@@ -942,6 +942,7 @@ describe("/project sandboxed coding workspace, write confinement, project skills
 
       delete process.env.SILICON_HARNESS_BIN;
       const managed = getManagedRustBinPath();
+      assert.ok(managed.startsWith(TEST_HOME), "test must stay inside TEST_HOME");
       fs.mkdirSync(path.dirname(managed), { recursive: true });
       fs.writeFileSync(managed, "#!/bin/sh\n", "utf8");
       fs.chmodSync(managed, 0o755);

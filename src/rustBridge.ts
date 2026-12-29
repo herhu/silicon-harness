@@ -10,7 +10,9 @@ export const HIPPOCAMPUS_PROTOCOL = 5;
 
 export function getManagedRustBinPath(): string {
   const exe = process.platform === "win32" ? "silicon-harness.exe" : "silicon-harness";
-  return path.join(os.homedir(), ".silicon-harness", "bin", exe);
+  const baseDir =
+    process.env.SILICON_HARNESS_HOME?.trim() || path.join(os.homedir(), ".silicon-harness");
+  return path.join(baseDir, "bin", exe);
 }
 
 function isExecutableFile(p: string): boolean {
