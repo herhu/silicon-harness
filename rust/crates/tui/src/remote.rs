@@ -3,11 +3,11 @@ use crate::remote_auth::{
 };
 use crate::remote_ui::REMOTE_MOBILE_HTML;
 use anyhow::{Context, Result};
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::stream;
@@ -39,6 +39,10 @@ use tokio::task::JoinHandle;
 
 const MIRROR_ACK_TIMEOUT_MS: u64 = 8_000;
 const MAX_RECENT_MSG_IDS: usize = 64;
+const MAX_QUEUED_MESSAGES: usize = 20;
+const BUSY_DISPATCH_GRACE_MS: i64 = 2_500;
+const HUD_BUSY_FRESH_MS: i64 = 120_000;
+const QUEUE_IDLE_SETTLE_MS: i64 = 750;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteTransport {
@@ -129,6 +133,14 @@ struct ActiveTurnBuffer {
     tools: Vec<ActiveToolStatus>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct QueuedMessage {
+    id: String,
+    text: String,
+    #[serde(rename = "createdAtMs")]
+    created_at_ms: i64,
+}
+
 #[derive(Clone)]
 struct RemoteAppState {
     data_dir: PathBuf,
@@ -146,6 +158,10 @@ struct RemoteAppState {
     last_turn_start_ms: Arc<Mutex<i64>>,
     active_turn: Arc<Mutex<ActiveTurnBuffer>>,
     active_direct_task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    queued_messages: Arc<Mutex<VecDeque<QueuedMessage>>>,
+    queue_paused: Arc<Mutex<bool>>,
+    pending_send_now_id: Arc<Mutex<Option<String>>>,
+    last_dispatch_ms: Arc<Mutex<i64>>,
     shutdown_notify: Arc<Notify>,
     disable_dispatch_for_test: bool,
 }
@@ -428,6 +444,8 @@ fn build_router(state: RemoteAppState) -> Router {
         .route("/api/state", get(handle_state))
         .route("/api/events", get(handle_events))
         .route("/api/send", post(handle_send))
+        .route("/api/queue/{id}", delete(handle_queue_delete))
+        .route("/api/queue/{id}/send", post(handle_queue_send_now))
         .route("/api/stop", post(handle_stop))
         .route("/api/control/repair", post(handle_control_repair))
         .route("/api/control/stop", post(handle_control_stop))
@@ -546,6 +564,9 @@ async fn handle_state(State(state): State<RemoteAppState>, headers: HeaderMap) -
         None
     };
 
+    let queued_items: Vec<QueuedMessage> = state.queued_messages.lock().await.iter().cloned().collect();
+    let queue_paused = *state.queue_paused.lock().await;
+
     let (eff, screen_locked) = compute_effective_mode(&state);
     Json(json!({
         "sessionId": session_id,
@@ -555,6 +576,8 @@ async fn handle_state(State(state): State<RemoteAppState>, headers: HeaderMap) -
         "screenLocked": screen_locked,
         "isStreaming": is_streaming,
         "activeTurn": active_turn_json,
+        "queuedMessages": queued_items,
+        "queuePaused": queue_paused,
         "hud": hud,
         "messages": messages,
     }))
@@ -581,41 +604,64 @@ async fn handle_events(State(state): State<RemoteAppState>, headers: HeaderMap) 
         .into_response()
 }
 
-async fn handle_send(
-    State(state): State<RemoteAppState>,
-    headers: HeaderMap,
-    Json(req): Json<SendRequest>,
-) -> Response {
-    if !require_paired(&state, &headers).await {
-        return (StatusCode::UNAUTHORIZED, "Not paired").into_response();
+async fn is_model_busy(state: &RemoteAppState) -> bool {
+    if state.active_turn.lock().await.active {
+        return true;
     }
-    let text = req.text.trim().to_string();
-    if text.is_empty() {
-        return (StatusCode::BAD_REQUEST, "Empty message").into_response();
-    }
-
-    // Idempotent deduplication on client_msg_id
-    let msg_id = req
-        .client_msg_id
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if state
+        .active_direct_task
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|h| !h.is_finished())
     {
-        let mut recent = state.recent_msg_ids.lock().await;
-        if recent.iter().any(|id| id == &msg_id) {
-            return (StatusCode::OK, Json(json!({ "ok": true, "dedup": true, "id": msg_id })))
-                .into_response();
-        }
-        recent.push_back(msg_id.clone());
-        while recent.len() > MAX_RECENT_MSG_IDS {
-            recent.pop_front();
+        return true;
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    if now_ms - *state.last_dispatch_ms.lock().await < BUSY_DISPATCH_GRACE_MS {
+        return true;
+    }
+    if let Ok(raw) = std::fs::read_to_string(state.data_dir.join("live-hud.json"))
+        && let Ok(v) = serde_json::from_str::<Value>(&raw)
+    {
+        let st_name = v.get("state").and_then(Value::as_str).unwrap_or("idle");
+        let updated = v.get("updatedAtMs").and_then(Value::as_f64).unwrap_or(0.0) as i64;
+        if matches!(st_name, "prefilling" | "thinking" | "generating" | "tool")
+            && (now_ms - updated) < HUD_BUSY_FRESH_MS
+        {
+            return true;
         }
     }
+    false
+}
+
+async fn snapshot_queue(state: &RemoteAppState) -> (Vec<QueuedMessage>, bool) {
+    let items: Vec<QueuedMessage> = state.queued_messages.lock().await.iter().cloned().collect();
+    let paused = *state.queue_paused.lock().await;
+    (items, paused)
+}
+
+async fn broadcast_queue_sync(state: &RemoteAppState) {
+    let (items, paused) = snapshot_queue(state).await;
+    let _ = state.tx.send(
+        json!({
+            "type": "queue_sync",
+            "queuedMessages": items,
+            "queuePaused": paused,
+        })
+        .to_string(),
+    );
+}
+
+async fn dispatch_prompt_now(state: &RemoteAppState, msg_id: String, text: String) -> &'static str {
+    *state.last_dispatch_ms.lock().await = Utc::now().timestamp_millis();
+    *state.queue_paused.lock().await = false;
 
     if state.disable_dispatch_for_test {
-        return (StatusCode::OK, Json(json!({ "ok": true, "mode": "test", "id": msg_id })))
-            .into_response();
+        return "test";
     }
 
-    let (eff, _) = compute_effective_mode(&state);
+    let (eff, _) = compute_effective_mode(state);
     let active_session =
         resolve_active_session_file(&state.data_dir, state.session_override.as_deref());
     let session_id = active_session
@@ -664,11 +710,7 @@ async fn handle_send(
             run_direct_rust_turn(st, sid, spath, text_fallback).await;
         });
 
-        return (
-            StatusCode::OK,
-            Json(json!({ "ok": true, "mode": "mirror", "id": msg_id })),
-        )
-            .into_response();
+        return "mirror";
     }
 
     // Path 2: Direct Rust Engine
@@ -680,9 +722,196 @@ async fn handle_send(
     });
     *state.active_direct_task.lock().await = Some(handle);
 
+    "direct"
+}
+
+async fn handle_send(
+    State(state): State<RemoteAppState>,
+    headers: HeaderMap,
+    Json(req): Json<SendRequest>,
+) -> Response {
+    if !require_paired(&state, &headers).await {
+        return (StatusCode::UNAUTHORIZED, "Not paired").into_response();
+    }
+    let text = req.text.trim().to_string();
+    if text.is_empty() {
+        return (StatusCode::BAD_REQUEST, "Empty message").into_response();
+    }
+
+    // Idempotent deduplication on client_msg_id
+    let msg_id = req
+        .client_msg_id
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    {
+        let mut recent = state.recent_msg_ids.lock().await;
+        if recent.iter().any(|id| id == &msg_id) {
+            return (StatusCode::OK, Json(json!({ "ok": true, "dedup": true, "id": msg_id })))
+                .into_response();
+        }
+        recent.push_back(msg_id.clone());
+        while recent.len() > MAX_RECENT_MSG_IDS {
+            recent.pop_front();
+        }
+    }
+
+    let busy = is_model_busy(&state).await;
+    let has_queue = !state.queued_messages.lock().await.is_empty();
+    if busy || has_queue {
+        {
+            let mut q = state.queued_messages.lock().await;
+            if q.len() >= MAX_QUEUED_MESSAGES {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Message queue is full (max 20)",
+                )
+                    .into_response();
+            }
+            q.push_back(QueuedMessage {
+                id: msg_id.clone(),
+                text,
+                created_at_ms: Utc::now().timestamp_millis(),
+            });
+        }
+        *state.queue_paused.lock().await = false;
+        broadcast_queue_sync(&state).await;
+        let (items, paused) = snapshot_queue(&state).await;
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "queued": true,
+                "id": msg_id,
+                "queuedMessages": items,
+                "queuePaused": paused,
+            })),
+        )
+            .into_response();
+    }
+
+    let mode = dispatch_prompt_now(&state, msg_id.clone(), text).await;
     (
         StatusCode::OK,
-        Json(json!({ "ok": true, "mode": "direct", "id": msg_id })),
+        Json(json!({ "ok": true, "queued": false, "mode": mode, "id": msg_id })),
+    )
+        .into_response()
+}
+
+async fn handle_queue_delete(
+    State(state): State<RemoteAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !require_paired(&state, &headers).await {
+        return (StatusCode::UNAUTHORIZED, "Not paired").into_response();
+    }
+    let emptied = {
+        let mut q = state.queued_messages.lock().await;
+        q.retain(|m| m.id != id);
+        q.is_empty()
+    };
+    {
+        let mut pending = state.pending_send_now_id.lock().await;
+        if pending.as_deref() == Some(id.as_str()) {
+            *pending = None;
+        }
+    }
+    if emptied {
+        *state.queue_paused.lock().await = false;
+    }
+    broadcast_queue_sync(&state).await;
+    let (items, paused) = snapshot_queue(&state).await;
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "queuedMessages": items,
+            "queuePaused": paused,
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_queue_send_now(
+    State(state): State<RemoteAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !require_paired(&state, &headers).await {
+        return (StatusCode::UNAUTHORIZED, "Not paired").into_response();
+    }
+    let exists = state.queued_messages.lock().await.iter().any(|m| m.id == id);
+    if !exists {
+        return (StatusCode::NOT_FOUND, "Queued message not found").into_response();
+    }
+    *state.queue_paused.lock().await = false;
+
+    if !is_model_busy(&state).await {
+        let popped = {
+            let mut q = state.queued_messages.lock().await;
+            q.iter()
+                .position(|m| m.id == id)
+                .and_then(|pos| q.remove(pos))
+        };
+        {
+            let mut pending = state.pending_send_now_id.lock().await;
+            if pending.as_deref() == Some(id.as_str()) {
+                *pending = None;
+            }
+        }
+        if let Some(item) = popped {
+            broadcast_queue_sync(&state).await;
+            let _ = state.tx.send(
+                json!({
+                    "type": "queued_dispatched",
+                    "id": item.id,
+                    "text": item.text,
+                })
+                .to_string(),
+            );
+            let mode = dispatch_prompt_now(&state, item.id, item.text).await;
+            let (items, paused) = snapshot_queue(&state).await;
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "dispatched": true,
+                    "mode": mode,
+                    "queuedMessages": items,
+                    "queuePaused": paused,
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    // Model is busy: move item to front, remember priority id, and request cancel cleanly.
+    // Do NOT clear last_dispatch_ms or force-send early; the tailer waits for idle.
+    {
+        let mut q = state.queued_messages.lock().await;
+        if let Some(pos) = q.iter().position(|m| m.id == id)
+            && let Some(item) = q.remove(pos)
+        {
+            q.push_front(item);
+        }
+    }
+    *state.pending_send_now_id.lock().await = Some(id);
+    let _ = write_file_atomic(
+        &cancel_file(&state.data_dir),
+        &json!({ "timestampMs": Utc::now().timestamp_millis() }).to_string(),
+    );
+    if let Some(h) = state.active_direct_task.lock().await.take() {
+        h.abort();
+    }
+    broadcast_queue_sync(&state).await;
+    let (items, paused) = snapshot_queue(&state).await;
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "stoppingCurrent": true,
+            "queuedMessages": items,
+            "queuePaused": paused,
+        })),
     )
         .into_response()
 }
@@ -906,6 +1135,11 @@ async fn handle_stop(State(state): State<RemoteAppState>, headers: HeaderMap) ->
         h.abort();
     }
     *state.active_turn.lock().await = ActiveTurnBuffer::default();
+    if !state.queued_messages.lock().await.is_empty() {
+        *state.queue_paused.lock().await = true;
+        *state.pending_send_now_id.lock().await = None;
+        broadcast_queue_sync(&state).await;
+    }
     let _ = state.tx.send(json!({ "type": "turn_done" }).to_string());
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
@@ -981,19 +1215,24 @@ pub async fn run_remote_server(opts: RemoteServerOpts) -> Result<()> {
         last_turn_start_ms: Arc::new(Mutex::new(0)),
         active_turn: Arc::new(Mutex::new(ActiveTurnBuffer::default())),
         active_direct_task: Arc::new(Mutex::new(None)),
+        queued_messages: Arc::new(Mutex::new(VecDeque::new())),
+        queue_paused: Arc::new(Mutex::new(false)),
+        pending_send_now_id: Arc::new(Mutex::new(None)),
+        last_dispatch_ms: Arc::new(Mutex::new(0)),
         shutdown_notify: Arc::new(Notify::new()),
         disable_dispatch_for_test: false,
     };
 
     write_remote_state_snapshot(&state, true).await;
 
-    // Background tailer: forward LM Studio plugin events, live HUD updates & .conversation.json flushes over SSE
+    // Background tailer: forward LM Studio plugin events, live HUD updates, auto-drain queue & .conversation.json flushes over SSE
     let tail_state = state.clone();
     let tailer = tokio::spawn(async move {
         let mut offset: u64 = 0;
         let mut last_first_line = String::new();
         let mut last_hud_raw = String::new();
         let mut last_conv_sig: (u64, u64) = (0, 0);
+        let mut idle_since_ms: Option<i64> = None;
         let mut tick: u32 = 0;
         loop {
             tokio::time::sleep(Duration::from_millis(45)).await;
@@ -1042,6 +1281,7 @@ pub async fn run_remote_server(opts: RemoteServerOpts) -> Result<()> {
                                     "turn_start" => {
                                         *tail_state.last_turn_start_ms.lock().await =
                                             Utc::now().timestamp_millis();
+                                        *tail_state.queue_paused.lock().await = false;
                                         let mode = v
                                             .get("mode")
                                             .and_then(Value::as_str)
@@ -1121,6 +1361,47 @@ pub async fn run_remote_server(opts: RemoteServerOpts) -> Result<()> {
                             .to_string(),
                         );
                     }
+                }
+
+                // Auto-drain queued messages once LM Studio settles idle
+                let has_queued = !tail_state.queued_messages.lock().await.is_empty();
+                let paused = *tail_state.queue_paused.lock().await;
+                if has_queued && !paused {
+                    if is_model_busy(&tail_state).await {
+                        idle_since_ms = None;
+                    } else {
+                        let now_ms = Utc::now().timestamp_millis();
+                        let since = *idle_since_ms.get_or_insert(now_ms);
+                        if now_ms - since >= QUEUE_IDLE_SETTLE_MS {
+                            let target_id = tail_state.pending_send_now_id.lock().await.take();
+                            let popped = {
+                                let mut q = tail_state.queued_messages.lock().await;
+                                if let Some(tid) = target_id {
+                                    q.iter()
+                                        .position(|m| m.id == tid)
+                                        .and_then(|pos| q.remove(pos))
+                                        .or_else(|| q.pop_front())
+                                } else {
+                                    q.pop_front()
+                                }
+                            };
+                            idle_since_ms = None;
+                            if let Some(item) = popped {
+                                broadcast_queue_sync(&tail_state).await;
+                                let _ = tail_state.tx.send(
+                                    json!({
+                                        "type": "queued_dispatched",
+                                        "id": item.id,
+                                        "text": item.text,
+                                    })
+                                    .to_string(),
+                                );
+                                let _ = dispatch_prompt_now(&tail_state, item.id, item.text).await;
+                            }
+                        }
+                    }
+                } else {
+                    idle_since_ms = None;
                 }
             }
 
@@ -1204,6 +1485,10 @@ mod tests {
             last_turn_start_ms: Arc::new(Mutex::new(0)),
             active_turn: Arc::new(Mutex::new(ActiveTurnBuffer::default())),
             active_direct_task: Arc::new(Mutex::new(None)),
+            queued_messages: Arc::new(Mutex::new(VecDeque::new())),
+            queue_paused: Arc::new(Mutex::new(false)),
+            pending_send_now_id: Arc::new(Mutex::new(None)),
+            last_dispatch_ms: Arc::new(Mutex::new(0)),
             shutdown_notify: Arc::new(Notify::new()),
             disable_dispatch_for_test: true,
         }
@@ -1326,6 +1611,129 @@ mod tests {
         let b2 = axum::body::to_bytes(r_s2.into_body(), 4096).await.unwrap();
         let j2: Value = serde_json::from_slice(&b2).unwrap();
         assert_eq!(j2["dedup"], true);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn queues_messages_while_busy_and_supports_delete_and_send_now() {
+        let tmp = std::env::temp_dir().join(format!("sh-remote-qtest-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state = make_test_state(tmp.clone());
+        let tok = state.auth.lock().await.pairing_token.clone();
+        let app = build_router(state.clone());
+
+        let r_pair = call_app(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/pair")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "token": tok }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r_pair.status(), StatusCode::OK);
+        let set_cookie = r_pair
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // Mark model busy
+        state.active_turn.lock().await.active = true;
+
+        // First message while busy queues instead of dispatching
+        let r1 = call_app(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/send")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &set_cookie)
+                .body(Body::from(json!({ "text": "first queued", "client_msg_id": "q-1" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r1.status(), StatusCode::OK);
+        let b1 = axum::body::to_bytes(r1.into_body(), 4096).await.unwrap();
+        let j1: Value = serde_json::from_slice(&b1).unwrap();
+        assert_eq!(j1["queued"], true);
+        assert_eq!(j1["queuedMessages"].as_array().unwrap().len(), 1);
+
+        // Second message also queues
+        let r2 = call_app(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/send")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &set_cookie)
+                .body(Body::from(json!({ "text": "second queued", "client_msg_id": "q-2" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r2.status(), StatusCode::OK);
+        let b2 = axum::body::to_bytes(r2.into_body(), 4096).await.unwrap();
+        let j2: Value = serde_json::from_slice(&b2).unwrap();
+        assert_eq!(j2["queued"], true);
+        assert_eq!(j2["queuedMessages"].as_array().unwrap().len(), 2);
+
+        // GET /api/state exposes both queued messages
+        let r_st = call_app(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri("/api/state")
+                .header(header::COOKIE, &set_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r_st.status(), StatusCode::OK);
+        let bst = axum::body::to_bytes(r_st.into_body(), usize::MAX).await.unwrap();
+        let jst: Value = serde_json::from_slice(&bst).unwrap();
+        assert_eq!(jst["queuedMessages"].as_array().unwrap().len(), 2);
+
+        // DELETE second message
+        let r_del = call_app(
+            &app,
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/queue/q-2")
+                .header(header::COOKIE, &set_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r_del.status(), StatusCode::OK);
+        let bdel = axum::body::to_bytes(r_del.into_body(), 4096).await.unwrap();
+        let jdel: Value = serde_json::from_slice(&bdel).unwrap();
+        assert_eq!(jdel["queuedMessages"].as_array().unwrap().len(), 1);
+        assert_eq!(jdel["queuedMessages"][0]["id"], "q-1");
+
+        // Clear busy state and send first message now
+        state.active_turn.lock().await.active = false;
+        let r_sn = call_app(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/queue/q-1/send")
+                .header(header::COOKIE, &set_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r_sn.status(), StatusCode::OK);
+        let bsn = axum::body::to_bytes(r_sn.into_body(), 4096).await.unwrap();
+        let jsn: Value = serde_json::from_slice(&bsn).unwrap();
+        assert_eq!(jsn["dispatched"], true);
+        assert_eq!(jsn["queuedMessages"].as_array().unwrap().len(), 0);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

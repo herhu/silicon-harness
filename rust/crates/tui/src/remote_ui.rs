@@ -254,6 +254,45 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     position: relative; background: var(--bar); border-top: 1px solid var(--border);
     padding: 8px 12px max(10px, env(safe-area-inset-bottom)); flex-shrink: 0;
   }
+  .queue-tray {
+    background: #10131B; border: 1px solid rgba(56, 189, 248, 0.24);
+    border-radius: 12px; margin-bottom: 8px; overflow: hidden;
+  }
+  .queue-hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 10px; background: rgba(56, 189, 248, 0.08);
+    font-size: 11.5px; color: #E2E8F0; cursor: pointer; user-select: none;
+  }
+  .queue-hdr-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .queue-title { font-weight: 600; white-space: nowrap; }
+  .queue-count {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 18px; height: 18px; padding: 0 5px; border-radius: 99px;
+    background: rgba(56, 189, 248, 0.2); border: 1px solid rgba(56, 189, 248, 0.38);
+    color: var(--sky); font-size: 10.5px; font-weight: 700;
+  }
+  .queue-hint { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .queue-chev { color: var(--muted); font-size: 11px; flex-shrink: 0; }
+  .queue-list { max-height: 140px; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+  .queue-item {
+    display: flex; align-items: center; gap: 6px;
+    padding: 6px 8px 6px 10px; border-top: 1px solid rgba(255,255,255,0.06);
+  }
+  .queue-text {
+    flex: 1; min-width: 0; font-size: 12.5px; color: #E2E8F0;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .queue-actions { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .q-btn {
+    width: 28px; height: 26px; border-radius: 7px; border: 1px solid rgba(255,255,255,0.12);
+    background: rgba(255,255,255,0.05); color: #E2E8F0; font-size: 13px; line-height: 1;
+    display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  }
+  .q-btn.send { color: var(--sky); border-color: rgba(56,189,248,0.34); background: rgba(56,189,248,0.1); }
+  .q-btn.send:active { background: rgba(56,189,248,0.26); }
+  .q-btn.edit:active { background: rgba(255,255,255,0.14); }
+  .q-btn.del { color: #FECDD3; border-color: rgba(251,113,133,0.28); background: rgba(251,113,133,0.08); }
+  .q-btn.del:active { background: rgba(251,113,133,0.24); }
   .slash-pop {
     position: absolute; left: 12px; right: 12px; bottom: calc(100% + 6px);
     max-height: 240px; overflow-y: auto; border-radius: 14px;
@@ -288,7 +327,9 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   #send {
     border: none; border-radius: 99px; padding: 10px 16px; font-size: 14px; font-weight: 600;
     background: var(--emerald); color: #05080B; cursor: pointer; flex-shrink: 0;
+    transition: background 0.2s ease;
   }
+  #send.queue-mode { background: var(--sky); color: #05080B; }
   #send:disabled { opacity: 0.45; }
   .gate {
     flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -342,6 +383,7 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
 
   <footer id="footer" class="footer hidden">
     <div id="slash-pop" class="slash-pop hidden" role="listbox" aria-label="Slash commands"></div>
+    <div id="queue-tray" class="queue-tray hidden"></div>
     <div class="chips mono">
       <button type="button" class="chip approve" data-send="/approve">/approve</button>
       <button type="button" class="chip" data-insert="/plan ">/plan</button>
@@ -385,6 +427,7 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   const inputEl = document.getElementById("input");
   const sendBtn = document.getElementById("send");
   const stopBtn = document.getElementById("stop-btn");
+  const queueTray = document.getElementById("queue-tray");
   const slashPop = document.getElementById("slash-pop");
   const verbEl = document.getElementById("verb");
   const titleEl = document.getElementById("session-title");
@@ -434,6 +477,9 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
   let liveTextBuf = "";
   let liveThinkBuf = "";
   let liveTools = [];
+  let queuedMessages = [];
+  let queuePaused = false;
+  let queueCollapsed = false;
   let es = null;
 
   // --- Lazy-loaded Mermaid v11 engine with SVG cache ---
@@ -730,6 +776,121 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     return list[verbIndex % list.length];
   }
 
+  function isModelBusyUI() {
+    return streaming || isActiveState(petState);
+  }
+
+  function updateComposerBusyUI() {
+    const busy = isModelBusyUI();
+    sendBtn.textContent = busy ? "Queue" : "Send";
+    sendBtn.classList.toggle("queue-mode", busy);
+    inputEl.placeholder = busy
+      ? "Model busy — message will be queued…"
+      : "Message or type / for commands…";
+  }
+
+  function renderQueueTray() {
+    if (!queuedMessages || !queuedMessages.length) {
+      queueTray.classList.add("hidden");
+      queueTray.innerHTML = "";
+      updateComposerBusyUI();
+      return;
+    }
+    queueTray.classList.remove("hidden");
+    const hint = queuePaused ? "Paused · tap → to send" : "Sends after model finishes";
+    let html =
+      `<div class="queue-hdr" role="button" tabindex="0">` +
+      `<div class="queue-hdr-left">` +
+      `<span class="queue-title">Queued Messages</span>` +
+      `<span class="queue-count mono">${queuedMessages.length}</span>` +
+      `<span class="queue-hint">${esc(hint)}</span>` +
+      `</div>` +
+      `<span class="queue-chev">${queueCollapsed ? "▸" : "▾"}</span>` +
+      `</div>`;
+    if (!queueCollapsed) {
+      html += `<div class="queue-list">`;
+      for (const item of queuedMessages) {
+        html +=
+          `<div class="queue-item" data-qid="${esc(item.id)}">` +
+          `<span class="queue-text">${esc(item.text)}</span>` +
+          `<div class="queue-actions">` +
+          `<button type="button" class="q-btn send" data-qact="send" aria-label="Send now" title="Send now">→</button>` +
+          `<button type="button" class="q-btn edit" data-qact="edit" aria-label="Edit" title="Edit">✎</button>` +
+          `<button type="button" class="q-btn del" data-qact="del" aria-label="Remove" title="Remove">✕</button>` +
+          `</div>` +
+          `</div>`;
+      }
+      html += `</div>`;
+    }
+    queueTray.innerHTML = html;
+    updateComposerBusyUI();
+  }
+
+  queueTray.addEventListener("click", async (e) => {
+    const hdr = e.target.closest(".queue-hdr");
+    if (hdr) {
+      queueCollapsed = !queueCollapsed;
+      renderQueueTray();
+      return;
+    }
+    const btn = e.target.closest("[data-qact]");
+    if (!btn) return;
+    const row = btn.closest(".queue-item");
+    if (!row) return;
+    const qid = row.dataset.qid;
+    const act = btn.dataset.qact;
+    const item = queuedMessages.find(m => m.id === qid);
+    if (!qid || !item) return;
+
+    if (act === "del") {
+      try {
+        const res = await fetch(`/api/queue/${encodeURIComponent(qid)}`, {
+          method: "DELETE",
+          credentials: "same-origin"
+        });
+        if (res.ok) {
+          const data = await res.json();
+          queuedMessages = data.queuedMessages || [];
+          queuePaused = Boolean(data.queuePaused);
+          renderQueueTray();
+        }
+      } catch {}
+    } else if (act === "edit") {
+      try {
+        const res = await fetch(`/api/queue/${encodeURIComponent(qid)}`, {
+          method: "DELETE",
+          credentials: "same-origin"
+        });
+        if (res.ok) {
+          const data = await res.json();
+          queuedMessages = data.queuedMessages || [];
+          queuePaused = Boolean(data.queuePaused);
+          renderQueueTray();
+        }
+      } catch {}
+      inputEl.value = item.text;
+      inputEl.focus();
+      renderSlash();
+    } else if (act === "send") {
+      if (isModelBusyUI()) {
+        manualVerbOverride = "Stopping to send…";
+        renderIsland();
+      }
+      try {
+        const res = await fetch(`/api/queue/${encodeURIComponent(qid)}/send`, {
+          method: "POST",
+          credentials: "same-origin"
+        });
+        if (res.ok) {
+          const data = await res.json();
+          queuedMessages = data.queuedMessages || [];
+          queuePaused = Boolean(data.queuePaused);
+          renderQueueTray();
+        }
+      } catch {}
+    }
+  });
+
   function renderIsland() {
     const st = petState || "idle";
     if (st !== lastIslandState) {
@@ -747,6 +908,7 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     if (manualVerbOverride) {
       verbEl.textContent = manualVerbOverride;
       syncStreamState();
+      updateComposerBusyUI();
       return;
     }
 
@@ -773,6 +935,7 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
       verbEl.textContent = lastHud ? `Ready · ${ctxPct}%` : "Connected · Ready";
     }
     syncStreamState();
+    updateComposerBusyUI();
   }
 
   setInterval(() => {
@@ -1049,6 +1212,7 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     el.textContent = text;
     chatEl.appendChild(el);
     chatEl.scrollTop = chatEl.scrollHeight;
+    return el;
   }
 
   function createAssistantWrap(thinking, text, tools) {
@@ -1205,6 +1369,21 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
           liveWrap = null;
           setStreaming(false);
           loadState();
+        } else if (ev.type === "queue_sync") {
+          queuedMessages = ev.queuedMessages || [];
+          queuePaused = Boolean(ev.queuePaused);
+          renderQueueTray();
+        } else if (ev.type === "queued_dispatched") {
+          const empty = chatEl.querySelector(".empty");
+          if (empty) empty.remove();
+          const lastUser = chatEl.lastElementChild;
+          const t = (ev.text || "").trim();
+          if (t && (!lastUser || !lastUser.classList.contains("msg-user") || lastUser.textContent.trim() !== t)) {
+            appendUser(t);
+          }
+          lastSendAtMs = Date.now();
+          petState = "thinking";
+          setStreaming(true, "Sending…");
         } else if (ev.type === "state_sync") {
           loadState();
         }
@@ -1227,6 +1406,9 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     titleEl.textContent = data.sessionTitle || "Colo Remote";
     applyMode(data.effectiveMode || "mirror", Boolean(data.screenLocked));
     applyHud(data.hud);
+    queuedMessages = data.queuedMessages || [];
+    queuePaused = Boolean(data.queuePaused);
+    renderQueueTray();
 
     const serverStreaming = Boolean(data.isStreaming);
     renderMessages(data.messages || []);
@@ -1274,15 +1456,19 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
     hideSlash();
     inputEl.value = "";
     sendBtn.disabled = true;
-    const empty = chatEl.querySelector(".empty");
-    if (empty) empty.remove();
-    const lastUser = chatEl.lastElementChild;
-    if (!lastUser || !lastUser.classList.contains("msg-user") || lastUser.textContent.trim() !== clean) {
-      appendUser(clean);
+    const expectQueue = isModelBusyUI() || queuedMessages.length > 0;
+    let optimisticEl = null;
+    if (!expectQueue) {
+      const empty = chatEl.querySelector(".empty");
+      if (empty) empty.remove();
+      const lastUser = chatEl.lastElementChild;
+      if (!lastUser || !lastUser.classList.contains("msg-user") || lastUser.textContent.trim() !== clean) {
+        optimisticEl = appendUser(clean);
+      }
+      lastSendAtMs = Date.now();
+      petState = "thinking";
+      setStreaming(true, "Sending…");
     }
-    lastSendAtMs = Date.now();
-    petState = "thinking";
-    setStreaming(true, "Sending…");
     try {
       const clientMsgId = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
       const res = await fetch("/api/send", {
@@ -1293,14 +1479,32 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
       });
       if (!res.ok) {
         const msg = await res.text();
-        setStreaming(false);
+        if (optimisticEl) optimisticEl.remove();
+        if (!expectQueue) setStreaming(false);
         createAssistantWrap("", `Error (${res.status}): ${msg}`, []);
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (data.queued) {
+        if (optimisticEl) optimisticEl.remove();
+        queuedMessages = data.queuedMessages || queuedMessages;
+        queuePaused = Boolean(data.queuePaused);
+        renderQueueTray();
+      } else if (!optimisticEl && !data.dedup) {
+        const empty = chatEl.querySelector(".empty");
+        if (empty) empty.remove();
+        appendUser(clean);
+        lastSendAtMs = Date.now();
+        petState = "thinking";
+        setStreaming(true, "Sending…");
       }
     } catch (err) {
-      setStreaming(false);
+      if (optimisticEl) optimisticEl.remove();
+      if (!expectQueue) setStreaming(false);
       createAssistantWrap("", `Network error: ${err.message}`, []);
     } finally {
       sendBtn.disabled = false;
+      updateComposerBusyUI();
     }
   }
 
@@ -1416,5 +1620,8 @@ mod tests {
         assert!(REMOTE_MOBILE_HTML.contains("magic-stream"));
         assert!(REMOTE_MOBILE_HTML.contains("SPINNER_VERBS"));
         assert!(REMOTE_MOBILE_HTML.contains("prefillProgress"));
+        assert!(REMOTE_MOBILE_HTML.contains("queue-tray"));
+        assert!(REMOTE_MOBILE_HTML.contains("/api/queue/"));
+        assert!(REMOTE_MOBILE_HTML.contains("queue_sync"));
     }
 }
