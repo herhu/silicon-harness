@@ -1836,13 +1836,18 @@ dependencies = [
  "chrono",
  "clap",
  "crossterm",
+ "futures-util",
+ "hex",
  "ratatui",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "silicon-core",
  "silicon-mcp-gateway",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

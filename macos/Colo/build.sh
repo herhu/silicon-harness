@@ -26,8 +26,10 @@ VERSION="${VERSION:-4.4.0}"
 SOURCES=(
   "$ROOT/Sources/SpinnerVerbs.swift"
   "$ROOT/Sources/PlansAndProjectsStore.swift"
+  "$ROOT/Sources/RemoteController.swift"
   "$ROOT/Sources/HudModel.swift"
   "$ROOT/Sources/SiliconPetView.swift"
+  "$ROOT/Sources/RemoteTabView.swift"
   "$ROOT/Sources/NotchViews.swift"
   "$ROOT/Sources/AppMain.swift"
 )
@@ -42,7 +44,7 @@ compile_slice() {
   local arch="$1"
   local out="$2"
   swiftc -O -swift-version 5 -target "${arch}-apple-macosx14.0" \
-    -framework SwiftUI -framework AppKit -framework ApplicationServices \
+    -framework SwiftUI -framework AppKit -framework ApplicationServices -framework CoreImage \
     "${SOURCES[@]}" \
     -o "$out"
 }

@@ -33,6 +33,14 @@ import {
   wrapToolsForResilience,
 } from "../src/loopGuard";
 import { buildNativeWorkspaceTools } from "../src/nativeTools";
+import {
+  consumeRemoteCancel,
+  emitRemoteEvent,
+  getRemoteEventsPath,
+  isRemoteActive,
+  requestRemoteCancel,
+  resetRemoteCacheForTest,
+} from "../src/remoteStream";
 import { getManagedRustBinPath, resolveRustBinPath } from "../src/rustBridge";
 import { parseSha256Sums, resolveReleaseAssetName } from "../src/rustInstaller";
 import { findInstalledNotchApp } from "../src/notch";
@@ -951,5 +959,31 @@ describe("/project sandboxed coding workspace, write confinement, project skills
       if (origEnv === undefined) delete process.env.SILICON_HARNESS_BIN;
       else process.env.SILICON_HARNESS_BIN = origEnv;
     }
+  });
+
+  it("no-ops remoteStream when inactive, emits JSONL events when active, and consumes cancel", () => {
+    const stateFile = path.join(TEST_HOME, "remote-state.json");
+    if (fs.existsSync(stateFile)) fs.unlinkSync(stateFile);
+    resetRemoteCacheForTest();
+    assert.equal(isRemoteActive(), false);
+    emitRemoteEvent({ type: "text_delta", delta: "ignored" });
+    assert.equal(fs.existsSync(getRemoteEventsPath()), false);
+
+    fs.writeFileSync(stateFile, JSON.stringify({ active: true }), "utf8");
+    resetRemoteCacheForTest();
+    assert.equal(isRemoteActive(), true);
+
+    const turnStart = Date.now();
+    emitRemoteEvent({ type: "turn_start", mode: "mirror", sessionId: "s1", ts: turnStart });
+    emitRemoteEvent({ type: "thinking_delta", delta: "reasoning..." });
+    emitRemoteEvent({ type: "text_delta", delta: "hello phone" });
+    const lines = fs.readFileSync(getRemoteEventsPath(), "utf8").trim().split("\n");
+    assert.equal(lines.length, 3);
+    assert.equal(JSON.parse(lines[2]).delta, "hello phone");
+
+    assert.equal(consumeRemoteCancel(turnStart), false);
+    requestRemoteCancel();
+    assert.equal(consumeRemoteCancel(turnStart - 10), true);
+    assert.equal(consumeRemoteCancel(turnStart - 10), false);
   });
 });

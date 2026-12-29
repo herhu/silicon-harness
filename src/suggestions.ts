@@ -24,6 +24,10 @@ const KNOWN_COMMANDS: Array<{ cmd: string; desc: string }> = [
     desc: "Manage macOS Colo Dynamic Island HUD (/colo [open|install|quit|status])",
   },
   {
+    cmd: "/remote",
+    desc: "Inspect or stop 1:1 Remote Control (/remote [status|stop])",
+  },
+  {
     cmd: "/explore",
     desc: "Latent synthesis (/explore [--deep] <topic> or /explore fuse 1+2)",
   },
@@ -50,6 +54,7 @@ const KNOWN_COMMANDS: Array<{ cmd: string; desc: string }> = [
 const KNOWN_SET = new Set([
   ...KNOWN_COMMANDS.map((c) => c.cmd),
   "/notch",
+  "/remote",
   "/diverge",
   "/compress",
   "/usage",

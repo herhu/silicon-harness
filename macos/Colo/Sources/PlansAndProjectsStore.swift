@@ -4,6 +4,7 @@ enum NotchTab: String, CaseIterable {
     case hud
     case plans
     case project
+    case remote
 }
 
 enum PlanViewMode: String {

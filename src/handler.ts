@@ -82,6 +82,13 @@ import {
   loadBoundProject,
   undoProjectEdits,
 } from "./project";
+import {
+  consumeRemoteCancel,
+  createRemoteDeltaBatcher,
+  emitRemoteEvent,
+  readRemoteState,
+  requestRemoteCancel,
+} from "./remoteStream";
 import { callRustDaemon, getRustDaemonInfo, hasRustEngine } from "./rustBridge";
 import { ensureRustEngineInstalled, getRustInstallStatus } from "./rustInstaller";
 import {
@@ -683,6 +690,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           `• /plan show | clear     — Inspect or clear this chat's plan\n` +
           `• /project [path|new name|init|undo|clear] — Sandboxed coding project & AGENTS.md\n` +
           `• /colo [open|install|quit|status] — macOS Dynamic Island HUD companion (/notch alias)\n` +
+          `• /remote [status|stop]  — Inspect or stop 1:1 Remote Control (QR inside Colo → Remote)\n` +
           `• /explore [--deep] <topic> — Latent synthesis (auto XTC + Min-P; --deep = 2-pass)\n` +
           `• /explore fuse 1+2      — Collide winners into one architecture ready for /plan\n` +
           `• /sleep                 — Consolidate pending episodes into durable memory now\n` +
@@ -760,6 +768,38 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           `• Status: ${running ? "running ✓" : "stopped"}\n` +
           `• Auto-launch: ${autoLaunch} (Follow LM Studio & Bionic auto-quit enabled by default)\n\n` +
           `Commands: \`/colo open\` · \`/colo install\` · \`/colo quit\` *(alias: \`/notch\`)*`,
+      );
+      return;
+    }
+
+    if (cmd === "/remote") {
+      const sub = (parts[1] ?? "status").toLowerCase();
+      const block = ctl.createContentBlock({
+        includeInContext: false,
+        style: { type: "customLabel", label: "silicon-remote" },
+      });
+      if (sub === "stop" || sub === "cancel") {
+        requestRemoteCancel();
+        block.appendText("🛑 Requested stop for active remote/mirrored generation.");
+        return;
+      }
+      const st = readRemoteState();
+      if (!st || !st.active) {
+        block.appendText(
+          "Colo Remote (1:1) is currently **off**.\n" +
+            "• Open **Colo → Remote** at the top of your Mac to turn it on and scan the QR code.",
+        );
+        return;
+      }
+      const paired = st.paired ? `yes (\`${String(st.pairedDevice ?? "phone")}\`)` : "waiting for QR scan";
+      block.appendText(
+        `Colo Remote (1:1):\n` +
+          `• Status: active ✓\n` +
+          `• Transport: ${String(st.transport ?? "lan")}\n` +
+          `• Effective mode: ${String(st.effectiveMode ?? "mirror")}\n` +
+          `• Paired: ${paired}\n` +
+          `• URL: \`${String(st.url ?? "")}\`\n` +
+          `• Blocked 2nd-device attempts: ${Number(st.blockedAttempts ?? 0)}`,
       );
       return;
     }
@@ -1685,6 +1725,9 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       : "none";
 
   const prefillStartMs = Date.now();
+  const remoteTurnStartedAtMs = Date.now();
+  const remoteBatcher = createRemoteDeltaBatcher();
+  emitRemoteEvent({ type: "turn_start", mode: "mirror", sessionId: scopeId, ts: remoteTurnStartedAtMs });
   const logStartOffset = currentLogByteOffset();
   publishLiveHud(
     {
@@ -1895,6 +1938,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       },
       true,
     );
+    remoteBatcher.flush();
+    emitRemoteEvent({ type: "turn_done" });
 
     if (cfg.get("showBottomHudCard") && !ctl.abortSignal.aborted) {
       try {
@@ -2369,10 +2414,15 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       onPredictionFragment: (fragment) => {
         markPrefillDone();
         if (loopAbort.signal.aborted) return;
+        if (consumeRemoteCancel(remoteTurnStartedAtMs)) {
+          loopAbort.abort();
+          return;
+        }
         genTokInRound += Math.max(1, fragment.tokensCount || 1);
         if (fragment.reasoningType === "none") {
           thinkingBlock = undefined;
           mainBlock().appendText(fragment.content, { tokensCount: fragment.tokensCount });
+          remoteBatcher.pushText(fragment.content);
           updateGenHud(false);
         } else {
           thinkingBlock ??= ctl.createContentBlock({
@@ -2380,7 +2430,10 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
             style: { type: "thinking" },
           });
           const cleanThink = cleanStreamReasoningChunk(fragment.content);
-          if (cleanThink) thinkingBlock.appendText(cleanThink, { tokensCount: fragment.tokensCount });
+          if (cleanThink) {
+            thinkingBlock.appendText(cleanThink, { tokensCount: fragment.tokensCount });
+            remoteBatcher.pushThinking(cleanThink);
+          }
           if (fragment.reasoningType === "reasoning") {
             updateGenHud(true);
             if (watchdog.feed(cleanThink, fragment.tokensCount)) {
@@ -2392,6 +2445,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
       onToolCallRequestFinalized: (_roundIndex, callId, info) => {
         markPrefillDone();
         if (loopAbort.signal.aborted) return;
+        remoteBatcher.flush();
+        emitRemoteEvent({ type: "tool_start", name: info.toolCallRequest.name });
         const b = mainBlock();
         recordToolBlock(callId, b, info.toolCallRequest.id);
         b.appendToolRequest({
