@@ -78,8 +78,8 @@ jobs:
             Colo-macOS.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
           FILES="silicon-harness-macos-arm64.tar.gz silicon-harness-macos-x86_64.tar.gz silicon-harness-linux-x86_64.tar.gz Colo-macOS.zip SHA256SUMS.txt"
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" $FILES --clobber
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" $FILES --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" $FILES --generate-notes
+            gh release create "$GITHUB_REF_NAME" $FILES --repo "$GITHUB_REPOSITORY" --generate-notes
           fi
