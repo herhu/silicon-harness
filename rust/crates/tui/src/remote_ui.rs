@@ -1363,7 +1363,10 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
       for (const t of liveTools) {
         const p = document.createElement("span");
         p.className = "tool-pill " + (t.err ? "err" : t.done ? "done" : "");
-        p.textContent = `${t.name}${t.done ? (t.err ? " ✗" : " ✓") : "…"}`;
+        const display = t.label || t.name;
+        const badge = t.done ? (t.err ? " ✗" : " ✓") : "…";
+        p.textContent = `${display}${badge}`;
+        if (t.preview) p.title = t.preview;
         tr.appendChild(p);
       }
       w.appendChild(tr);
@@ -1409,15 +1412,19 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
           updateLiveWrap();
         } else if (ev.type === "tool_start") {
           manualVerbOverride = null;
-          liveActiveTool = ev.name || "tool";
+          liveActiveTool = ev.label || ev.name || "tool";
           petState = "tool";
-          liveTools.push({ name: liveActiveTool, done: false, err: false });
+          liveTools.push({ name: ev.name || "tool", label: ev.label || "", preview: "", done: false, err: false });
           renderIsland();
           updateLiveWrap();
         } else if (ev.type === "tool_end") {
           const hit = [...liveTools].reverse().find(t => t.name === (ev.name || t.name) && !t.done);
-          if (hit) { hit.done = true; hit.err = Boolean(ev.isErr); }
-          if (liveActiveTool === (ev.name || "")) liveActiveTool = "";
+          if (hit) {
+            hit.done = true;
+            hit.err = Boolean(ev.isErr);
+            if (ev.preview) hit.preview = ev.preview;
+          }
+          if (liveActiveTool === (ev.name || "") || (hit && liveActiveTool === hit.label)) liveActiveTool = "";
           renderIsland();
           updateLiveWrap();
         } else if (ev.type === "turn_done") {
@@ -1472,7 +1479,13 @@ pub const REMOTE_MOBILE_HTML: &str = r##"<!DOCTYPE html>
       liveWrap = null;
       liveThinkBuf = data.activeTurn.thinking || "";
       liveTextBuf = data.activeTurn.text || "";
-      liveTools = (data.activeTurn.tools || []).map(t => ({ name: t.name, done: Boolean(t.done), err: Boolean(t.is_err) }));
+      liveTools = (data.activeTurn.tools || []).map(t => ({
+        name: t.name,
+        label: t.label || "",
+        preview: t.preview || "",
+        done: Boolean(t.done),
+        err: Boolean(t.is_err)
+      }));
       const nextState = isActiveState(hudState) ? hudState : (liveTextBuf ? "generating" : "thinking");
       petState = nextState;
       manualVerbOverride = null;

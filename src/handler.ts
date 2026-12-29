@@ -51,6 +51,7 @@ import {
 import {
   DEFAULT_MAX_TOOL_OUTPUT_CHARS,
   ThinkingLoopWatchdog,
+  describeToolAction,
   summarizeToolArgs,
   wrapToolsForResilience,
 } from "./loopGuard";
@@ -1560,12 +1561,87 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     number,
     { block: ReturnType<typeof ctl.createContentBlock>; reqId?: string }
   >();
+  let activeToolResultBlock: ReturnType<typeof ctl.createContentBlock> | undefined;
   const recordToolBlock = (
     callId: number,
     block: ReturnType<typeof ctl.createContentBlock>,
     reqId?: string,
   ) => {
     toolBlocks.set(callId, { block, reqId });
+  };
+
+  let termFeed:
+    | {
+        parent: ReturnType<typeof ctl.createStatus>;
+        items: Map<number, ReturnType<ReturnType<typeof ctl.createStatus>["addSubStatus"]>>;
+        finished: Set<number>;
+        total: number;
+        done: number;
+        errors: number;
+        bg: number;
+        startedAtMs: number;
+      }
+    | undefined;
+  const updateTermFeedHeader = () => {
+    if (!termFeed) return;
+    const totalSec = ((Date.now() - termFeed.startedAtMs) / 1000).toFixed(1);
+    const running = Math.max(0, termFeed.total - termFeed.done - termFeed.errors - termFeed.bg);
+    const parts: string[] = [];
+    if (termFeed.done > 0) parts.push(`${termFeed.done} ✓`);
+    if (termFeed.bg > 0) parts.push(`${termFeed.bg} bg`);
+    if (termFeed.errors > 0) parts.push(`${termFeed.errors} err`);
+    if (running > 0) parts.push(`${running} running`);
+    const summary = parts.length ? parts.join(" · ") : "running";
+    const status: "loading" | "done" | "error" =
+      running > 0
+        ? "loading"
+        : termFeed.errors > 0 && termFeed.errors === termFeed.total
+          ? "error"
+          : "done";
+    try {
+      termFeed.parent.setState({
+        status,
+        text: `💻 Terminal · ${termFeed.total} step${termFeed.total === 1 ? "" : "s"} (${summary} · ${totalSec}s)`,
+      });
+    } catch {
+      // Ignore
+    }
+  };
+  const ensureTermFeedSub = (
+    callId: number,
+    initialStatus: "loading" | "done" | "error",
+    text: string,
+  ) => {
+    try {
+      if (!termFeed) {
+        const parent = ctl.createStatus({
+          status: "loading",
+          text: "💻 Terminal · 1 step (1 running)",
+        });
+        termFeed = {
+          parent,
+          items: new Map(),
+          finished: new Set(),
+          total: 0,
+          done: 0,
+          errors: 0,
+          bg: 0,
+          startedAtMs: Date.now(),
+        };
+      }
+      const existing = termFeed.items.get(callId);
+      if (existing) {
+        existing.setState({ status: initialStatus, text });
+        return existing;
+      }
+      const sub = termFeed.parent.addSubStatus({ status: initialStatus, text });
+      termFeed.items.set(callId, sub);
+      termFeed.total++;
+      updateTermFeedHeader();
+      return sub;
+    } catch {
+      return undefined;
+    }
   };
 
   const phase = selectAdaptivePhase(effectiveUserText, cfg.get("maxThinkingTokens"), {
@@ -1630,26 +1706,62 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     onToolStatus: (text, meta) => {
       const toolName = meta?.toolName ?? text.match(/'([^']+)'/)?.[1];
       const phase = meta?.phase ?? "running";
+      const actionTitle = meta?.actionTitle ?? (toolName ? `🔧 ${toolName}` : text);
+      const sec = ((meta?.elapsedMs ?? 0) / 1000).toFixed(phase === "running" ? 0 : 1);
       if (phase === "done" || phase === "error") {
         if (toolName) {
-          emitRemoteEvent({ type: "tool_end", name: toolName, isErr: phase === "error" });
+          emitRemoteEvent({
+            type: "tool_end",
+            name: toolName,
+            isErr: phase === "error",
+            preview: meta?.outputPreview,
+          });
         }
-        publishLiveHud({ statusLine: text }, true);
+        publishLiveHud(
+          {
+            statusLine: meta?.outputPreview ? `${actionTitle} → ${meta.outputPreview}` : actionTitle,
+          },
+          true,
+        );
       } else {
         publishLiveHud(
           {
             state: "tool",
             activeTool: toolName,
-            statusLine: text,
+            statusLine: actionTitle,
           },
           true,
         );
       }
+
+      if (meta?.callId !== undefined) {
+        if (phase === "running") {
+          ensureTermFeedSub(meta.callId, "loading", `${actionTitle} (${sec}s)`);
+        } else {
+          const isBg = Boolean(meta.backgrounded);
+          const isErr = phase === "error";
+          const badge = meta.outcomeBadge ? ` · ${meta.outcomeBadge}` : "";
+          const arrow = meta.outputPreview ? ` → ${meta.outputPreview}` : "";
+          const subText = isBg
+            ? `⏳ ${actionTitle} (${sec}s${badge})${arrow}`
+            : isErr
+              ? `✗ ${actionTitle} (${sec}s${badge})${arrow}`
+              : `✓ ${actionTitle} (${sec}s${badge})${arrow}`;
+          ensureTermFeedSub(meta.callId, isErr ? "error" : "done", subText);
+          if (termFeed && !termFeed.finished.has(meta.callId)) {
+            termFeed.finished.add(meta.callId);
+            if (isBg) termFeed.bg++;
+            else if (isErr) termFeed.errors++;
+            else termFeed.done++;
+          }
+          updateTermFeedHeader();
+        }
+      }
+
       const ts = meta?.callId !== undefined ? toolStatusMap.get(meta.callId) : undefined;
       if (ts) {
         try {
           if (phase === "running") {
-            const sec = Math.round((meta?.elapsedMs ?? 0) / 1000);
             ts.setCustomStatusText(meta?.argPreview ? `${meta.argPreview} · ${sec}s` : `${sec}s`);
           } else if (phase === "done") {
             ts.setStatus({ type: "toolCallSucceeded", timeMs: meta?.elapsedMs ?? 0 });
@@ -1659,7 +1771,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         } catch {
           // Ignore UI status errors
         }
-      } else {
+      } else if (meta?.callId === undefined) {
         setHudText(
           phase === "done" ? "done" : phase === "error" ? "error" : "loading",
           text,
@@ -1681,12 +1793,18 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     onToolResult: (callId, formattedUiText) => {
       if (callId === undefined) return;
       const entry = toolBlocks.get(callId);
-      if (!entry) return;
-      entry.block.appendToolResult({
-        callId,
-        toolCallRequestId: entry.reqId,
-        content: formattedUiText,
-      });
+      // LM Studio SDK requires `roleOverride: "tool"` for `appendToolResult()` —
+      // calling it on an `"assistant"` block throws silently and hides every tool output!
+      try {
+        activeToolResultBlock ??= ctl.createContentBlock({ roleOverride: "tool" });
+        activeToolResultBlock.appendToolResult({
+          callId,
+          toolCallRequestId: entry?.reqId,
+          content: formattedUiText,
+        });
+      } catch {
+        // Ignore if mock/host controller rejects tool blocks
+      }
     },
   });
 
@@ -2499,6 +2617,7 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         roundStreamingStarted = false;
         if (roundIndex > 0) {
           activeBlock = undefined;
+          activeToolResultBlock = undefined;
           thinkingBlock = undefined;
           resetHudStatus();
           setHudText(
@@ -2521,6 +2640,10 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         genTokInRound += Math.max(1, fragment.tokensCount || 1);
         if (fragment.reasoningType === "none") {
           thinkingBlock = undefined;
+          if (!activeBlock) {
+            termFeed = undefined;
+            activeToolResultBlock = undefined;
+          }
           mainBlock().appendText(fragment.content, { tokensCount: fragment.tokensCount });
           remoteBatcher.pushText(fragment.content);
           updateGenHud(false);
@@ -2591,16 +2714,18 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           pluginIdentifier,
           argumentsString: JSON.stringify(argsObj, null, 2),
         });
+        const actionTitle = describeToolAction(name, argsObj);
         if (ts) {
           try {
             const preview = summarizeToolArgs(name, argsObj);
-            if (preview) ts.setCustomStatusText(preview);
+            ts.setCustomStatusText(preview ? `${actionTitle} · ${preview}` : actionTitle);
             ts.setStatus({ type: "callingTool" });
           } catch {
             // Ignore
           }
         }
-        emitRemoteEvent({ type: "tool_start", name });
+        ensureTermFeedSub(callId, "loading", `${actionTitle} (0s)`);
+        emitRemoteEvent({ type: "tool_start", name, label: actionTitle });
         const b = mainBlock();
         recordToolBlock(callId, b, info.toolCallRequest.id);
         b.appendToolRequest({

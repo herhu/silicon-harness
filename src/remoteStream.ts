@@ -7,8 +7,8 @@ export type RemoteStreamEvent =
   | { type: "turn_start"; mode?: "mirror" | "direct"; sessionId?: string; ts?: number }
   | { type: "thinking_delta"; delta: string }
   | { type: "text_delta"; delta: string }
-  | { type: "tool_start"; name: string }
-  | { type: "tool_end"; name: string; isErr?: boolean }
+  | { type: "tool_start"; name: string; label?: string }
+  | { type: "tool_end"; name: string; isErr?: boolean; preview?: string }
   | { type: "turn_done" };
 
 let cachedActive = false;

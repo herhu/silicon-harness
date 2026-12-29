@@ -30,8 +30,10 @@ import {
   ThinkingLoopWatchdog,
   type ToolStatusMeta,
   capToolOutputText,
+  describeToolAction,
   formatToolResultForUi,
   summarizeToolArgs,
+  summarizeToolOutcome,
   wrapToolsForResilience,
 } from "../src/loopGuard";
 import { buildNativeWorkspaceTools } from "../src/nativeTools";
@@ -384,6 +386,39 @@ describe("Accuracy & KV protection: loop recovery alternation, inline 16KB tool 
     assert.equal(events[2]?.callId, 8);
     assert.equal(events[3]?.phase, "error");
     assert.equal(events[3]?.error, "kaboom");
+  });
+
+  it("classifies shell intent, strips untrusted tags in UI outcome, and formats terminal transcripts", () => {
+    const label = describeToolAction("sh_exec", {
+      command:
+        "cd /Users/hernan/Downloads/magisres/work && A=./emulator-legacy/sdk/platform-tools/adb; $A shell monkey -p com.msandroid.mobile -c android.intent.category.LAUNCHER 1",
+    });
+    assert.ok(label.startsWith("📱 Launch com.msandroid.mobile"), `got: ${label}`);
+
+    const outcome = summarizeToolOutcome("sh_exec", {
+      status: "completed",
+      jobId: "job_1",
+      exitCode: 0,
+      output: "<untrusted_tool_output tool=\"sh_exec\">\n===\n14892\n</untrusted_tool_output>",
+    });
+    assert.equal(outcome.status, "ok");
+    assert.equal(outcome.badge, "exit 0");
+    assert.equal(outcome.preview, "14892");
+
+    const transcript = formatToolResultForUi(
+      {
+        status: "completed",
+        jobId: "job_1",
+        exitCode: 0,
+        output: "<untrusted_tool_output>14892</untrusted_tool_output>",
+      },
+      "sh_exec",
+      { command: "adb shell pidof com.msandroid.mobile" },
+    );
+    assert.ok(transcript.includes("$ adb shell pidof com.msandroid.mobile"));
+    assert.ok(transcript.includes("[exit 0 · completed · job_1]"));
+    assert.ok(transcript.includes("14892"));
+    assert.ok(!transcript.includes("untrusted_tool_output"));
   });
 
   it("compacts long tool histories preserving objective & recent tail without losing fidelity", () => {

@@ -126,6 +126,10 @@ struct ActiveToolStatus {
     name: String,
     done: bool,
     is_err: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1280,6 +1284,8 @@ async fn run_direct_rust_turn(
                         name: name.clone(),
                         done: false,
                         is_err: false,
+                        label: None,
+                        preview: None,
                     });
                     let _ = broadcast_tx
                         .send(json!({ "type": "tool_start", "name": name }).to_string());
@@ -1530,11 +1536,17 @@ pub async fn run_remote_server(opts: RemoteServerOpts) -> Result<()> {
                                     }
                                     "tool_start" => {
                                         if let Some(n) = v.get("name").and_then(Value::as_str) {
+                                            let label = v
+                                                .get("label")
+                                                .and_then(Value::as_str)
+                                                .map(ToString::to_string);
                                             tail_state.active_turn.lock().await.tools.push(
                                                 ActiveToolStatus {
                                                     name: n.to_string(),
                                                     done: false,
                                                     is_err: false,
+                                                    label,
+                                                    preview: None,
                                                 },
                                             );
                                         }
@@ -1545,12 +1557,17 @@ pub async fn run_remote_server(opts: RemoteServerOpts) -> Result<()> {
                                             .get("isErr")
                                             .and_then(Value::as_bool)
                                             .unwrap_or(false);
+                                        let preview = v
+                                            .get("preview")
+                                            .and_then(Value::as_str)
+                                            .map(ToString::to_string);
                                         let mut ab = tail_state.active_turn.lock().await;
                                         if let Some(tl) =
                                             ab.tools.iter_mut().rev().find(|tl| tl.name == n && !tl.done)
                                         {
                                             tl.done = true;
                                             tl.is_err = is_err;
+                                            tl.preview = preview;
                                         }
                                     }
                                     "turn_done" => {
