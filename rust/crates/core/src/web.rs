@@ -1198,11 +1198,91 @@ async fn search_searxng(query: &str, base_url: &str) -> Result<Vec<RawSearchHit>
         .collect())
 }
 
+// ---------------------------------------------------------------------------
+// Polite DuckDuckGo pacing (1.5s) + 60s anti-bot circuit breaker
+// ---------------------------------------------------------------------------
+
+const DDG_MIN_SPACING: Duration = Duration::from_millis(1_500);
+const DDG_COOLDOWN: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct DdgPacerState {
+    last_request_at: Option<Instant>,
+    cooldown_until: Option<Instant>,
+}
+
+impl DdgPacerState {
+    fn remaining_cooldown_secs(&self, now: Instant) -> Option<u64> {
+        let until = self.cooldown_until?;
+        if until > now {
+            Some((until - now).as_secs().max(1))
+        } else {
+            None
+        }
+    }
+
+    fn record_bot_gate(&mut self, now: Instant) {
+        self.cooldown_until = Some(now + DDG_COOLDOWN);
+    }
+
+    fn spacing_wait(&self, now: Instant) -> Duration {
+        let Some(last) = self.last_request_at else {
+            return Duration::ZERO;
+        };
+        let elapsed = now.saturating_duration_since(last);
+        if elapsed < DDG_MIN_SPACING {
+            DDG_MIN_SPACING - elapsed
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    fn cooldown_error_msg(remaining_secs: u64) -> String {
+        format!(
+            "DuckDuckGo is in a 60s rate-limit cooldown ({remaining_secs}s remaining). Do NOT retry sh_web_search in a loop — use sh_web_fetch on known URLs or ask the user to configure a free Brave Search / Tavily API key or SearXNG URL in plugin settings."
+        )
+    }
+}
+
+fn ddg_pacer() -> &'static AsyncMutex<DdgPacerState> {
+    static PACER: OnceLock<AsyncMutex<DdgPacerState>> = OnceLock::new();
+    PACER.get_or_init(|| AsyncMutex::new(DdgPacerState::default()))
+}
+
+fn normalize_ddg_query(query: &str) -> String {
+    let mut cleaned = query.replace(['“', '”'], "\"").replace(['‘', '’'], "'");
+    // Collapse excess whitespace and remove stray quote-wrapping if > 4 quotes trigger DDG bot heuristics
+    if cleaned.chars().filter(|&c| c == '"').count() > 4 {
+        cleaned = cleaned.replace('"', " ");
+    }
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    if words.len() > 14 {
+        words[..14].join(" ")
+    } else {
+        words.join(" ")
+    }
+}
+
 async fn search_duckduckgo(query: &str) -> Result<Vec<RawSearchHit>> {
+    // Check 60s cooldown + enforce polite 1.5s spacing between outbound DDG calls
+    {
+        let mut pacer = ddg_pacer().lock().await;
+        let now = Instant::now();
+        if let Some(secs) = pacer.remaining_cooldown_secs(now) {
+            bail!("{}", DdgPacerState::cooldown_error_msg(secs));
+        }
+        let wait = pacer.spacing_wait(now);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        pacer.last_request_at = Some(Instant::now());
+    }
+
+    let ddg_query = normalize_ddg_query(query);
     let client = warm_provider_client()?;
     let resp = client
         .post("https://html.duckduckgo.com/html/")
-        .form(&[("q", query)])
+        .form(&[("q", ddg_query.as_str())])
         .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml")
         .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
         .header(reqwest::header::REFERER, "https://html.duckduckgo.com/")
@@ -1211,35 +1291,47 @@ async fn search_duckduckgo(query: &str) -> Result<Vec<RawSearchHit>> {
 
     let status = resp.status();
     if matches!(status.as_u16(), 403 | 429) {
-        bail!("DuckDuckGo rate-limited/blocked the request (HTTP {status}). Configure BRAVE_API_KEY, TAVILY_API_KEY, or SEARXNG_URL in plugin settings.");
+        ddg_pacer().lock().await.record_bot_gate(Instant::now());
+        bail!("DuckDuckGo rate-limited/blocked the request (HTTP {status}). Entered 60s cooldown — do NOT retry in a loop. Use sh_web_fetch or configure BRAVE_API_KEY, TAVILY_API_KEY, or SEARXNG_URL in plugin settings.");
     }
     if status.is_success() {
         let body = read_body_capped(resp, MAX_BODY_BYTES).await?;
         let html = String::from_utf8_lossy(&body);
-        let hits = parse_ddg_html(&html)?;
-        if !hits.is_empty() {
-            return Ok(hits);
+        match parse_ddg_html(&html) {
+            Ok(hits) if !hits.is_empty() => return Ok(hits),
+            Ok(_) => {}
+            Err(err) => {
+                ddg_pacer().lock().await.record_bot_gate(Instant::now());
+                return Err(err);
+            }
         }
     }
 
     // Fallback to DDG Lite only when HTML returned non-CAPTCHA empty/error
     let lite_resp = client
         .post("https://lite.duckduckgo.com/lite/")
-        .form(&[("q", query)])
+        .form(&[("q", ddg_query.as_str())])
         .header(reqwest::header::ACCEPT, "text/html")
         .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
         .send()
         .await?;
     let lite_status = lite_resp.status();
     if matches!(lite_status.as_u16(), 403 | 429) {
-        bail!("DuckDuckGo Lite rate-limited/blocked the request (HTTP {lite_status}). Configure BRAVE_API_KEY, TAVILY_API_KEY, or SEARXNG_URL in plugin settings.");
+        ddg_pacer().lock().await.record_bot_gate(Instant::now());
+        bail!("DuckDuckGo Lite rate-limited/blocked the request (HTTP {lite_status}). Entered 60s cooldown — do NOT retry in a loop. Use sh_web_fetch or configure BRAVE_API_KEY, TAVILY_API_KEY, or SEARXNG_URL in plugin settings.");
     }
     if !lite_status.is_success() {
         bail!("DuckDuckGo Lite returned HTTP {lite_status}.");
     }
     let body = read_body_capped(lite_resp, MAX_BODY_BYTES).await?;
     let html = String::from_utf8_lossy(&body);
-    parse_ddg_lite(&html)
+    match parse_ddg_lite(&html) {
+        Ok(hits) => Ok(hits),
+        Err(err) => {
+            ddg_pacer().lock().await.record_bot_gate(Instant::now());
+            Err(err)
+        }
+    }
 }
 
 fn format_search_markdown(
@@ -1600,6 +1692,44 @@ fn is_void_tag(tag: &str) -> bool {
     )
 }
 
+fn is_primary_layout_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "layout" | "main" | "content" | "page" | "wrapper" | "container" | "repo" | "profile" | "article"
+    ) || tok.starts_with("layout-")
+        || tok.starts_with("layout--")
+        || tok.starts_with("page-")
+        || tok.starts_with("main-")
+        || tok.starts_with("content-")
+}
+
+fn is_boilerplate_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "sidebar"
+            | "left-sidebar"
+            | "right-sidebar"
+            | "site-sidebar"
+            | "cookie"
+            | "cookie-banner"
+            | "cookies"
+            | "consent"
+            | "newsletter"
+            | "share-button"
+            | "share-buttons"
+            | "breadcrumb"
+            | "breadcrumbs"
+            | "ad-slot"
+            | "advert"
+            | "advertisement"
+            | "promo-banner"
+    ) || tok.starts_with("cookie-")
+        || tok.starts_with("consent-")
+        || tok.starts_with("newsletter-")
+        || tok.starts_with("promo-")
+        || tok.starts_with("ad-slot")
+}
+
 fn has_hidden_or_boilerplate_attr(attrs_lower: &str) -> bool {
     if attrs_lower.contains("aria-hidden=\"true\"")
         || attrs_lower.contains("aria-hidden='true'")
@@ -1622,22 +1752,18 @@ fn has_hidden_or_boilerplate_attr(attrs_lower: &str) -> bool {
     let ci_re = CLASS_ID_RE.get_or_init(|| {
         Regex::new(r#"(?:class|id)\s*=\s*["']([^"']+)["']"#).expect("valid class/id regex")
     });
+    let mut tokens = Vec::new();
     for cap in ci_re.captures_iter(attrs_lower) {
         let val = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-        if val.contains("cookie")
-            || val.contains("consent")
-            || val.contains("sidebar")
-            || val.contains("newsletter")
-            || val.contains("share-button")
-            || val.contains("breadcrumb")
-            || val.contains("ad-slot")
-            || val.contains("advert")
-            || val.contains("promo-banner")
-        {
-            return true;
+        for tok in val.split_whitespace() {
+            tokens.push(tok);
         }
     }
-    false
+    // Never prune primary layout/main containers (e.g. GitHub's `Layout Layout--sidebarPosition-start`)
+    if tokens.iter().any(|t| is_primary_layout_token(t)) {
+        return false;
+    }
+    tokens.iter().any(|t| is_boilerplate_token(t))
 }
 
 fn html_fragment_to_markdown(html: &str) -> String {
@@ -1970,7 +2096,9 @@ fn normalize_markdown_whitespace(raw: &str) -> String {
             blank_run = 0;
             continue;
         }
-        if trimmed.is_empty() || trimmed == "-" || trimmed == ">" {
+        let is_empty_heading = trimmed.starts_with('#')
+            && trimmed.trim_start_matches('#').trim().is_empty();
+        if trimmed.is_empty() || trimmed == "-" || trimmed == ">" || is_empty_heading {
             blank_run += 1;
             if blank_run == 1 && !lines.is_empty() {
                 lines.push(String::new());
@@ -1983,8 +2111,63 @@ fn normalize_markdown_whitespace(raw: &str) -> String {
     lines.join("\n").trim().to_string()
 }
 
+fn extract_meta_content(html: &str, key: &str) -> Option<String> {
+    static META_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static NAME_RE: OnceLock<Regex> = OnceLock::new();
+    static CONTENT_RE: OnceLock<Regex> = OnceLock::new();
+    let meta_re = META_TAG_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<meta\b[^>]*>"#).expect("valid meta tag regex")
+    });
+    let name_re = NAME_RE.get_or_init(|| {
+        Regex::new(r#"(?is)(?:property|name)\s*=\s*["']([^"']+)["']"#).expect("valid meta name regex")
+    });
+    let content_re = CONTENT_RE.get_or_init(|| {
+        Regex::new(r#"(?is)content\s*=\s*["']([^"']+)["']"#).expect("valid meta content regex")
+    });
+
+    for m in meta_re.find_iter(html) {
+        let tag = m.as_str();
+        let Some(name_cap) = name_re.captures(tag) else {
+            continue;
+        };
+        let meta_name = name_cap
+            .get(1)
+            .map(|c| c.as_str().trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if meta_name == key {
+            if let Some(val_cap) = content_re.captures(tag) {
+                let decoded = decode_html_entities(val_cap.get(1).map(|c| c.as_str()).unwrap_or(""))
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !decoded.is_empty() {
+                    return Some(decoded);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_meta_fallback(html: &str) -> (String, String) {
+    let og_title = extract_meta_content(html, "og:title")
+        .or_else(|| extract_meta_content(html, "twitter:title"))
+        .unwrap_or_default();
+    let desc = extract_meta_content(html, "og:description")
+        .or_else(|| extract_meta_content(html, "twitter:description"))
+        .or_else(|| extract_meta_content(html, "description"))
+        .unwrap_or_default();
+    (og_title, desc)
+}
+
 pub fn extract_readable_markdown(html: &str) -> (String, String) {
-    let title = extract_html_title(html);
+    let (og_title, meta_desc) = extract_meta_fallback(html);
+    let raw_title = extract_html_title(html);
+    let title = if !raw_title.is_empty() {
+        raw_title
+    } else {
+        og_title
+    };
 
     // Prefer <main> or <article> when populated
     static MAIN_RE: OnceLock<Regex> = OnceLock::new();
@@ -2018,12 +2201,39 @@ pub fn extract_readable_markdown(html: &str) -> (String, String) {
         }
     };
 
-    let markdown = if !title.is_empty() && !full_md.starts_with('#') {
-        format!("# {title}\n\n{full_md}")
+    // Rescue thin JS-rendered SPA shells using og:description / meta[name="description"]
+    let body_without_heading = full_md
+        .lines()
+        .filter(|l| !l.trim().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+    let mut final_md = if !title.is_empty() && !full_md.starts_with('#') {
+        format!("# {title}\n\n{full_md}").trim().to_string()
     } else {
         full_md
     };
-    (title, markdown)
+
+    if body_without_heading.chars().count() < 150 && !meta_desc.is_empty() {
+        let header = if !title.is_empty() {
+            format!("# {title}")
+        } else {
+            String::new()
+        };
+        let extra = if !body_without_heading.is_empty() {
+            format!("\n\n{body_without_heading}")
+        } else {
+            String::new()
+        };
+        final_md = format!(
+            "{header}\n\n{meta_desc}{extra}\n\n_(JS-rendered page; extracted from page metadata)_"
+        )
+        .trim()
+        .to_string();
+    }
+
+    (title, final_md)
 }
 
 // ---------------------------------------------------------------------------
@@ -2054,13 +2264,30 @@ fn split_atomic_passages(markdown: &str) -> Vec<Passage> {
     let flush = |buf: &mut Vec<String>, passages: &mut Vec<Passage>, path: &str| {
         let joined = buf.join("\n").trim().to_string();
         buf.clear();
-        if !joined.is_empty() {
-            passages.push(Passage {
-                heading_path: path.to_string(),
-                text: joined,
-                is_heading: false,
-            });
+        if joined.is_empty() {
+            return;
         }
+        // Chunk huge fenced blocks (e.g., 22 KB JSON payloads) so `focus` BM25 works on JSON APIs too
+        if joined.starts_with("```") {
+            let lines: Vec<&str> = joined.lines().collect();
+            if lines.len() > 28 && lines.last().is_some_and(|l| l.trim() == "```") {
+                let open_fence = lines[0];
+                let inner = &lines[1..lines.len() - 1];
+                for chunk in inner.chunks(20) {
+                    passages.push(Passage {
+                        heading_path: path.to_string(),
+                        text: format!("{open_fence}\n{}\n```", chunk.join("\n")),
+                        is_heading: false,
+                    });
+                }
+                return;
+            }
+        }
+        passages.push(Passage {
+            heading_path: path.to_string(),
+            text: joined,
+            is_heading: false,
+        });
     };
 
     for line in markdown.lines() {
@@ -2106,6 +2333,24 @@ fn split_atomic_passages(markdown: &str) -> Vec<Passage> {
     passages
 }
 
+fn clamp_passage_cleanly(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let is_fenced = text.trim_start().starts_with("```");
+    let suffix = if is_fenced { "\n...\n```" } else { "\n..." };
+    let budget = max_chars.saturating_sub(suffix.chars().count());
+    let mut out: String = text.chars().take(budget).collect();
+    // Avoid splitting mid-line when possible
+    if let Some(nl) = out.rfind('\n')
+        && nl > budget / 2
+    {
+        out.truncate(nl);
+    }
+    out.push_str(suffix);
+    out
+}
+
 /// Extracts either the full clean Markdown (if `<= max_chars`), a heading-aware
 /// BM25-ranked `focus` view with neighbor smoothing in original document order,
 /// or a top-down lead + compact Table of Contents for `<1ms` cached follow-ups.
@@ -2121,21 +2366,25 @@ pub fn extract_focused_markdown(
 
     let passages = split_atomic_passages(markdown);
     if passages.is_empty() {
-        let cut: String = markdown.chars().take(cap).collect();
-        return (cut, true);
+        return (clamp_passage_cleanly(markdown, cap), true);
     }
 
     let focus_trimmed = focus.unwrap_or("").trim();
     if focus_trimmed.is_empty() {
-        // Top-down lead (never splitting mid-fence) + TOC of remaining headings
-        let lead_budget = cap.saturating_sub(600).max(cap / 2);
+        // Top-down lead (strictly <= cap, closing any open fence cleanly) + TOC of remaining headings
+        let lead_budget = cap.saturating_sub(400).max(cap / 2);
         let mut selected = Vec::new();
         let mut used = 0usize;
         let mut split_idx = 0usize;
         for (i, p) in passages.iter().enumerate() {
-            let cost = p.text.chars().count() + 2;
-            if used + cost > lead_budget && !selected.is_empty() {
-                split_idx = i;
+            let cost = p.text.chars().count() + if selected.is_empty() { 0 } else { 2 };
+            if used + cost > lead_budget {
+                if selected.is_empty() {
+                    selected.push(clamp_passage_cleanly(&p.text, lead_budget));
+                    split_idx = i + 1;
+                } else {
+                    split_idx = i;
+                }
                 break;
             }
             selected.push(p.text.clone());
@@ -2149,16 +2398,32 @@ pub fn extract_focused_markdown(
             .take(18)
             .collect();
         let mut out = selected.join("\n\n");
-        if !remaining_headings.is_empty() {
-            out.push_str(
-                "\n\n...\n## Remaining Sections (call sh_web_fetch with focus=\"<section>\" for <1ms cached read)\n",
-            );
-            out.push_str(&remaining_headings.join("\n"));
+        let suffix = if !remaining_headings.is_empty() {
+            format!(
+                "\n\n...\n## Remaining Sections (call sh_web_fetch with focus=\"<section>\" for <1ms cached read)\n{}",
+                remaining_headings.join("\n")
+            )
         } else if split_idx < passages.len() {
-            out.push_str(&format!(
+            format!(
                 "\n\n... [truncated; {} sections omitted — retry with focus=\"...\"]",
                 passages.len() - split_idx
-            ));
+            )
+        } else {
+            String::new()
+        };
+        if !suffix.is_empty() {
+            if out.chars().count() + suffix.chars().count() <= cap {
+                out.push_str(&suffix);
+            } else {
+                let avail = cap.saturating_sub(out.chars().count());
+                if avail > 24 {
+                    let short_suffix: String = suffix.chars().take(avail).collect();
+                    out.push_str(&short_suffix);
+                }
+            }
+        }
+        if out.chars().count() > cap {
+            out = clamp_passage_cleanly(&out, cap);
         }
         return (out, true);
     }
@@ -2788,5 +3053,85 @@ mod tests {
 
         let challenged = r#"<div class="anomaly-modal">Please complete the following challenge</div>"#;
         assert!(parse_ddg_html(challenged).is_err());
+    }
+
+    #[test]
+    fn readability_preserves_github_layout_sidebar_position_and_drops_empty_headings() {
+        let html = r#"
+        <html><head><title>brHernan · GitHub</title></head><body>
+          <main>
+            <div class="Layout Layout--sidebarPosition-start Layout--flowRow-until-md">
+              <div class="Layout-sidebar">
+                <h2><svg></svg></h2>
+                <p>Profile sidebar metadata about Hernan Humana in Budapest.</p>
+              </div>
+              <div class="Layout-main">
+                <h1>brHernan</h1>
+                <h2>Pinned Repositories</h2>
+                <p>Silicon Harness — Pure Rust local-LLM harness with BM25 web search and KV-safe compaction.</p>
+              </div>
+            </div>
+            <div class="cookie-banner"><p>Accept all cookies</p></div>
+          </main>
+        </body></html>"#;
+        let (_title, md) = extract_readable_markdown(html);
+        assert!(md.contains("Pinned Repositories"), "got: {md}");
+        assert!(md.contains("Silicon Harness"), "got: {md}");
+        assert!(!md.contains("Accept all cookies"), "cookie banner leaked: {md}");
+        assert!(!md.lines().any(|l| l.trim() == "##"), "empty heading leaked: {md}");
+    }
+
+    #[test]
+    fn fetch_clamps_giant_json_strictly_to_max_chars() {
+        let items: Vec<Value> = (0..120)
+            .map(|i| {
+                if i == 85 {
+                    json!({ "id": i, "repo": "herhu/silicon-harness", "msg": "TARGET_NEEDLE_EVENT" })
+                } else {
+                    json!({ "id": i, "repo": "example/filler", "msg": "routine heartbeat event payload data" })
+                }
+            })
+            .collect();
+        let body = serde_json::to_vec(&Value::Array(items)).unwrap();
+        let (_t, md) = convert_bytes_to_markdown("application/json", &body);
+        assert!(md.len() > 10_000);
+
+        let (lead, trunc) = extract_focused_markdown(&md, None, 1000);
+        assert!(trunc);
+        assert!(lead.chars().count() <= 1000, "got {} chars", lead.chars().count());
+        let fence_count = lead.lines().filter(|l| l.trim().starts_with("```")).count();
+        assert_eq!(fence_count % 2, 0, "unbalanced code fences ({fence_count}) in: {lead}");
+        assert!(lead.contains("truncated"), "expected truncation note: {lead}");
+
+        let (focused, ftrunc) = extract_focused_markdown(&md, Some("TARGET_NEEDLE_EVENT"), 1000);
+        assert!(ftrunc);
+        assert!(focused.chars().count() <= 1000, "got {} chars", focused.chars().count());
+        assert!(focused.contains("TARGET_NEEDLE_EVENT"), "focus missed JSON chunk: {focused}");
+    }
+
+    #[test]
+    fn readability_falls_back_to_meta_description_for_spa_shells() {
+        let html = r#"
+        <html><head>
+          <title>X</title>
+          <meta property="og:description" content="Software engineer building Pure Rust local AI harnesses." />
+        </head><body><div id="root"></div><script>boot()</script></body></html>"#;
+        let (title, md) = extract_readable_markdown(html);
+        assert_eq!(title, "X");
+        assert!(md.contains("Pure Rust local AI harnesses"), "got: {md}");
+        assert!(md.contains("JS-rendered page"), "got: {md}");
+    }
+
+    #[test]
+    fn ddg_circuit_breaker_short_circuits_during_cooldown() {
+        let mut pacer = DdgPacerState::default();
+        let now = Instant::now();
+        assert!(pacer.remaining_cooldown_secs(now).is_none());
+        pacer.record_bot_gate(now);
+        let rem = pacer.remaining_cooldown_secs(now).unwrap();
+        assert!(rem >= 58 && rem <= 60, "unexpected remaining secs: {rem}");
+        let msg = DdgPacerState::cooldown_error_msg(rem);
+        assert!(msg.contains("Do NOT retry"));
+        assert!(pacer.remaining_cooldown_secs(now + Duration::from_secs(61)).is_none());
     }
 }

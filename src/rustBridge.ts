@@ -8,11 +8,13 @@ export const MIN_DAEMON_PROTOCOL = 3;
 export const WARM_COMPACT_PROTOCOL = 4;
 export const HIPPOCAMPUS_PROTOCOL = 5;
 
+export function getManagedStateDir(): string {
+  return process.env.SILICON_HARNESS_HOME?.trim() || path.join(os.homedir(), ".silicon-harness");
+}
+
 export function getManagedRustBinPath(): string {
   const exe = process.platform === "win32" ? "silicon-harness.exe" : "silicon-harness";
-  const baseDir =
-    process.env.SILICON_HARNESS_HOME?.trim() || path.join(os.homedir(), ".silicon-harness");
-  return path.join(baseDir, "bin", exe);
+  return path.join(getManagedStateDir(), "bin", exe);
 }
 
 function isExecutableFile(p: string): boolean {
@@ -130,6 +132,11 @@ class RustDaemonClient {
 
     const child = spawn(binPath, ["--daemon"], {
       stdio: ["pipe", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        HOME: process.env.HOME?.trim() || os.homedir(),
+        SILICON_HARNESS_HOME: getManagedStateDir(),
+      },
     });
     child.stderr.resume(); // Drain stderr without buffering
     child.unref();
