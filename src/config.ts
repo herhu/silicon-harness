@@ -63,6 +63,45 @@ export const configSchematics = createConfigSchematics()
     true,
   )
   .field(
+    "enableWebTools",
+    "boolean",
+    {
+      displayName: "Web Search & Fetch (Pure Rust)",
+      subtitle:
+        "Provides sh_web_search (DDG/Brave/Tavily/SearXNG + BM25 rerank) and sh_web_fetch (Readability + focused extraction + SSRF shield).",
+    },
+    true,
+  )
+  .field(
+    "webSearchProvider",
+    "string",
+    {
+      displayName: "Web search provider",
+      subtitle: "auto (default), duckduckgo, brave, tavily, or searxng",
+    },
+    "auto",
+  )
+  .field(
+    "webSearchApiKey",
+    "string",
+    {
+      displayName: "Web search API key (optional)",
+      subtitle:
+        "Optional API key for Brave Search or Tavily (or set BRAVE_API_KEY / TAVILY_API_KEY env var).",
+    },
+    "",
+  )
+  .field(
+    "searxngUrl",
+    "string",
+    {
+      displayName: "SearXNG URL (optional)",
+      subtitle:
+        "Optional self-hosted SearXNG base URL (e.g., http://127.0.0.1:8888).",
+    },
+    "",
+  )
+  .field(
     "planAllowedMcpTools",
     "string",
     {

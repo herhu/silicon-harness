@@ -316,6 +316,23 @@ export function describeToolAction(
     return bn ? `📁 ${act} ${bn}` : `📁 ${act}`;
   }
 
+  if (toolName === "sh_web_search") {
+    const q = typeof p.query === "string" ? shorten(p.query, 44) : "";
+    return q ? `🌐 Search · "${q}"` : "🌐 Search";
+  }
+
+  if (toolName === "sh_web_fetch") {
+    const rawUrl = typeof p.url === "string" ? p.url.trim() : "";
+    let host = rawUrl;
+    try {
+      host = new URL(rawUrl).hostname.replace(/^www\./, "");
+    } catch {
+      host = shorten(rawUrl, 36);
+    }
+    const focus = typeof p.focus === "string" && p.focus.trim() ? ` (${shorten(p.focus, 20)})` : "";
+    return host ? `🌐 Read · ${host}${focus}` : "🌐 Read";
+  }
+
   const preview = summarizeToolArgs(toolName, p, 38);
   return preview ? `🔧 ${toolName} · ${preview}` : `🔧 ${toolName}`;
 }
@@ -435,6 +452,14 @@ export function formatToolResultForUi(
         return parts.join("\n");
       }
     }
+  }
+
+  if (toolName === "sh_web_search" || toolName === "sh_web_fetch") {
+    const text =
+      typeof res === "string"
+        ? res
+        : serializeResultText(res);
+    return stripUntrustedTags(text);
   }
 
   const tryPrettyJson = (raw: string): string | null => {

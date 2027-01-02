@@ -1234,6 +1234,10 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
                 scopeId,
                 sandboxRoot: boundProject?.rootPath,
                 projectRoot: boundProject?.rootPath ?? workspaceRoot,
+                enableWebTools: cfg.get("enableWebTools"),
+                webSearchProvider: cfg.get("webSearchProvider"),
+                webSearchApiKey: cfg.get("webSearchApiKey"),
+                searxngUrl: cfg.get("searxngUrl"),
               })
             : [];
           const seenNames = new Set(nativeTools.map((t) => t.name).filter(Boolean));
@@ -1537,6 +1541,10 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
             scopeId,
             sandboxRoot: boundProject?.rootPath,
             projectRoot: boundProject?.rootPath ?? workspaceRoot,
+            enableWebTools: cfg.get("enableWebTools"),
+            webSearchProvider: cfg.get("webSearchProvider"),
+            webSearchApiKey: cfg.get("webSearchApiKey"),
+            searxngUrl: cfg.get("searxngUrl"),
           })
         : [];
     const seenNames = new Set(nativeTools.map((t) => t.name).filter(Boolean));

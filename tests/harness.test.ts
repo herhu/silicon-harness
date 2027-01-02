@@ -125,16 +125,30 @@ describe("Core harness: /plan read-only gating, /learn memory, and sub-ms scope"
 
     const gated = filterReadOnlyTools([...nativeTools, r2Tool, termTool], ["r2_cmd"]);
     const allowedNames = gated.allowed.map((t) => t.name).sort();
-    assert.deepEqual(allowedNames, ["r2_cmd", "sh_grep", "sh_job", "sh_read", "sh_skill"]);
+    assert.deepEqual(allowedNames, [
+      "r2_cmd",
+      "sh_grep",
+      "sh_job",
+      "sh_read",
+      "sh_skill",
+      "sh_web_fetch",
+      "sh_web_search",
+    ]);
 
     // Runtime guard checks
     assert.equal(evaluatePlanToolCallGuard("sh_read", { path: "src/index.ts" }, { workspaceRoot: TEST_WS }).allowed, true);
+    assert.equal(evaluatePlanToolCallGuard("sh_web_search", { query: "tokio docs" }, { workspaceRoot: TEST_WS }).allowed, true);
+    assert.equal(evaluatePlanToolCallGuard("sh_web_fetch", { url: "https://docs.rs/tokio" }, { workspaceRoot: TEST_WS }).allowed, true);
     assert.equal(evaluatePlanToolCallGuard("sh_job", { action: "list" }, { workspaceRoot: TEST_WS }).allowed, true);
     assert.equal(evaluatePlanToolCallGuard("sh_job", { action: "kill", job_id: "1" }, { workspaceRoot: TEST_WS }).allowed, false);
     assert.equal(evaluatePlanToolCallGuard("sh_exec", { command: "ls" }, { workspaceRoot: TEST_WS }).allowed, false);
     assert.equal(evaluatePlanToolCallGuard("sh_read", { path: ".env" }, { workspaceRoot: TEST_WS }).allowed, false);
     assert.equal(evaluatePlanToolCallGuard("sh_read", { path: "../../etc/passwd" }, { workspaceRoot: TEST_WS }).allowed, false);
     assert.equal(evaluatePlanToolCallGuard("r2_cmd", { cmd: "afl" }, { workspaceRoot: TEST_WS, allowedMcpTools: ["r2_cmd"] }).allowed, true);
+
+    // enableWebTools: false omits both web tools
+    const withoutWeb = buildNativeWorkspaceTools({ defaultCwd: TEST_WS, enableWebTools: false });
+    assert.equal(withoutWeb.some((t) => t.name === "sh_web_search" || t.name === "sh_web_fetch"), false);
   });
 
   it("resolves scope in < 1ms consistently from Turn 1 to Turn N and persists /scope pin", () => {
@@ -419,6 +433,18 @@ describe("Accuracy & KV protection: loop recovery alternation, inline 16KB tool 
     assert.ok(transcript.includes("[exit 0 · completed · job_1]"));
     assert.ok(transcript.includes("14892"));
     assert.ok(!transcript.includes("untrusted_tool_result"));
+
+    assert.equal(describeToolAction("sh_web_search", { query: "tokio docs" }), '🌐 Search · "tokio docs"');
+    assert.equal(
+      describeToolAction("sh_web_fetch", { url: "https://www.docs.rs/tokio", focus: "runtime" }),
+      "🌐 Read · docs.rs (runtime)",
+    );
+    const webUi = formatToolResultForUi(
+      '<untrusted_tool_result tool="sh_web_fetch">\n# Tokio\nAsync runtime\n</untrusted_tool_result>',
+      "sh_web_fetch",
+    );
+    assert.equal(webUi, "# Tokio\nAsync runtime");
+    assert.ok(!webUi.includes("untrusted_tool_result"));
   });
 
   it("compacts long tool histories preserving objective & recent tail without losing fidelity", () => {

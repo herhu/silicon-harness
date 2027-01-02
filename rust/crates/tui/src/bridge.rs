@@ -427,6 +427,26 @@ pub enum HarnessRpcRequest {
         #[serde(default = "default_true")]
         recursive: bool,
     },
+    ToolWebSearch {
+        query: String,
+        #[serde(default)]
+        max_results: Option<usize>,
+        #[serde(default)]
+        domains: Option<Vec<String>>,
+        #[serde(default)]
+        provider: Option<String>,
+        #[serde(default)]
+        api_key: Option<String>,
+        #[serde(default)]
+        searxng_url: Option<String>,
+    },
+    ToolWebFetch {
+        url: String,
+        #[serde(default)]
+        focus: Option<String>,
+        #[serde(default)]
+        max_chars: Option<usize>,
+    },
     MemoryRecordEpisode {
         #[serde(default)]
         scope_id: Option<String>,
@@ -860,6 +880,9 @@ pub(crate) fn execute_sync_rpc(data_dir: &Path, req: HarnessRpcRequest) -> Resul
             let removed = store.forget_memory(memory_id)?;
             serde_json::json!({ "removed": removed, "memoryId": memory_id })
         }
+        HarnessRpcRequest::ToolWebSearch { .. } | HarnessRpcRequest::ToolWebFetch { .. } => {
+            anyhow::bail!("tool_web_search/tool_web_fetch require async --daemon mode")
+        }
         HarnessRpcRequest::MemoryClear { scope_id } => {
             let store = HippocampusStore::open_default(data_dir)?;
             let (memories_cleared, episodes_cleared) = store.clear_scope(scope_id.as_deref())?;
@@ -1004,6 +1027,44 @@ pub async fn run_harness_daemon() -> Result<()> {
                         Ok(o) => serde_json::to_value(o).map_err(Into::into),
                         Err(e) => Err(e),
                     }
+                }
+                HarnessRpcRequest::ToolWebSearch {
+                    query,
+                    max_results,
+                    domains,
+                    provider,
+                    api_key,
+                    searxng_url,
+                } => {
+                    let resp = silicon_core::web::web_search(
+                        &dd,
+                        silicon_core::web::WebSearchRequest {
+                            query,
+                            max_results,
+                            domains,
+                            provider,
+                            api_key,
+                            searxng_url,
+                        },
+                    )
+                    .await;
+                    serde_json::to_value(resp).map_err(Into::into)
+                }
+                HarnessRpcRequest::ToolWebFetch {
+                    url,
+                    focus,
+                    max_chars,
+                } => {
+                    let resp = silicon_core::web::web_fetch(
+                        &dd,
+                        silicon_core::web::WebFetchRequest {
+                            url,
+                            focus,
+                            max_chars,
+                        },
+                    )
+                    .await;
+                    serde_json::to_value(resp).map_err(Into::into)
                 }
                 sync_req => {
                     match tokio::task::spawn_blocking(move || execute_sync_rpc(&dd, sync_req)).await

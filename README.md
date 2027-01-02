@@ -7,7 +7,7 @@
 <p><strong>Fast, KV-cache-friendly agent harness for LM Studio Desktop &amp; LM Studio Bionic</strong> — powered by a persistent Pure Rust Tokio daemon and native macOS Dynamic Island HUD.</p>
 
 <p>
-  <a href="https://github.com/herhu/silicon-harness/releases/tag/v4.5.0"><img src="https://img.shields.io/badge/release-v4.5.0-2EE8B6?style=flat-square&amp;labelColor=0E1320" alt="Release v4.5.0" /></a>
+  <a href="https://github.com/herhu/silicon-harness/releases/tag/v4.6.0"><img src="https://img.shields.io/badge/release-v4.6.0-2EE8B6?style=flat-square&amp;labelColor=0E1320" alt="Release v4.6.0" /></a>
   <a href="https://lmstudio.ai/hernanhumana/silicon-harness"><img src="https://img.shields.io/badge/LM%20Studio-hernanhumana%2Fsilicon--harness-38BDF8?style=flat-square&amp;labelColor=0E1320" alt="LM Studio Hub" /></a>
   <a href="https://github.com/herhu/silicon-harness/tree/main/rust"><img src="https://img.shields.io/badge/engine-Rust%20Tokio%20daemon-A855F7?style=flat-square&amp;labelColor=0E1320" alt="Rust Engine" /></a>
   <img src="https://img.shields.io/badge/platform-macOS%2014%2B%20%C2%B7%20Linux%20%C2%B7%20Windows-94A3B8?style=flat-square&amp;labelColor=0E1320" alt="Platforms" />
@@ -20,13 +20,14 @@
   <a href="#quick-start">Quick Start</a> &nbsp;&middot;&nbsp;
   <a href="#colo--macos-dynamic-island-hud--pet">Colo HUD</a> &nbsp;&middot;&nbsp;
   <a href="#remote-control-11-phone-hud">Remote Control</a> &nbsp;&middot;&nbsp;
+  <a href="#native-rust-web-search--focused-fetch">Web Search</a> &nbsp;&middot;&nbsp;
   <a href="#lm-studio-bionic-integration">Bionic Companion</a> &nbsp;&middot;&nbsp;
   <a href="#slash-commands">Commands</a>
 </p>
 
 </div>
 
-> **Zero bloat, 100% local:** 1 runtime dependency (`@lmstudio/sdk`), zero external Swift packages, zero telemetry, zero cloud calls.
+> **Zero bloat, local-first:** 1 runtime dependency (`@lmstudio/sdk`), zero external Swift packages, zero telemetry, 100% local unless you invoke `sh_web_search` / `sh_web_fetch`.
 
 | **`15.3×` Faster TTFT** | **`0.83 ms` Shared Memory** | **Native `Colo` HUD &amp; Pet** |
 | :--- | :--- | :--- |
@@ -185,6 +186,25 @@ Drive your active LM Studio chat privately from your phone over Wi-Fi or cellula
 
 ---
 
+## Native Rust Web Search &amp; Focused Fetch
+
+Added in **`v4.6.0`**: two lean, KV-cache-safe, Pure-Rust web tools running concurrently inside the persistent Tokio daemon — zero Node HTTP overhead, zero extra Cargo crates, and allowed in `/plan` read-only mode.
+
+- **`sh_web_search(query, max_results?, domains?, provider?)`:**
+  - **Tiered providers:** Auto-selects **Brave Search API** (`BRAVE_API_KEY` or plugin setting) &rarr; **Tavily** (`TAVILY_API_KEY` or setting) &rarr; **self-hosted SearXNG** (`SEARXNG_URL` or setting) &rarr; zero-key **DuckDuckGo HTML/Lite** default.
+  - **Polite pacing &amp; bot-gate honesty:** Enforces `1.5s` spacing between outbound DuckDuckGo requests and trips a `60s` cooldown circuit breaker on HTTP 403/429 or CAPTCHA challenges (never attempts to bypass anti-bot checks).
+  - **IR reranking (~520–850 ms cold, 0 ms cached):** Unwraps `uddg=` redirects, strips tracking params (`utm_*`, `fbclid`, `gclid`, etc.), deduplicates canonical URLs, enforces max **2 results per host** (unless `domains` allowlist is set), and ranks with **RRF + field-weighted Okapi BM25** plus exact-phrase/bigram bonuses.
+- **`sh_web_fetch(url, focus?, max_chars?)`:**
+  - **Hardline SSRF + DNS-rebinding pinning:** HTTP/HTTPS only; rejects embedded credentials, private/loopback/link-local/CGNAT/metadata IPs, and IPv4-mapped IPv6; pins resolved `SocketAddr` via `resolve_to_addrs`; manual redirect loop (max 5 hops); binary MIME early abort; streaming `2 MB` body cap (`5s` connect / `15s` total timeout).
+  - **Readability HTML &rarr; Markdown:** Layout-safe boilerplate pruning (preserves GitHub `Layout--sidebarPosition-*` containers while stripping cookie banners, scripts, hidden nodes, and bare empty headings), verbatim `<pre><code>` blocks and Markdown tables, clean inline `` `code` `` spacing, and `<meta>`/`og:description` fallback for thin JS SPAs.
+  - **2-tier cache + `< 2 ms` `focus` extraction:** L1 RAM LRU (64 entries) + L2 SQLite WAL (`~/.silicon-harness/web-cache.sqlite`, 15 min search / 30 min fetch TTL, 500-row cap) with singleflight coalescing. Caches the **full extracted Markdown** before `focus` slicing so follow-up reads re-rank locally with heading-aware Okapi BM25 + neighbor smoothing (keeps adjacent code blocks attached), chunks giant JSON payloads, and strictly enforces `max_chars` (default `8,000`, cap `16,000`).
+- **Defense-in-depth:** Runs `redact_secrets()` **before egress** (blocks queries/URLs containing API keys, JWTs, or tokens) and wraps every returned document in `<untrusted_tool_result>` tags (stripped cleanly in UI previews).
+- **Bionic boundary:** Exposed in LM Studio Desktop, Direct Rust CLI, and full `--mcp` (12 tools total). Excluded from `--mcp --memory-only` (stays strictly at 5 zero-overlap tools so Bionic uses its own built-in web tools without schema duplication).
+
+*(Tip: Configure a free Brave Search API key in LM Studio plugin settings &rarr; **Web search API key** to avoid DuckDuckGo rate limits during heavy research sessions.)*
+
+---
+
 ## LM Studio Bionic Integration
 
 > **Companion, not replacement:** Bionic always runs its own built-in agent loop, system prompt, context manager, and file/terminal tools (`predictionLoopHandler` plugins are LM Studio Desktop only). Use Silicon Harness with Bionic for the **zero-overlap wins** — and pass **`--memory-only`** so you don't expose duplicate shell/file tools or trigger duplicate MCP servers.
@@ -218,7 +238,7 @@ Drive your active LM Studio chat privately from your phone over Wi-Fi or cellula
    - **Command:** `~/.silicon-harness/bin/silicon-harness` *(use the full path printed by `install-bionic-mcp.sh`)*
    - **Arguments:** `--mcp --memory-only`
 
-*(Omit `--memory-only` only for bare MCP clients that lack built-in shell/file tools — full `--mcp` exposes all 10 tools including `sh_exec`, `sh_job`, `sh_read`, `sh_grep`, and `sh_edit`.)*
+*(Omit `--memory-only` only for bare MCP clients that lack built-in shell/file tools — full `--mcp` exposes all 12 tools including `sh_exec`, `sh_job`, `sh_read`, `sh_grep`, `sh_edit`, `sh_web_search`, and `sh_web_fetch`.)*
 
 ---
 
@@ -266,6 +286,8 @@ Enabled by default (`Native Rust Workspace Tools = true`). Runs over one warm pe
 | **`sh_edit`** | ✓ | full only | 9-stage **FuzzyCascade** code editor or atomic file write (sandboxed when `/project` is bound). |
 | **`sh_fs`** | ✓ | — | Safe `mkdir` / `move` / `copy` / `delete` with root protection (sandboxed when `/project` is bound). |
 | **`sh_skill`** | ✓ | — | On-demand bounded (16 KB) loader for `.silicon/skills/` and `.agents/skills/*/SKILL.md`. |
+| **`sh_web_search`** | ✓ | full only | Tiered web search (Brave/Tavily/SearXNG or zero-key DuckDuckGo) with BM25+RRF reranking &amp; host diversity. Allowed in `/plan`. |
+| **`sh_web_fetch`** | ✓ | full only | SSRF+DNS-pinned fetch with Readability HTML&rarr;Markdown, 30-min cache, and `< 2 ms` heading-aware `focus` extraction. Allowed in `/plan`. |
 | **`sh_memory_recall`** | auto | `--memory-only` | Fast SQLite FTS5 cross-session recall (`p50 ~0.83 ms` over MCP). |
 | **`sh_memory_record`** | auto (`/sleep`) | `--memory-only` | Saves a durable `fact` / `decision` / `dead_end` (optional `file_path` for `mtime` invalidation). |
 | **`sh_memory_list`** | `/memory` | `--memory-only` | Lists active consolidated memories for a scope/workspace. |
@@ -322,7 +344,7 @@ Import via **Model Parameters (`⚙️`) &rarr; Preset &rarr; Import Preset**. N
 
 <br />
 
-- **All local, zero telemetry:** Everything stays under `~/.silicon-harness/` (`memory.sqlite`, `live-hud.json`, `live-hud-bionic.json`, `hud-sessions.json`, `plans/`, `rules/`, `skills/`, `active-project.json`, `projects.json`).
+- **All local, zero telemetry:** Everything stays under `~/.silicon-harness/` (`memory.sqlite`, `web-cache.sqlite`, `live-hud.json`, `live-hud-bionic.json`, `hud-sessions.json`, `plans/`, `rules/`, `skills/`, `active-project.json`, `projects.json`). No data leaves your machine unless you invoke `sh_web_search` / `sh_web_fetch`.
 - **Known limitations:**
   - `sh_edit` and `sh_fs` enforce realpath write sandboxing; `sh_exec` defaults `cwd` to your project root but is **not** an OS-level shell sandbox.
   - `/plan` read-only filtering is allowlist/name + argument guarded; external MCP tools with arbitrary side effects should be audited before allowlisting in `planAllowedMcpTools`.

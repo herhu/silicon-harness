@@ -17,3 +17,4 @@ pub mod silicon;
 pub mod skills;
 pub mod tools;
 pub mod types;
+pub mod web;
