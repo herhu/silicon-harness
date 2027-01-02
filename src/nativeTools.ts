@@ -13,6 +13,10 @@ export interface NativeToolsOptions {
   scopeId?: string;
   sandboxRoot?: string;
   projectRoot?: string;
+  enableWebTools?: boolean;
+  webSearchProvider?: string;
+  webSearchApiKey?: string;
+  searxngUrl?: string;
 }
 
 const MAX_FALLBACK_READ_CHARS = 16_000;
@@ -77,7 +81,7 @@ async function requireRustOrFallback<T>(
 }
 
 /**
- * 7 lean, Pure-Rust-backed native harness tools running over the persistent Tokio daemon:
+ * 9 lean, Pure-Rust-backed native harness tools running over the persistent Tokio daemon:
  * - `sh_exec`: Process-group isolated shell execution with auto-backgrounding past 20s
  * - `sh_job`: Status, tail, list, or kill background jobs by PGID
  * - `sh_read`: Streaming line-range file reader + directory listing (safe on multi-GB files in both Rust & TS)
@@ -85,6 +89,8 @@ async function requireRustOrFallback<T>(
  * - `sh_edit`: FuzzyCascade 9-stage code editor or atomic file write
  * - `sh_fs`: Safe mkdir / move / copy / delete with root hardline protection
  * - `sh_skill`: On-demand scoped + global learned skill body loader (16 KB bounded, symlink-confined)
+ * - `sh_web_search`: Tiered web search with URL canonicalization, host diversity & BM25+RRF reranking
+ * - `sh_web_fetch`: SSRF+DNS-pinned fetch with Readability HTML→Markdown, 30-min cache & `focus` extraction
  */
 export function buildNativeWorkspaceTools(options: NativeToolsOptions = {}): Tool[] {
   const defaultCwd = options.defaultCwd?.trim() || undefined;
@@ -312,5 +318,92 @@ export function buildNativeWorkspaceTools(options: NativeToolsOptions = {}): Too
     },
   });
 
-  return [shExec, shJob, shRead, shGrep, shEdit, shFs, shSkill];
+  const tools: Tool[] = [shExec, shJob, shRead, shGrep, shEdit, shFs, shSkill];
+
+  if (options.enableWebTools !== false) {
+    const shWebSearch = tool({
+      name: "sh_web_search",
+      description:
+        "Search the live web using tiered providers (Brave/Tavily/SearXNG or zero-key DuckDuckGo) " +
+        "with URL canonicalization, host diversity, and BM25+RRF reranking. Read-only & allowed in /plan mode.",
+      parameters: {
+        query: z.string().min(1).describe("Search query (local secrets are blocked before egress)"),
+        max_results: z
+          .number()
+          .int()
+          .min(1)
+          .max(10)
+          .optional()
+          .describe("Maximum results to return (1-10, default 5)"),
+        domains: z
+          .array(z.string())
+          .optional()
+          .describe("Optional domain allowlist (e.g., ['docs.rs', 'github.com'])"),
+        provider: z
+          .enum(["auto", "duckduckgo", "brave", "tavily", "searxng"])
+          .optional()
+          .describe("Override configured search provider (default 'auto')"),
+      },
+      implementation: async ({ query, max_results, domains, provider }) => {
+        const res = await callRustDaemon<{
+          ok?: boolean;
+          formatted?: string;
+          error?: string;
+        }>({
+          op: "tool_web_search",
+          query,
+          max_results,
+          domains,
+          provider: provider ?? (options.webSearchProvider?.trim() || "auto"),
+          api_key: options.webSearchApiKey?.trim() || undefined,
+          searxng_url: options.searxngUrl?.trim() || undefined,
+        });
+        if (!res) {
+          return { ok: false, error: "Verified Rust silicon-harness daemon unavailable." };
+        }
+        return res.ok ? (res.formatted ?? res) : { ok: false, error: res.error ?? "Web search failed." };
+      },
+    });
+
+    const shWebFetch = tool({
+      name: "sh_web_fetch",
+      description:
+        "Fetch a public http/https URL with SSRF+DNS pinning, Readability HTML-to-Markdown conversion, " +
+        "30-min cache, and optional heading-aware BM25 `focus` extraction (<1ms on cached follow-ups). Allowed in /plan mode.",
+      parameters: {
+        url: z.string().min(1).describe("Public http:// or https:// URL to fetch"),
+        focus: z
+          .string()
+          .optional()
+          .describe("Optional topic/heading to extract relevant sections from cached Markdown"),
+        max_chars: z
+          .number()
+          .int()
+          .min(500)
+          .max(16000)
+          .optional()
+          .describe("Maximum returned characters (500-16000, default 8000)"),
+      },
+      implementation: async ({ url, focus, max_chars }) => {
+        const res = await callRustDaemon<{
+          ok?: boolean;
+          content?: string;
+          error?: string;
+        }>({
+          op: "tool_web_fetch",
+          url,
+          focus,
+          max_chars,
+        });
+        if (!res) {
+          return { ok: false, error: "Verified Rust silicon-harness daemon unavailable." };
+        }
+        return res.ok ? (res.content ?? res) : { ok: false, error: res.error ?? "Web fetch failed." };
+      },
+    });
+
+    tools.push(shWebSearch, shWebFetch);
+  }
+
+  return tools;
 }

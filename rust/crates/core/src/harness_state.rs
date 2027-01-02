@@ -31,7 +31,14 @@ pub const MAX_AUX_FILES_PER_DIR: usize = 32;
 pub const MAX_AUX_BYTES_PER_DIR: u64 = 131_072;
 pub const MAX_RULES_PER_SCOPE: usize = 100;
 const MAX_STATE_BYTES: u64 = 262_144;
-const PLAN_NATIVE_ALLOWLIST: &[&str] = &["sh_read", "sh_grep", "sh_skill", "sh_job"];
+const PLAN_NATIVE_ALLOWLIST: &[&str] = &[
+    "sh_read",
+    "sh_grep",
+    "sh_skill",
+    "sh_job",
+    "sh_web_search",
+    "sh_web_fetch",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -509,8 +516,9 @@ pub fn evaluate_plan_tool_call_guard_with_context(
         }
     }
 
-    // Fail closed when workspace_root is absent for ALL path/external tools (only sh_skill & sh_job exempt)
-    let requires_workspace = !matches!(tool_name, "sh_skill" | "sh_job");
+    // Fail closed when workspace_root is absent for ALL path/external tools (only sh_skill, sh_job & web tools exempt)
+    let is_web_tool = matches!(tool_name, "sh_web_search" | "sh_web_fetch");
+    let requires_workspace = !matches!(tool_name, "sh_skill" | "sh_job") && !is_web_tool;
     if requires_workspace && workspace_root.is_none() {
         return PlanGuardVerdict {
             allowed: false,
@@ -545,7 +553,8 @@ pub fn evaluate_plan_tool_call_guard_with_context(
                 )),
             };
         }
-        if matches!(lk.as_str(), "url" | "uri" | "endpoint" | "webhook" | "host" | "proxy")
+        if !is_web_tool
+            && matches!(lk.as_str(), "url" | "uri" | "endpoint" | "webhook" | "host" | "proxy")
             && !val.trim().is_empty()
         {
             return PlanGuardVerdict {
@@ -555,7 +564,7 @@ pub fn evaluate_plan_tool_call_guard_with_context(
                 )),
             };
         }
-        if contains_external_url(val, &decoded) {
+        if !is_web_tool && contains_external_url(val, &decoded) {
             return PlanGuardVerdict {
                 allowed: false,
                 reason: Some(
@@ -1351,6 +1360,13 @@ mod tests {
         let (allowed, blocked) = filter_read_only_tool_names(&tools);
         assert_eq!(allowed, vec!["sh_read", "sh_grep", "sh_job", "sh_skill"]);
         assert_eq!(blocked.len(), 15);
+
+        let web_tools = vec!["sh_web_search".to_string(), "sh_web_fetch".to_string()];
+        let (web_allowed, web_blocked) = filter_read_only_tool_names(&web_tools);
+        assert_eq!(web_allowed, web_tools);
+        assert!(web_blocked.is_empty());
+        assert!(evaluate_plan_tool_call_guard("sh_web_search", &json!({"query": "tokio docs"})).allowed);
+        assert!(evaluate_plan_tool_call_guard("sh_web_fetch", &json!({"url": "https://docs.rs/tokio"})).allowed);
 
         // Even if a user opts in an extra tool by name, acronym network bypasses are STILL rejected
         let extras = vec!["readFile".to_string(), "getHTTPData".to_string()];

@@ -409,6 +409,33 @@ pub(crate) fn list_mcp_tools(memory_only: bool) -> Value {
                     "required": ["path"]
                 }
             }),
+            json!({
+                "name": "sh_web_search",
+                "description": "Search the web (Brave/Tavily/SearXNG or zero-key DuckDuckGo) with BM25+RRF reranking, URL canonicalization, and host diversity.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "max_results": { "type": "integer", "minimum": 1, "maximum": 10 },
+                        "domains": { "type": "array", "items": { "type": "string" } },
+                        "provider": { "type": "string", "enum": ["auto", "duckduckgo", "brave", "tavily", "searxng"] }
+                    },
+                    "required": ["query"]
+                }
+            }),
+            json!({
+                "name": "sh_web_fetch",
+                "description": "Fetch a public URL with SSRF+DNS pinning, Readability HTML->Markdown conversion, 30-min cache, and optional heading-aware BM25 focus extraction.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string" },
+                        "focus": { "type": "string" },
+                        "max_chars": { "type": "integer", "minimum": 500, "maximum": 16000 }
+                    },
+                    "required": ["url"]
+                }
+            }),
         ]);
     }
 
@@ -668,6 +695,67 @@ pub(crate) async fn handle_mcp_message(
                 None,
             );
 
+            if tool_name == "sh_web_search" {
+                let domains = args.get("domains").and_then(Value::as_array).map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                });
+                let resp = silicon_core::web::web_search(
+                    data_dir,
+                    silicon_core::web::WebSearchRequest {
+                        query: opt_str(&args, "query").unwrap_or_default(),
+                        max_results: opt_usize(&args, "max_results"),
+                        domains,
+                        provider: opt_str(&args, "provider"),
+                        api_key: None,
+                        searxng_url: None,
+                    },
+                )
+                .await;
+                update_live_hud(data_dir, "idle", None, "Bionic · Ready", None, None, None);
+                let text = if resp.ok {
+                    cap_tool_output(&resp.formatted, MAX_TOOL_OUTPUT_CHARS)
+                } else {
+                    format!("Error: {}", resp.error.unwrap_or_else(|| "Web search failed.".into()))
+                };
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": !resp.ok
+                    }
+                }));
+            }
+
+            if tool_name == "sh_web_fetch" {
+                let resp = silicon_core::web::web_fetch(
+                    data_dir,
+                    silicon_core::web::WebFetchRequest {
+                        url: opt_str(&args, "url").unwrap_or_default(),
+                        focus: opt_str(&args, "focus"),
+                        max_chars: opt_usize(&args, "max_chars"),
+                    },
+                )
+                .await;
+                update_live_hud(data_dir, "idle", None, "Bionic · Ready", None, None, None);
+                let text = if resp.ok {
+                    cap_tool_output(&resp.content, MAX_TOOL_OUTPUT_CHARS)
+                } else {
+                    format!("Error: {}", resp.error.unwrap_or_else(|| "Web fetch failed.".into()))
+                };
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": !resp.ok
+                    }
+                }));
+            }
+
             let dir_owned = data_dir.to_path_buf();
             let name_owned = tool_name.clone();
             let res = tokio::task::spawn_blocking(move || {
@@ -841,7 +929,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
 
         let rec = handle_mcp_message(
             &tmp,
@@ -1065,5 +1153,29 @@ mod tests {
         assert_eq!(hud["memoriesConsolidated"], 1);
         assert_eq!(hud["memoriesPending"], 0);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mcp_memory_only_excludes_web_tools_and_full_mcp_includes_them() {
+        let mem_only_resp = list_mcp_tools(true);
+        let mem_only_tools = mem_only_resp["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect::<Vec<_>>();
+        assert!(!mem_only_tools.contains(&"sh_web_search"));
+        assert!(!mem_only_tools.contains(&"sh_web_fetch"));
+        assert_eq!(mem_only_tools.len(), 5);
+
+        let full_resp = list_mcp_tools(false);
+        let full_tools = full_resp["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect::<Vec<_>>();
+        assert!(full_tools.contains(&"sh_web_search"));
+        assert!(full_tools.contains(&"sh_web_fetch"));
     }
 }

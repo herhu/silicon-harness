@@ -33,7 +33,14 @@ export interface PlanGuardOptions {
 const PINNED_PLAN_HEADER_DRAFT = "[PINNED IMPLEMENTATION PLAN — DRAFT / READ-ONLY MODE]";
 const PINNED_PLAN_HEADER_APPROVED = "[PINNED IMPLEMENTATION PLAN — APPROVED]";
 
-export const PLAN_NATIVE_ALLOWLIST = new Set(["sh_read", "sh_grep", "sh_skill", "sh_job"]);
+export const PLAN_NATIVE_ALLOWLIST = new Set([
+  "sh_read",
+  "sh_grep",
+  "sh_skill",
+  "sh_job",
+  "sh_web_search",
+  "sh_web_fetch",
+]);
 
 const MUTATING_TOOL_RE =
   /(?:^|[_.\-/])(exec|execute|bash|shell|terminal|run|cmd|command|write|edit|patch|delete|remove|rm|create|update|insert|drop|push|commit|deploy|install|uninstall|kill|stop|start|send|post|put|mutate|modify|apply|move|rename|mkdir|chmod|chown|set|add|trash|archive|upload|reset|format|eval|click|type|submit|reboot|power|curl|wget|http|https|fetch|browser|navigate|download)(?:$|[_.\-/])/i;

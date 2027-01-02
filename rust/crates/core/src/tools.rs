@@ -137,6 +137,33 @@ pub fn core_tool_specs() -> Vec<ToolSpec> {
                 "required": ["name"]
             }),
         },
+        ToolSpec {
+            name: "sh_web_search".into(),
+            description: "Search the web (Brave/Tavily/SearXNG or zero-key DuckDuckGo) with BM25+RRF reranking, URL canonicalization, and host diversity. Safe in /plan mode.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search query (secrets are blocked before egress)" },
+                    "max_results": { "type": "integer", "description": "Max results (1-10, default 5)" },
+                    "domains": { "type": "array", "items": { "type": "string" }, "description": "Optional domain allowlist" },
+                    "provider": { "type": "string", "enum": ["auto", "duckduckgo", "brave", "tavily", "searxng"] }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolSpec {
+            name: "sh_web_fetch".into(),
+            description: "Fetch a public URL with SSRF+DNS pinning, Readability HTML->Markdown conversion, 30-min cache, and optional heading-aware BM25 `focus` extraction. Safe in /plan mode.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Public http:// or https:// URL" },
+                    "focus": { "type": "string", "description": "Optional topic to extract matching sections from cached Markdown in <1ms" },
+                    "max_chars": { "type": "integer", "description": "Max returned chars (500-16000, default 8000)" }
+                },
+                "required": ["url"]
+            }),
+        },
     ]
 }
 
@@ -437,6 +464,41 @@ pub async fn execute_core_tool(
             match skills.read_body(sname) {
                 Some(body) => Ok(truncate_output(body, 16_000)),
                 None => bail!("Skill '{sname}' not found in registry."),
+            }
+        }
+        "sh_web_search" => {
+            let domains = args.get("domains").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            });
+            let req = crate::web::WebSearchRequest {
+                query: args["query"].as_str().unwrap_or("").to_string(),
+                max_results: args.get("max_results").and_then(Value::as_u64).map(|n| n as usize),
+                domains,
+                provider: args.get("provider").and_then(Value::as_str).map(ToString::to_string),
+                api_key: None,
+                searxng_url: None,
+            };
+            let resp = crate::web::web_search(&default_data_dir(), req).await;
+            if resp.ok {
+                Ok(resp.formatted)
+            } else {
+                bail!("{}", resp.error.unwrap_or_else(|| "Web search failed.".into()))
+            }
+        }
+        "sh_web_fetch" => {
+            let req = crate::web::WebFetchRequest {
+                url: args["url"].as_str().unwrap_or("").to_string(),
+                focus: args.get("focus").and_then(Value::as_str).map(ToString::to_string),
+                max_chars: args.get("max_chars").and_then(Value::as_u64).map(|n| n as usize),
+            };
+            let resp = crate::web::web_fetch(&default_data_dir(), req).await;
+            if resp.ok {
+                Ok(resp.content)
+            } else {
+                bail!("{}", resp.error.unwrap_or_else(|| "Web fetch failed.".into()))
             }
         }
         other => bail!("Unknown core tool '{other}'"),
