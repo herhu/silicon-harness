@@ -28,6 +28,8 @@ import {
 } from "./fallback";
 import {
   type HudMode,
+  type LiveSlotTelemetry,
+  computeEffectiveKvPct,
   formatBottomHudCard,
   getSessionStartMs,
   publishLiveHud,
@@ -206,11 +208,6 @@ function formatTok(n: number, exact: boolean): string {
   return `${exact ? "" : "~"}${n.toLocaleString()}`;
 }
 
-interface LiveSlotTelemetry {
-  kvKeepPct?: number;
-  tokPerSec?: number;
-}
-
 interface LmsRingStats {
   ringTokens: number;
   strippedThinkTokens: number;
@@ -330,6 +327,16 @@ function readLiveSlotTelemetry(startByteOffset = 0): LiveSlotTelemetry {
     if (keepMatches.length > 0) {
       const pct = Math.round(Number.parseFloat(keepMatches[keepMatches.length - 1][1]) * 100);
       if (Number.isFinite(pct) && pct >= 0 && pct <= 100) out.kvKeepPct = pct;
+    }
+    const evalMatches = [
+      ...tail.matchAll(/prompt eval time\s*=\s*([0-9.]+)\s*ms\s*\/\s*(\d+)\s*tokens/gi),
+    ];
+    if (evalMatches.length > 0) {
+      const last = evalMatches[evalMatches.length - 1];
+      const evalMs = Number.parseFloat(last[1]);
+      const evalTok = Number.parseInt(last[2], 10);
+      if (Number.isFinite(evalMs) && evalMs >= 0) out.promptEvalMs = evalMs;
+      if (Number.isFinite(evalTok) && evalTok > 0) out.promptEvalTokens = evalTok;
     }
     const speedMatches = [...tail.matchAll(/([0-9]+(?:\.[0-9]+)?)\s*tokens\/sec/gi)];
     if (speedMatches.length > 0) {
@@ -1911,7 +1918,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     const elapsedSec = (Date.now() - prefillStartMs) / 1000;
     const etaStr = p > 0.03 ? ` · ETA ~${formatEta((elapsedSec / p) * (1 - p))}` : "";
     const tel = readLiveSlotTelemetry(logStartOffset);
-    if (tel.kvKeepPct !== undefined) lastKvKeepPct = tel.kvKeepPct;
+    const effKv = computeEffectiveKvPct(sentTok, tel);
+    if (effKv !== undefined) lastKvKeepPct = effKv;
     const kvStr = lastKvKeepPct !== undefined ? ` · KV ~${lastKvKeepPct}%` : "";
     const speedStr = tel.tokPerSec !== undefined ? ` · ~${tel.tokPerSec} tok/s` : "";
     publishLiveHud({
@@ -1937,7 +1945,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     const effectiveTok = enginePromptTok ?? sentTok;
     const effectivePct = Math.round((effectiveTok / contextLength) * 100);
     const tel = readLiveSlotTelemetry(logStartOffset);
-    if (tel.kvKeepPct !== undefined) lastKvKeepPct = tel.kvKeepPct;
+    const effKv = computeEffectiveKvPct(effectiveTok, tel);
+    if (effKv !== undefined) lastKvKeepPct = effKv;
     const kvStr = lastKvKeepPct !== undefined ? ` · KV ~${lastKvKeepPct}%` : "";
     const ttftSec =
       verifiedStats?.timeToFirstTokenSec ?? Math.max(0.1, (Date.now() - prefillStartMs) / 1000);
@@ -2053,6 +2062,9 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     const enginePromptTok = verifiedStats?.promptTokensCount;
     const effectiveTok = enginePromptTok ?? sentTok;
     const effectivePct = Math.round((effectiveTok / contextLength) * 100);
+    const finalTel = readLiveSlotTelemetry(logStartOffset);
+    const finalKv = computeEffectiveKvPct(effectiveTok, finalTel);
+    if (finalKv !== undefined) lastKvKeepPct = finalKv;
     const ttftSec =
       verifiedStats?.timeToFirstTokenSec ?? Math.max(0.1, (Date.now() - prefillStartMs) / 1000);
     const tps = verifiedStats?.tokensPerSecond;

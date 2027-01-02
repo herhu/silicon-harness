@@ -7,7 +7,7 @@
 <p><strong>Fast, KV-cache-friendly agent harness for LM Studio Desktop &amp; LM Studio Bionic</strong> — powered by a persistent Pure Rust Tokio daemon and native macOS Dynamic Island HUD.</p>
 
 <p>
-  <a href="https://github.com/herhu/silicon-harness/releases/tag/v4.6.0"><img src="https://img.shields.io/badge/release-v4.6.0-2EE8B6?style=flat-square&amp;labelColor=0E1320" alt="Release v4.6.0" /></a>
+  <a href="https://github.com/herhu/silicon-harness/releases/tag/v4.6.1"><img src="https://img.shields.io/badge/release-v4.6.1-2EE8B6?style=flat-square&amp;labelColor=0E1320" alt="Release v4.6.1" /></a>
   <a href="https://lmstudio.ai/hernanhumana/silicon-harness"><img src="https://img.shields.io/badge/LM%20Studio-hernanhumana%2Fsilicon--harness-38BDF8?style=flat-square&amp;labelColor=0E1320" alt="LM Studio Hub" /></a>
   <a href="https://github.com/herhu/silicon-harness/tree/main/rust"><img src="https://img.shields.io/badge/engine-Rust%20Tokio%20daemon-A855F7?style=flat-square&amp;labelColor=0E1320" alt="Rust Engine" /></a>
   <img src="https://img.shields.io/badge/platform-macOS%2014%2B%20%C2%B7%20Linux%20%C2%B7%20Windows-94A3B8?style=flat-square&amp;labelColor=0E1320" alt="Platforms" />

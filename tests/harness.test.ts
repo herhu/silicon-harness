@@ -95,10 +95,13 @@ import {
   recordEpisode,
 } from "../src/sleep";
 import {
+  computeEffectiveKvPct,
   formatBottomHudCard,
   getLiveHudPath,
+  getSessionStartMs,
   publishLiveHud,
   resetHudThrottleForTest,
+  resetSessionStartsForTest,
 } from "../src/hud";
 import { matchSlashTypo, predictProactiveTip } from "../src/suggestions";
 
@@ -793,6 +796,38 @@ describe("Live HUD telemetry emitter & Option 1 bottom footer card", () => {
     assert.ok(!sparseCard.includes("TTFT"));
     assert.ok(!sparseCard.includes("tok/s"));
     assert.ok(sparseCard.includes("💤 SLEEP"));
+  });
+
+  it("persists sessionStartedAtMs across reloads and computes honest effective KV%", () => {
+    resetHudThrottleForTest();
+    resetSessionStartsForTest();
+    const t0 = Date.now() - 4 * 60 * 1000;
+    publishLiveHud(
+      {
+        state: "idle",
+        scopeId: "test-persist-scope",
+        workspaceName: "persist-ws",
+        contextTokens: 1200,
+        sessionStartedAtMs: t0,
+      },
+      true,
+    );
+    // Simulate plugin worker reload clearing in-memory map
+    resetSessionStartsForTest();
+    assert.equal(getSessionStartMs("test-persist-scope"), t0);
+
+    // Massive new prefill: f_keep=100%, but 7,839 of 14,200 tokens were freshly evaluated
+    assert.equal(
+      computeEffectiveKvPct(14_200, { kvKeepPct: 100, promptEvalTokens: 7_839 }),
+      45,
+    );
+    // Genuine warm cache hit
+    assert.equal(
+      computeEffectiveKvPct(10_000, { kvKeepPct: 100, promptEvalTokens: 120 }),
+      99,
+    );
+    // Mid-prefill before prompt eval time is logged -> fallback to f_keep
+    assert.equal(computeEffectiveKvPct(10_000, { kvKeepPct: 72 }), 72);
   });
 });
 

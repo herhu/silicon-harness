@@ -144,8 +144,15 @@ pub async fn exec_with_auto_background_async(
         bail!("Working directory does not exist: {}", cwd.display());
     }
 
-    let jdir = jobs_dir(data_dir);
-    let ldir = logs_dir(data_dir);
+    let abs_data_dir = if data_dir.is_absolute() {
+        data_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(data_dir)
+    };
+    let jdir = jobs_dir(&abs_data_dir);
+    let ldir = logs_dir(&abs_data_dir);
     fs::create_dir_all(&jdir)?;
     fs::create_dir_all(&ldir)?;
 
@@ -167,7 +174,7 @@ pub async fn exec_with_auto_background_async(
     let log_err = log_out.try_clone()?;
 
     let wrapped_cmd = format!(
-        "{{ {command} ; }}; __ec=$?; printf '%s\\n' \"$__ec\" > '{}'",
+        "{{ {command} ; }}; __ec=$?; printf '%s\\n' \"$__ec\" > '{}'; exit \"$__ec\"",
         exit_path.display().to_string().replace('\'', "'\\''")
     );
 
@@ -227,7 +234,7 @@ pub async fn exec_with_auto_background_async(
 
     let budget = Duration::from_millis(wait_ms.unwrap_or(DEFAULT_WAIT_MS).clamp(1_000, MAX_WAIT_MS));
     let finished_code: Option<i32> = match tokio::time::timeout(budget, child.wait()).await {
-        Ok(Ok(status)) => status.code().or_else(|| read_exit_code(&exit_path)).or(Some(0)),
+        Ok(Ok(status)) => read_exit_code(&exit_path).or_else(|| status.code()).or(Some(0)),
         Ok(Err(_)) => read_exit_code(&exit_path).or(Some(1)),
         Err(_) => None, // Timed out waiting inline -> stays alive in background PGID
     };
@@ -407,5 +414,42 @@ mod tests {
         let res = exec_with_auto_background(&tmp, "rm -rf /", &tmp, Some(1000), None);
         assert!(res.is_err());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn failing_command_reports_real_nonzero_exit_code() {
+        let tmp = std::env::temp_dir().join(format!("silicon-jobs-exit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let r_false = exec_with_auto_background(&tmp, "false", &tmp, Some(5000), None).unwrap();
+        assert_eq!(r_false.status, "completed");
+        assert_eq!(r_false.exit_code, Some(1));
+
+        let r_42 = exec_with_auto_background(&tmp, "exit 42", &tmp, Some(5000), None).unwrap();
+        assert_eq!(r_42.status, "completed");
+        assert_eq!(r_42.exit_code, Some(42));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cd_command_with_relative_data_dir_reports_zero_exit_code() {
+        let rel_name = format!("silicon-jobs-rel-{}", std::process::id());
+        let abs_dir = std::env::current_dir().unwrap().join(&rel_name);
+        let _ = fs::remove_dir_all(&abs_dir);
+        fs::create_dir_all(&abs_dir).unwrap();
+
+        let res = exec_with_auto_background(
+            Path::new(&rel_name),
+            "cd /tmp && echo cd_ok",
+            &abs_dir,
+            Some(5000),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.status, "completed");
+        assert_eq!(res.exit_code, Some(0));
+        assert!(res.output.contains("cd_ok"));
+        let _ = fs::remove_dir_all(&abs_dir);
     }
 }
