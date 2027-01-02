@@ -123,7 +123,24 @@ import {
 } from "./sleep";
 import { matchSlashTypo, predictProactiveTip } from "./suggestions";
 
-const HARNESS_VERSION = "4.5.0";
+function readHarnessVersion(): string {
+  for (const candidate of [
+    path.resolve(__dirname, "../package.json"),
+    path.resolve(__dirname, "package.json"),
+  ]) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(candidate, "utf8")) as { version?: unknown };
+      if (typeof parsed.version === "string" && parsed.version.trim()) {
+        return parsed.version.trim();
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return "4.6.1";
+}
+
+const HARNESS_VERSION = readHarnessVersion();
 
 /**
  * Compacts messages over the warm persistent Rust Tokio daemon (`op: "compact"`, ~0.15 ms),

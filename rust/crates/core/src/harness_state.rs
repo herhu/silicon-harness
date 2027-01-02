@@ -601,8 +601,10 @@ pub fn evaluate_plan_tool_call_guard_with_context(
                 };
             }
             let is_tool_results_read = matches!(tool_name, "sh_read" | "sh_grep")
-                && canonicalize_best_effort(&default_data_dir().join("tool-results"))
-                    .is_some_and(|tr| resolved.starts_with(&tr));
+                && (canonicalize_best_effort(&default_data_dir().join("tool-results"))
+                    .is_some_and(|tr| resolved.starts_with(&tr))
+                    || canonicalize_best_effort(&default_data_dir().join("logs"))
+                        .is_some_and(|lg| resolved.starts_with(&lg)));
             if let Some(ws) = &canon_ws
                 && !resolved.starts_with(ws)
                 && !is_tool_results_read

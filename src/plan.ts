@@ -5,7 +5,7 @@ import type { Tool } from "@lmstudio/sdk";
 import type { WireMessage } from "./fallback";
 import { writeFileAtomic } from "./rustBridge";
 import { getStateRoot, sanitizeScopeId } from "./scope";
-import { isPathInToolResults } from "./toolStorage";
+import { isPathInJobLogs, isPathInToolResults } from "./toolStorage";
 
 export type PlanStatus = "draft" | "approved";
 
@@ -183,7 +183,8 @@ export function evaluatePlanToolCallGuard(
         };
       }
       const allowToolResultsRead =
-        (toolName === "sh_read" || toolName === "sh_grep") && isPathInToolResults(realTarget);
+        (toolName === "sh_read" || toolName === "sh_grep") &&
+        (isPathInToolResults(realTarget) || isPathInJobLogs(realTarget));
       if (!allowToolResultsRead && realTarget !== realWs && !realTarget.startsWith(realWs + path.sep)) {
         return {
           allowed: false,

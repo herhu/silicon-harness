@@ -47,6 +47,8 @@ import {
   searchDeferredTools,
 } from "../src/toolGateway";
 import {
+  getJobLogsRoot,
+  isPathInJobLogs,
   isPathInToolResults,
   persistLargeToolOutput,
 } from "../src/toolStorage";
@@ -588,6 +590,55 @@ describe("Accuracy & KV protection: loop recovery alternation, inline 16KB tool 
     // sh_read opts out (never circularly persisted)
     assert.equal(persistLargeToolOutput("sh_read", bigDump, "kv-test").persisted, false);
 
+    // Outer <untrusted_tool_result> envelope is unwrapped before persisting to tool-results/
+    const wrappedDump = `<untrusted_tool_result tool="sh_exec">\n${bigDump}\n</untrusted_tool_result>`;
+    const unwrappedPersisted = persistLargeToolOutput("sh_exec", redactSecrets(wrappedDump).redactedText, "kv-test");
+    assert.equal(unwrappedPersisted.persisted, true);
+    const unwrappedOnDisk = fs.readFileSync(unwrappedPersisted.filePath!, "utf8");
+    assert.ok(!unwrappedOnDisk.startsWith("<untrusted_tool_result"), "outer envelope must be stripped");
+    assert.ok(!unwrappedOnDisk.endsWith("</untrusted_tool_result>"), "closing envelope must be stripped");
+    assert.ok(unwrappedOnDisk.startsWith("START\n"), "line 1 must match original payload");
+
+    // Existing lossless job log under <stateRoot>/logs/ is reused directly (zero duplicate truncation!)
+    const jobLogsDir = getJobLogsRoot();
+    fs.mkdirSync(jobLogsDir, { recursive: true });
+    const fakeJobLog = path.join(jobLogsDir, `job-test-${Date.now()}.log`);
+    const fullLogContent =
+      `START\nsecret=${fakeSecret}\n` +
+      Array.from({ length: 500 }, (_, i) => `LOG_LINE_${i + 1} payload_data`).join("\n") +
+      "\nEND_LOG";
+    fs.writeFileSync(fakeJobLog, fullLogContent, "utf8");
+    try {
+      const reused = persistLargeToolOutput(
+        "sh_exec",
+        redactSecrets(wrappedDump).redactedText,
+        "kv-test",
+        undefined,
+        fakeJobLog,
+      );
+      assert.equal(reused.persisted, true);
+      assert.equal(reused.filePath, fakeJobLog);
+      assert.equal(isPathInJobLogs(reused.filePath!), true);
+      assert.ok(!reused.text.includes(fakeSecret), "secret must be redacted from job log preview");
+      assert.ok(reused.text.includes(fakeJobLog), "preview must point directly to lossless job log");
+      assert.ok(reused.text.includes("END_LOG"));
+      // /plan allows sh_read on logs/ while blocking ../ traversal
+      assert.equal(
+        evaluatePlanToolCallGuard("sh_read", { path: fakeJobLog }, { workspaceRoot: TEST_WS }).allowed,
+        true,
+      );
+      assert.equal(
+        evaluatePlanToolCallGuard("sh_read", { path: path.join(jobLogsDir, "../../etc/passwd") }, { workspaceRoot: TEST_WS }).allowed,
+        false,
+      );
+    } finally {
+      try {
+        fs.unlinkSync(fakeJobLog);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+
     // /plan allows sh_read on tool-results/ while blocking ../ traversal
     assert.equal(
       evaluatePlanToolCallGuard("sh_read", { path: persisted.filePath }, { workspaceRoot: TEST_WS }).allowed,
@@ -596,6 +647,25 @@ describe("Accuracy & KV protection: loop recovery alternation, inline 16KB tool 
     assert.equal(
       evaluatePlanToolCallGuard("sh_read", { path: path.join(path.dirname(persisted.filePath!), "../../etc/passwd") }, { workspaceRoot: TEST_WS }).allowed,
       false,
+    );
+
+    // sh_tool_search outcome summary renders human-readable match count & tool names (no raw JSON wall)
+    const searchSummary = summarizeToolOutcome("sh_tool_search", {
+      ok: true,
+      total_deferred: 70,
+      matches: [
+        { name: "inspect_signature" },
+        { name: "inspect_macho" },
+        { name: "inspect_plist" },
+        { name: "list_symbols" },
+        { name: "read_bytes" },
+      ],
+    });
+    assert.equal(searchSummary.status, "ok");
+    assert.equal(searchSummary.badge, "5/70 matches");
+    assert.equal(
+      searchSummary.preview,
+      "inspect_signature, inspect_macho, inspect_plist, list_symbols, read_bytes",
     );
   });
 

@@ -495,6 +495,18 @@ export function summarizeToolOutcome(
         return { status: "ok", badge: `${lines} lines`, preview: firstMeaningfulLine(obj.content) };
       }
     }
+    if (toolName === "sh_tool_search" && Array.isArray(obj.matches)) {
+      const names = (obj.matches as Array<{ name?: unknown }>)
+        .map((m) => (typeof m?.name === "string" ? m.name : ""))
+        .filter(Boolean);
+      const total =
+        typeof obj.total_deferred === "number" ? obj.total_deferred : names.length;
+      return {
+        status: "ok",
+        badge: `${names.length}/${total} matches`,
+        preview: names.length > 0 ? names.slice(0, 5).join(", ") : "no matches",
+      };
+    }
   }
   const text = typeof rawValue === "string" ? rawValue : serializeResultText(rawValue);
   return { status: "ok", badge: "", preview: firstMeaningfulLine(text) };
@@ -735,7 +747,13 @@ function scrubToolReturnValue(
       if (repOut.count > 0) hooks.onSecretsRedacted?.(toolName, repOut.count, repOut.kinds);
       let nextOut = repOut.redactedText;
       if (allowPersist) {
-        const p = persistLargeToolOutput(toolName, nextOut, hooks.scopeId);
+        const existingLogPath =
+          typeof rec.logPath === "string"
+            ? rec.logPath
+            : typeof rec.log_path === "string"
+              ? rec.log_path
+              : undefined;
+        const p = persistLargeToolOutput(toolName, nextOut, hooks.scopeId, undefined, existingLogPath);
         if (p.persisted) nextOut = p.text;
       }
       if (nextOut.length > maxChars) {
