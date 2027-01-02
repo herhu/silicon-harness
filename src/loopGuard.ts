@@ -166,12 +166,277 @@ function serializeResultText(res: unknown): string {
   }
 }
 
+function stripUntrustedTags(text: string): string {
+  return text
+    .replace(/<\/?untrusted_tool_(?:output|result)[^>]*>/gi, "")
+    .trim();
+}
+
+function firstMeaningfulLine(text: string, maxChars = 72): string {
+  const cleaned = stripUntrustedTags(text);
+  for (const raw of cleaned.split(/\r?\n/)) {
+    const line = raw.replace(/\s+/g, " ").trim();
+    if (!line) continue;
+    if (/^[=\-_─━*]{3,}$/.test(line)) continue;
+    return line.length > maxChars ? `${line.slice(0, maxChars - 1)}…` : line;
+  }
+  return "";
+}
+
+function shorten(s: string, maxChars = 54): string {
+  const clean = s.replace(/\s+/g, " ").trim();
+  return clean.length > maxChars ? `${clean.slice(0, maxChars - 1)}…` : clean;
+}
+
+function baseNameOf(p: unknown): string {
+  if (typeof p !== "string" || !p.trim()) return "";
+  const trimmed = p.trim().replace(/[\\/]+$/, "");
+  const parts = trimmed.split(/[\\/]/);
+  return parts[parts.length - 1] || trimmed;
+}
+
+function parseMaybeJsonObject(raw: unknown): Record<string, unknown> | null {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!(trimmed.startsWith("{") || trimmed.startsWith("["))) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 1 &&
+      parsed[0] &&
+      typeof parsed[0] === "object" &&
+      parsed[0].type === "text" &&
+      typeof parsed[0].text === "string"
+    ) {
+      return parseMaybeJsonObject(parsed[0].text);
+    }
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Pure 0ms intent classifier turning opaque tool calls (especially long `sh_exec` pipelines)
+ * into scannable, human-readable action headlines.
+ */
+export function describeToolAction(
+  toolName: string,
+  params?: Record<string, unknown>,
+): string {
+  const p = params && typeof params === "object" ? params : {};
+
+  if (toolName === "sh_exec") {
+    let cmd = typeof p.command === "string" ? p.command : typeof p.cmd === "string" ? p.cmd : "";
+    cmd = cmd.replace(/\s+/g, " ").trim();
+    if (!cmd) return "💻 Run shell command";
+    // Strip boilerplate leading `cd <dir> &&` and simple env var assignments (`A=./adb;`)
+    let clean = cmd;
+    while (/^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/.test(clean)) {
+      clean = clean.replace(/^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/, "");
+    }
+    while (/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s*(?:;|&&)\s*/.test(clean)) {
+      clean = clean.replace(/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s*(?:;|&&)\s*/, "");
+    }
+    const isAdb = /\badb\b|\$A\s+(?:shell|logcat|install|push|pull|devices|forward|reverse)\b/i.test(cmd);
+    if (isAdb) {
+      const monkeyPkg = clean.match(/\bmonkey\s+-p\s+([A-Za-z0-9._]+)/i)?.[1];
+      if (monkeyPkg) return `📱 Launch ${monkeyPkg}`;
+      const amStart = clean.match(/\bam\s+start\b[^;|]*?(?:-n\s+([A-Za-z0-9._/$]+)|-p\s+([A-Za-z0-9._]+))/i);
+      if (amStart) return `📱 Launch ${amStart[1] || amStart[2]}`;
+      const runAsPkg = clean.match(/\brun-as\s+([A-Za-z0-9._]+)/i)?.[1];
+      if (runAsPkg && /shared_prefs|databases|files|cat\s/i.test(clean)) {
+        return `📱 Inspect app data (${runAsPkg})`;
+      }
+      const pidPkg = clean.match(/\bpidof\s+([A-Za-z0-9._]+)/i)?.[1];
+      if (pidPkg) return `📱 Check process (${pidPkg})`;
+      if (/\blogcat\b/i.test(clean)) return "📱 Android logcat";
+      const adbSub = clean.match(/(?:adb|\$A)\s+(install|push|pull|devices|forward|reverse)\b/i)?.[1];
+      if (adbSub) return `📱 ADB ${adbSub.toLowerCase()}`;
+      return `📱 ADB · ${shorten(clean, 44)}`;
+    }
+    if (/^\s*(?:curl|wget)\b/i.test(clean)) {
+      const url = clean.match(/https?:\/\/([^\s'"`]+)/i)?.[1];
+      return url ? `🌐 HTTP · ${shorten(url, 46)}` : `🌐 HTTP · ${shorten(clean, 46)}`;
+    }
+    if (/^\s*(?:grep|rg|ripgrep|find|fd)\b/i.test(clean)) {
+      return `🔍 Search · ${shorten(clean, 46)}`;
+    }
+    const gitSub = clean.match(/^\s*git\s+([a-z-]+)/i)?.[1];
+    if (gitSub) return `🌿 Git · ${gitSub}`;
+    if (/\b(?:npm\s+test|cargo\s+test|pytest|go\s+test|node\s+--test)\b/i.test(clean)) {
+      return `🧪 Test · ${shorten(clean, 44)}`;
+    }
+    if (/\b(?:cargo\s+build|npm\s+run\s+build|swiftc|tsc|xcodebuild)\b/i.test(clean)) {
+      return `🔨 Build · ${shorten(clean, 44)}`;
+    }
+    if (/^\s*python3?\b/i.test(clean)) return `🐍 Python · ${shorten(clean.replace(/^\s*python3?\s+/i, ""), 44)}`;
+    if (/^\s*node\b/i.test(clean)) return `⬢ Node · ${shorten(clean.replace(/^\s*node\s+/i, ""), 44)}`;
+    return `💻 ${shorten(clean, 54)}`;
+  }
+
+  if (toolName === "sh_job") {
+    const act = typeof p.action === "string" ? p.action : "status";
+    const id = typeof p.job_id === "string" ? p.job_id : "";
+    if (act === "kill") return id ? `🛑 Kill ${id}` : "🛑 Kill job";
+    if (act === "list") return "⏳ List background jobs";
+    return id ? `⏳ Job ${act} (${id})` : `⏳ Job ${act}`;
+  }
+
+  if (toolName === "sh_read") {
+    const bn = baseNameOf(p.path) || ".";
+    if (p.list_dir) return `📂 List ${bn}`;
+    const off = typeof p.offset === "number" ? p.offset : undefined;
+    const lim = typeof p.limit === "number" ? p.limit : undefined;
+    const range = off !== undefined ? `:${off}-${off + (lim ?? 200)}` : "";
+    return `📄 Read ${bn}${range}`;
+  }
+
+  if (toolName === "sh_grep") {
+    const pat = typeof p.pattern === "string" ? shorten(p.pattern, 32) : "";
+    const bn = baseNameOf(p.path);
+    return bn ? `🔍 Grep "${pat}" in ${bn}` : `🔍 Grep "${pat}"`;
+  }
+
+  if (toolName === "sh_edit") {
+    const bn = baseNameOf(p.path) || "file";
+    return typeof p.write_content === "string" ? `📝 Write ${bn}` : `✏️ Edit ${bn}`;
+  }
+
+  if (toolName === "sh_fs") {
+    const act = typeof p.action === "string" ? p.action : "fs";
+    const bn = baseNameOf(p.source) || "";
+    return bn ? `📁 ${act} ${bn}` : `📁 ${act}`;
+  }
+
+  const preview = summarizeToolArgs(toolName, p, 38);
+  return preview ? `🔧 ${toolName} · ${preview}` : `🔧 ${toolName}`;
+}
+
+export interface ToolOutcomeSummary {
+  status: "ok" | "running" | "error";
+  badge: string;
+  preview: string;
+}
+
+/**
+ * Extracts a clean 1-line outcome badge + preview from a tool return value
+ * (stripping `<untrusted_tool_output>` wrappers ONLY for UI display).
+ */
+export function summarizeToolOutcome(
+  toolName: string,
+  rawValue: unknown,
+): ToolOutcomeSummary {
+  const obj = parseMaybeJsonObject(rawValue);
+  if (obj) {
+    if (obj.ok === false || (typeof obj.error === "string" && obj.error.trim().length > 0 && obj.output === undefined)) {
+      return {
+        status: "error",
+        badge: "error",
+        preview: firstMeaningfulLine(String(obj.error ?? "failed")),
+      };
+    }
+    const statusStr = typeof obj.status === "string" ? obj.status : "";
+    const exitCode =
+      typeof obj.exitCode === "number"
+        ? obj.exitCode
+        : typeof obj.exit_code === "number"
+          ? obj.exit_code
+          : undefined;
+    const jobId =
+      typeof obj.jobId === "string"
+        ? obj.jobId
+        : typeof obj.job_id === "string"
+          ? obj.job_id
+          : "";
+    if (typeof obj.output === "string" || statusStr === "running" || exitCode !== undefined) {
+      const preview = firstMeaningfulLine(typeof obj.output === "string" ? obj.output : "");
+      if (statusStr === "running") {
+        return { status: "running", badge: jobId ? `bg · ${jobId}` : "bg", preview };
+      }
+      if (exitCode !== undefined && exitCode !== 0) {
+        return { status: "error", badge: `exit ${exitCode}`, preview };
+      }
+      if (exitCode === 0) {
+        return { status: "ok", badge: "exit 0", preview };
+      }
+      return { status: "ok", badge: statusStr || "", preview };
+    }
+    if (toolName === "sh_grep" && Array.isArray(obj.matches)) {
+      const n = obj.matches.length;
+      const first = n > 0 ? firstMeaningfulLine(typeof obj.matches[0] === "string" ? obj.matches[0] : JSON.stringify(obj.matches[0])) : "";
+      return { status: "ok", badge: `${n} match${n === 1 ? "" : "es"}`, preview: first };
+    }
+    if (toolName === "sh_read") {
+      if (Array.isArray(obj.entries)) {
+        const n = obj.entries.length;
+        return { status: "ok", badge: `${n} item${n === 1 ? "" : "s"}`, preview: obj.entries.slice(0, 4).join(", ") };
+      }
+      if (typeof obj.content === "string") {
+        const lines = obj.content.split(/\r?\n/).length;
+        return { status: "ok", badge: `${lines} lines`, preview: firstMeaningfulLine(obj.content) };
+      }
+    }
+  }
+  const text = typeof rawValue === "string" ? rawValue : serializeResultText(rawValue);
+  return { status: "ok", badge: "", preview: firstMeaningfulLine(text) };
+}
+
 /**
  * Formats tool results into clean, human-readable text/JSON for LM Studio's blue tool card,
- * unwrapping nested MCP `[{ type: "text", text: "{...}" }]` JSON strings so they aren't
- * buried under escaped quotes.
+ * unwrapping nested MCP `[{ type: "text", text: "{...}" }]` JSON strings and formatting
+ * `sh_exec`/`sh_job` outcomes like a real terminal transcript.
  */
-export function formatToolResultForUi(res: unknown): string {
+export function formatToolResultForUi(
+  res: unknown,
+  toolName?: string,
+  params?: Record<string, unknown>,
+): string {
+  if (toolName === "sh_exec" || toolName === "sh_job") {
+    const obj = parseMaybeJsonObject(res);
+    if (obj) {
+      const exitCode =
+        typeof obj.exitCode === "number"
+          ? obj.exitCode
+          : typeof obj.exit_code === "number"
+            ? obj.exit_code
+            : undefined;
+      const statusStr = typeof obj.status === "string" ? obj.status : "";
+      const jobId =
+        typeof obj.jobId === "string"
+          ? obj.jobId
+          : typeof obj.job_id === "string"
+            ? obj.job_id
+            : "";
+      if (typeof obj.output === "string" || exitCode !== undefined || statusStr === "running") {
+        const parts: string[] = [];
+        const cmd =
+          params && typeof params.command === "string"
+            ? params.command.trim()
+            : params && typeof params.cmd === "string"
+              ? params.cmd.trim()
+              : "";
+        if (cmd) parts.push(`$ ${cmd}`);
+        const meta: string[] = [];
+        if (exitCode !== undefined) meta.push(`exit ${exitCode}`);
+        if (statusStr) meta.push(statusStr);
+        if (jobId) meta.push(jobId);
+        if (meta.length) parts.push(`[${meta.join(" · ")}]`);
+        parts.push("────────────────────────────────────────");
+        const cleanOut = stripUntrustedTags(typeof obj.output === "string" ? obj.output : "");
+        parts.push(cleanOut || "(no output)");
+        return parts.join("\n");
+      }
+    }
+  }
+
   const tryPrettyJson = (raw: string): string | null => {
     const trimmed = raw.trim();
     if (!(trimmed.startsWith("{") || trimmed.startsWith("["))) return null;
@@ -219,10 +484,72 @@ export function formatToolResultForUi(res: unknown): string {
   }
 }
 
+export interface ToolStatusMeta {
+  callId?: number;
+  toolName: string;
+  phase: "running" | "done" | "error";
+  elapsedMs: number;
+  argPreview?: string;
+  actionTitle?: string;
+  outcomeBadge?: string;
+  outputPreview?: string;
+  uiOutput?: string;
+  softError?: boolean;
+  backgrounded?: boolean;
+  error?: string;
+}
+
+const TOOL_ARG_PRIORITY_KEYS = [
+  "command",
+  "cmd",
+  "path",
+  "file_path",
+  "filepath",
+  "file",
+  "pattern",
+  "query",
+  "url",
+  "target",
+  "address",
+  "symbol",
+  "name",
+];
+
+/**
+ * Extracts a concise single-line preview of what a tool call is operating on
+ * (e.g. shell command, file path, search query, or URL) for live UI status rows.
+ */
+export function summarizeToolArgs(
+  _toolName: string,
+  params?: Record<string, unknown>,
+  maxChars = 64,
+): string {
+  if (!params || typeof params !== "object") return "";
+  let raw = "";
+  for (const key of TOOL_ARG_PRIORITY_KEYS) {
+    const val = params[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      raw = val;
+      break;
+    }
+  }
+  if (!raw) {
+    for (const val of Object.values(params)) {
+      if (typeof val === "string" && val.trim().length > 0) {
+        raw = val;
+        break;
+      }
+    }
+  }
+  const clean = raw.replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  return clean.length > maxChars ? `${clean.slice(0, maxChars - 1)}…` : clean;
+}
+
 export interface ResilienceHooks {
   maxIdenticalCalls?: number;
   onToolResult?: (callId: number | undefined, formattedUiText: string) => void;
-  onToolStatus?: (text: string) => void;
+  onToolStatus?: (text: string, meta?: ToolStatusMeta) => void;
   onSecretsRedacted?: (toolName: string, count: number, kinds: string[]) => void;
   /** Captures compact tool outcome events for episodic memory consolidation (0 ms I/O). */
   onToolEvent?: (event: {
@@ -313,14 +640,14 @@ export function wrapToolsForResilience(
     const origImpl = anyTool.implementation.bind(t);
     const toolName = anyTool.name ?? "mcp_tool";
 
-    const emitUiResult = (ctx: unknown, value: unknown) => {
+    const emitUiResult = (ctx: unknown, value: unknown, callParams?: Record<string, unknown>) => {
       if (!hooks.onToolResult) return;
       const callId =
         ctx && typeof ctx === "object" && "callId" in ctx && typeof (ctx as { callId: unknown }).callId === "number"
           ? (ctx as { callId: number }).callId
           : undefined;
       try {
-        hooks.onToolResult(callId, formatToolResultForUi(value));
+        hooks.onToolResult(callId, formatToolResultForUi(value, toolName, callParams));
       } catch {
         // Ignore UI update errors
       }
@@ -358,40 +685,78 @@ export function wrapToolsForResilience(
         // Layer 2 & 3: Execute with live timer HUD + MCP timeout shield + interactive device-reconnect pause
         const isNativeTool = toolName.startsWith("sh_");
         const limitLabel = isNativeTool ? "auto-backgrounds at 20s" : "60s MCP limit";
+        const callId =
+          ctx && typeof ctx === "object" && "callId" in ctx && typeof (ctx as { callId: unknown }).callId === "number"
+            ? (ctx as { callId: number }).callId
+            : undefined;
         const runOnce = async (overrideParams: Record<string, unknown>) => {
           const toolStart = Date.now();
+          const argPreview = summarizeToolArgs(toolName, overrideParams);
+          const actionTitle = describeToolAction(toolName, overrideParams);
+          const label = argPreview ? `'${toolName}' (${argPreview})` : `'${toolName}'`;
           let timerHandle: ReturnType<typeof setInterval> | undefined;
           if (hooks.onToolStatus) {
-            hooks.onToolStatus(`⏳ Running '${toolName}' (0s · ${limitLabel})...`);
+            hooks.onToolStatus(`⏳ Running ${label} (0s · ${limitLabel})...`, {
+              callId,
+              toolName,
+              phase: "running",
+              elapsedMs: 0,
+              argPreview: argPreview || undefined,
+              actionTitle,
+            });
             timerHandle = setInterval(() => {
               if (ctl.abortSignal.aborted) return;
-              const sec = Math.round((Date.now() - toolStart) / 1000);
-              hooks.onToolStatus?.(`⏳ Running '${toolName}' (${sec}s · ${limitLabel})...`);
+              const elapsedMs = Date.now() - toolStart;
+              const sec = Math.round(elapsedMs / 1000);
+              hooks.onToolStatus?.(`⏳ Running ${label} (${sec}s · ${limitLabel})...`, {
+                callId,
+                toolName,
+                phase: "running",
+                elapsedMs,
+                argPreview: argPreview || undefined,
+                actionTitle,
+              });
             }, 3000);
           }
           try {
             const val = await origImpl(overrideParams, ctx);
-            if (hooks.onToolStatus) {
-              const sec = ((Date.now() - toolStart) / 1000).toFixed(1);
-              hooks.onToolStatus(`✓ '${toolName}' finished (${sec}s)`);
-            }
-            return { ok: true as const, value: val };
+            return {
+              ok: true as const,
+              value: val,
+              elapsedMs: Date.now() - toolStart,
+              actionTitle,
+              argPreview,
+            };
           } catch (err) {
             if (ctl.abortSignal.aborted) throw err;
+            const elapsedMs = Date.now() - toolStart;
             const rawMsg = err instanceof Error ? err.message : String(err);
+            const shortErr = rawMsg.split(/\r?\n/)[0].slice(0, 140);
             const isTimeout = /32001|timed?\s*out|ETIMEDOUT/i.test(rawMsg);
+            hooks.onToolStatus?.(`⚠️ ${label} failed`, {
+              callId,
+              toolName,
+              phase: "error",
+              elapsedMs,
+              argPreview: argPreview || undefined,
+              actionTitle,
+              outcomeBadge: isTimeout ? "timeout" : "error",
+              outputPreview: shortErr,
+              error: shortErr,
+            });
             try {
               ctl.createStatus({
                 status: "error",
                 text: isTimeout
                   ? `⏱️ Tool '${toolName}' hit MCP 60s timeout (-32001) — recovering cleanly`
-                  : `⚠️ Tool '${toolName}' error: ${rawMsg.split(/\r?\n/)[0].slice(0, 140)}`,
+                  : `⚠️ Tool '${toolName}' error: ${shortErr}`,
               });
             } catch {
               // Ignore
             }
             return {
               ok: false as const,
+              elapsedMs,
               json: JSON.stringify({
                 ok: false,
                 error: isTimeout
@@ -451,7 +816,29 @@ export function wrapToolsForResilience(
                 return retried.json;
               }
               const scrubbedRetry = scrubToolReturnValue(retried.value, toolName, hooks);
-              emitUiResult(ctx, scrubbedRetry);
+              const retryOutcome = summarizeToolOutcome(toolName, scrubbedRetry);
+              const retryUiOut = formatToolResultForUi(
+                scrubbedRetry,
+                toolName,
+                decision.toolArgsOverride ?? params,
+              ).slice(0, 2400);
+              hooks.onToolStatus?.(
+                `${retried.actionTitle} (${(retried.elapsedMs / 1000).toFixed(1)}s${retryOutcome.badge && retryOutcome.badge !== "exit 0" ? ` · ${retryOutcome.badge}` : ""})${retryOutcome.preview ? ` → ${retryOutcome.preview}` : ""}`,
+                {
+                  callId,
+                  toolName,
+                  phase: "done",
+                  elapsedMs: retried.elapsedMs,
+                  argPreview: retried.argPreview || undefined,
+                  actionTitle: retried.actionTitle,
+                  outcomeBadge: retryOutcome.badge || undefined,
+                  outputPreview: retryOutcome.preview || undefined,
+                  uiOutput: retryUiOut || undefined,
+                  softError: retryOutcome.status === "error",
+                  backgrounded: retryOutcome.status === "running",
+                },
+              );
+              emitUiResult(ctx, scrubbedRetry, decision.toolArgsOverride ?? params);
               return scrubbedRetry;
             }
             ctl.createStatus({
@@ -464,7 +851,7 @@ export function wrapToolsForResilience(
               detected: match[0],
               message: `Device was disconnected (${match[0]}) and the user chose not to reconnect it right now${decision.denyReason ? `: ${decision.denyReason}` : ""}. Continue with static/offline analysis instead.`,
             });
-            emitUiResult(ctx, skippedJson);
+            emitUiResult(ctx, skippedJson, params);
             return skippedJson;
           } catch {
             // Fall back to original output if modal is unavailable
@@ -473,15 +860,39 @@ export function wrapToolsForResilience(
 
         const scrubbedValue = scrubToolReturnValue(result.value, toolName, hooks);
         const outPreview = serializeResultText(scrubbedValue);
+        const outcome = summarizeToolOutcome(toolName, scrubbedValue);
+        const uiOut = formatToolResultForUi(scrubbedValue, toolName, params).slice(0, 2400);
         const isSoftErr =
+          outcome.status === "error" ||
           /"(?:ok|success)"\s*:\s*false\b|"exit_code"\s*:\s*[1-9]\d*\b/i.test(outPreview);
+        const secStr = (result.elapsedMs / 1000).toFixed(1);
+        const badgeSuffix =
+          outcome.badge && outcome.badge !== "exit 0" ? ` · ${outcome.badge}` : "";
+        hooks.onToolStatus?.(
+          `${result.actionTitle} (${secStr}s${badgeSuffix})${outcome.preview ? ` → ${outcome.preview}` : ""}`,
+          {
+            callId,
+            toolName,
+            // Only hard thrown exceptions / MCP timeouts use phase: "error" so normal
+            // shell non-zero exit codes (e.g. grep/pidof returning exit 1) stay clean.
+            phase: "done",
+            elapsedMs: result.elapsedMs,
+            argPreview: result.argPreview || undefined,
+            actionTitle: result.actionTitle,
+            outcomeBadge: outcome.badge || undefined,
+            outputPreview: outcome.preview || undefined,
+            uiOutput: uiOut || undefined,
+            softError: isSoftErr,
+            backgrounded: outcome.status === "running",
+          },
+        );
         hooks.onToolEvent?.({
           tool: toolName,
           status: isSoftErr ? "error" : "ok",
           filePath: paramPath,
           summary: outPreview.replace(/\s+/g, " ").trim().slice(0, 200),
         });
-        emitUiResult(ctx, scrubbedValue);
+        emitUiResult(ctx, scrubbedValue, params);
         return scrubbedValue;
       },
     } as Tool;

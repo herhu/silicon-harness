@@ -7,7 +7,7 @@ struct NotchIslandView: View {
 
     static let expandedWidth: CGFloat = 492
     static let panelWidth: CGFloat = 524
-    static let panelHeight: CGFloat = 312
+    static let panelHeight: CGFloat = 326
 
     private var collapsedWidth: CGFloat {
         model.hasHardwareNotch
@@ -120,6 +120,18 @@ struct NotchIslandView: View {
                     .frame(width: 24, height: 22)
                     .transition(.opacity)
                 }
+                if model.remote.isPaired {
+                    Image(systemName: "iphone.radiowaves.left.and.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Color(red: 0.18, green: 0.91, blue: 0.71))
+                        .shadow(
+                            color: Color(red: 0.18, green: 0.91, blue: 0.71).opacity(0.55),
+                            radius: 4,
+                            x: 0,
+                            y: 0
+                        )
+                        .fixedSize()
+                }
                 Text(model.wingReadoutText)
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundColor(
@@ -159,6 +171,8 @@ struct NotchIslandView: View {
                 plansTabBody
             case .project:
                 projectTabBody
+            case .remote:
+                RemoteTabView(remote: model.remote)
             }
         }
     }
@@ -168,6 +182,11 @@ struct NotchIslandView: View {
             tabPill(.hud, label: "HUD", icon: "gauge.medium")
             tabPill(.plans, label: "Plans (\(model.plans.count))", icon: "doc.text")
             tabPill(.project, label: "Project", icon: "folder")
+            tabPill(
+                .remote,
+                label: "Remote",
+                icon: model.remote.isPaired ? "iphone.radiowaves.left.and.right" : "iphone"
+            )
 
             Spacer(minLength: 8)
 

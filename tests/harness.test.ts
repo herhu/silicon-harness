@@ -28,11 +28,23 @@ import {
 } from "../src/learn";
 import {
   ThinkingLoopWatchdog,
+  type ToolStatusMeta,
   capToolOutputText,
+  describeToolAction,
   formatToolResultForUi,
+  summarizeToolArgs,
+  summarizeToolOutcome,
   wrapToolsForResilience,
 } from "../src/loopGuard";
 import { buildNativeWorkspaceTools } from "../src/nativeTools";
+import {
+  consumeRemoteCancel,
+  emitRemoteEvent,
+  getRemoteEventsPath,
+  isRemoteActive,
+  requestRemoteCancel,
+  resetRemoteCacheForTest,
+} from "../src/remoteStream";
 import { getManagedRustBinPath, resolveRustBinPath } from "../src/rustBridge";
 import { parseSha256Sums, resolveReleaseAssetName } from "../src/rustInstaller";
 import { findInstalledNotchApp } from "../src/notch";
@@ -334,6 +346,79 @@ describe("Accuracy & KV protection: loop recovery alternation, inline 16KB tool 
     await impl({ cmd: "ls" }, {});
     await impl({ cmd: "ls" }, {});
     assert.ok(JSON.parse(await impl({ cmd: "ls" }, {})).error.includes("Loop guard"));
+  });
+
+  it("summarizes tool args and emits structured running/done/error status metadata", async () => {
+    assert.equal(
+      summarizeToolArgs("sh_exec", { command: "curl -s https://example.com\n| head" }),
+      "curl -s https://example.com | head",
+    );
+    const events: ToolStatusMeta[] = [];
+    const fakeCtl = { abortSignal: { aborted: false }, createStatus: () => ({ setState: () => {} }) } as never;
+    const wrapped = wrapToolsForResilience(
+      [
+        {
+          name: "sh_exec",
+          description: "exec",
+          implementation: async (p: Record<string, unknown>) => {
+            if (p.boom) throw new Error("kaboom\nmore");
+            return "ok";
+          },
+        } as unknown as Tool,
+      ],
+      fakeCtl,
+      {
+        maxIdenticalCalls: 5,
+        onToolStatus: (_text, meta) => {
+          if (meta) events.push(meta);
+        },
+      },
+    );
+    const impl = (wrapped[0] as unknown as { implementation: (p: Record<string, unknown>, c: unknown) => Promise<string> }).implementation;
+    await impl({ command: "ls -la" }, { callId: 7 });
+    await impl({ boom: true, command: "bad-cmd" }, { callId: 8 });
+    assert.equal(events[0]?.phase, "running");
+    assert.equal(events[0]?.callId, 7);
+    assert.equal(events[0]?.argPreview, "ls -la");
+    assert.equal(events[1]?.phase, "done");
+    assert.equal(events[1]?.callId, 7);
+    assert.equal(events[2]?.phase, "running");
+    assert.equal(events[2]?.callId, 8);
+    assert.equal(events[3]?.phase, "error");
+    assert.equal(events[3]?.error, "kaboom");
+  });
+
+  it("classifies shell intent, strips untrusted tags in UI outcome, and formats terminal transcripts", () => {
+    const label = describeToolAction("sh_exec", {
+      command:
+        "cd /Users/hernan/Downloads/magisres/work && A=./emulator-legacy/sdk/platform-tools/adb; $A shell monkey -p com.msandroid.mobile -c android.intent.category.LAUNCHER 1",
+    });
+    assert.ok(label.startsWith("📱 Launch com.msandroid.mobile"), `got: ${label}`);
+
+    const outcome = summarizeToolOutcome("sh_exec", {
+      status: "completed",
+      jobId: "job_1",
+      exitCode: 0,
+      output: '<untrusted_tool_result tool="sh_exec">\n===\n14892\n</untrusted_tool_result>',
+    });
+    assert.equal(outcome.status, "ok");
+    assert.equal(outcome.badge, "exit 0");
+    assert.equal(outcome.preview, "14892");
+
+    const transcript = formatToolResultForUi(
+      {
+        status: "completed",
+        jobId: "job_1",
+        exitCode: 0,
+        output: '<untrusted_tool_result tool="sh_exec">14892</untrusted_tool_result>',
+      },
+      "sh_exec",
+      { command: "adb shell pidof com.msandroid.mobile" },
+    );
+    assert.ok(transcript.includes("$ adb shell pidof com.msandroid.mobile"));
+    assert.ok(transcript.includes("[exit 0 · completed · job_1]"));
+    assert.ok(transcript.includes("14892"));
+    assert.ok(!transcript.includes("untrusted_tool_result"));
   });
 
   it("compacts long tool histories preserving objective & recent tail without losing fidelity", () => {
@@ -951,5 +1036,31 @@ describe("/project sandboxed coding workspace, write confinement, project skills
       if (origEnv === undefined) delete process.env.SILICON_HARNESS_BIN;
       else process.env.SILICON_HARNESS_BIN = origEnv;
     }
+  });
+
+  it("no-ops remoteStream when inactive, emits JSONL events when active, and consumes cancel", () => {
+    const stateFile = path.join(TEST_HOME, "remote-state.json");
+    if (fs.existsSync(stateFile)) fs.unlinkSync(stateFile);
+    resetRemoteCacheForTest();
+    assert.equal(isRemoteActive(), false);
+    emitRemoteEvent({ type: "text_delta", delta: "ignored" });
+    assert.equal(fs.existsSync(getRemoteEventsPath()), false);
+
+    fs.writeFileSync(stateFile, JSON.stringify({ active: true }), "utf8");
+    resetRemoteCacheForTest();
+    assert.equal(isRemoteActive(), true);
+
+    const turnStart = Date.now();
+    emitRemoteEvent({ type: "turn_start", mode: "mirror", sessionId: "s1", ts: turnStart });
+    emitRemoteEvent({ type: "thinking_delta", delta: "reasoning..." });
+    emitRemoteEvent({ type: "text_delta", delta: "hello phone" });
+    const lines = fs.readFileSync(getRemoteEventsPath(), "utf8").trim().split("\n");
+    assert.equal(lines.length, 3);
+    assert.equal(JSON.parse(lines[2]).delta, "hello phone");
+
+    assert.equal(consumeRemoteCancel(turnStart), false);
+    requestRemoteCancel();
+    assert.equal(consumeRemoteCancel(turnStart - 10), true);
+    assert.equal(consumeRemoteCancel(turnStart - 10), false);
   });
 });

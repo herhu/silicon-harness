@@ -152,6 +152,7 @@ final class HudModel: ObservableObject {
         }
         return d.bool(forKey: "siliconNotch.autoSendEnabled")
     }()
+    let remote = RemoteController()
     @Published var hasAccessibilityPermission: Bool = AXIsProcessTrusted()
     private var promptedAccessibilityThisSession: Bool = false
     @Published var currentVerb: String = ""
@@ -251,6 +252,16 @@ final class HudModel: ObservableObject {
         startLmsConversationWatcher()
         startLmsInternalWatcher()
         startElapsedTimer()
+        remote.configure(
+            activeChatId: { [weak self] in
+                guard let self, !self.lastLmsFilePath.isEmpty else { return nil }
+                return URL(fileURLWithPath: self.lastLmsFilePath).lastPathComponent
+                    .replacingOccurrences(of: ".conversation.json", with: "")
+            },
+            toast: { [weak self] msg in
+                self?.showToast(msg)
+            }
+        )
     }
 
     deinit {
@@ -1412,6 +1423,7 @@ final class HudModel: ObservableObject {
         switch activeTab {
         case .hud: return snapshot.state == "needs_action" ? 266 : 226
         case .plans, .project: return 290
+        case .remote: return remote.isEnabled ? 302 : 230
         }
     }
 

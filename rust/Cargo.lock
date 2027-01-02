@@ -1774,7 +1774,7 @@ dependencies = [
 
 [[package]]
 name = "silicon-bench"
-version = "4.4.0"
+version = "4.5.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1790,7 +1790,7 @@ dependencies = [
 
 [[package]]
 name = "silicon-core"
-version = "4.4.0"
+version = "4.5.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1814,7 +1814,7 @@ dependencies = [
 
 [[package]]
 name = "silicon-mcp-gateway"
-version = "4.4.0"
+version = "4.5.0"
 dependencies = [
  "anyhow",
  "proptest",
@@ -1829,20 +1829,25 @@ dependencies = [
 
 [[package]]
 name = "silicon-tui"
-version = "4.4.0"
+version = "4.5.0"
 dependencies = [
  "anyhow",
  "axum",
  "chrono",
  "clap",
  "crossterm",
+ "futures-util",
+ "hex",
  "ratatui",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "silicon-core",
  "silicon-mcp-gateway",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

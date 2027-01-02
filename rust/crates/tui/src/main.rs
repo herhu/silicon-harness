@@ -2,6 +2,9 @@ mod acp;
 mod bionic_sync;
 mod bridge;
 mod mcp_server;
+mod remote;
+mod remote_auth;
+mod remote_ui;
 mod serve;
 
 use anyhow::{Context, Result};
@@ -99,6 +102,26 @@ struct Cli {
     /// Read-only ingest completed Bionic chat turns into shared SQLite episodic buffer and exit
     #[arg(long, default_value_t = false)]
     sync_bionic_sleep: bool,
+
+    /// Start strict 1:1 Remote Control server (LAN or Cloudflare Tunnel)
+    #[arg(long, default_value_t = false)]
+    remote: bool,
+
+    /// Remote transport: lan (Wi-Fi only) or cloudflare (ephemeral HTTPS tunnel)
+    #[arg(long, default_value = "lan")]
+    remote_transport: String,
+
+    /// Remote execution mode: hybrid (Live Mirror + Direct Rust fallback) or direct
+    #[arg(long, default_value = "hybrid")]
+    remote_mode: String,
+
+    /// Optional LM Studio session ID or path to pin for Remote Control
+    #[arg(long)]
+    remote_session: Option<String>,
+
+    /// Keep Mac awake (`caffeinate -di`) while Remote Control server is running
+    #[arg(long, default_value_t = false)]
+    keep_awake: bool,
 
     /// Compaction knob 1: auto-compact enabled
     #[arg(long, default_value_t = true)]
@@ -281,6 +304,17 @@ async fn main() -> Result<()> {
         let summary = bionic_sync::run_sync_bionic_sleep(&data_dir, None)?;
         println!("{}", serde_json::to_string(&summary)?);
         return Ok(());
+    }
+    if cli.remote {
+        return remote::run_remote_server(remote::RemoteServerOpts {
+            transport: remote::RemoteTransport::from_str_lossy(&cli.remote_transport),
+            mode: remote::RemoteMode::from_str_lossy(&cli.remote_mode),
+            session_id: cli.remote_session,
+            keep_awake: cli.keep_awake,
+            base_url: cli.base_url,
+            api_key: cli.api_key,
+        })
+        .await;
     }
 
     let cwd = std::env::current_dir()?;
