@@ -137,7 +137,7 @@ function readHarnessVersion(): string {
       // Try next candidate
     }
   }
-  return "4.6.1";
+  return "4.7.0";
 }
 
 const HARNESS_VERSION = readHarnessVersion();

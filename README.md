@@ -7,7 +7,7 @@
 <p><strong>Fast, KV-cache-friendly agent harness for LM Studio Desktop &amp; LM Studio Bionic</strong> — powered by a persistent Pure Rust Tokio daemon and native macOS Dynamic Island HUD.</p>
 
 <p>
-  <a href="https://github.com/herhu/silicon-harness/releases/tag/v4.6.1"><img src="https://img.shields.io/badge/release-v4.6.1-2EE8B6?style=flat-square&amp;labelColor=0E1320" alt="Release v4.6.1" /></a>
+  <a href="https://github.com/herhu/silicon-harness/releases/tag/v4.7.0"><img src="https://img.shields.io/badge/release-v4.7.0-2EE8B6?style=flat-square&amp;labelColor=0E1320" alt="Release v4.7.0" /></a>
   <a href="https://lmstudio.ai/hernanhumana/silicon-harness"><img src="https://img.shields.io/badge/LM%20Studio-hernanhumana%2Fsilicon--harness-38BDF8?style=flat-square&amp;labelColor=0E1320" alt="LM Studio Hub" /></a>
   <a href="https://github.com/herhu/silicon-harness/tree/main/rust"><img src="https://img.shields.io/badge/engine-Rust%20Tokio%20daemon-A855F7?style=flat-square&amp;labelColor=0E1320" alt="Rust Engine" /></a>
   <img src="https://img.shields.io/badge/platform-macOS%2014%2B%20%C2%B7%20Linux%20%C2%B7%20Windows-94A3B8?style=flat-square&amp;labelColor=0E1320" alt="Platforms" />
@@ -269,7 +269,12 @@ Bind a real project folder via **Colo → `Project` → `+ Add Project`** or `/p
    - Records compact episode deltas asynchronously after each turn into `~/.silicon-harness/memory.sqlite`.
    - Distills `[FACT]`, `[DECISION]`, and `[DEAD-END]` items during idle (`≥ 10 min`, instant cancel on new user message) or on `/sleep`, with live file-`mtime` auto-invalidation.
 4. **Honest `/status` Context Breakdown:**
-   - Reports exact message tokens (`msg tok`) + estimated active tool JSON-schema overhead, and shows LM Studio's saved UI ring `%` (including stripped `<think>` tokens) alongside when they differ by `>= 3%` — without overwriting `Colo`'s full-context gauge.
+   - Reports exact message tokens (`msg tok`) + estimated active tool JSON-schema overhead, lazy MCP gateway savings, last KV audit status, and shows LM Studio's saved UI ring `%` (including stripped `<think>` tokens) alongside when they differ by `>= 3%` — without overwriting `Colo`'s full-context gauge.
+5. **KV &amp; Tool Speed Engine (`v4.7.0`):**
+   - **Lazy MCP Tool Gateway (`>12` external MCP tools):** Defers large MCP schemas behind 2 static, KV-frozen proxy tools (`sh_tool_search` Okapi BM25 in `< 10 ms` + `sh_tool_call` with fail-closed `/plan` gating), saving ~8k–20k prompt tokens.
+   - **Deterministic Tool Ordering &amp; KV-Break Detector:** Sorts native and external tools alphabetically every turn, hashes the system prefix and per-tool canonical schemas (`~/.silicon-harness/kv-audit.json`), alerts on mid-session KV invalidation, and reports the audit status in `/status`.
+   - **Lossless Disk-Persisted Tool Outputs (`>4 KB`):** Spills large redacted outputs to `~/.silicon-harness/tool-results/<scopeId>/` (or reuses lossless `sh_exec` job logs in `~/.silicon-harness/logs/` directly with zero duplicate truncation), unwrapping outer `<untrusted_tool_result>` tags and returning a ~2 KB head+tail preview with exact `sh_read` / `sh_grep` paths.
+   - **Unix Command Exit-Code Semantics:** Recognizes expected `exit 1` from `grep`/`rg` (`no matches`), `diff`/`cmp` (`files differ`), `find` (`partial results`), `pidof`/`pgrep` (`not running`), and `test`/`[` (`condition false`) as non-errors instead of red failure alerts.
 
 ---
 
