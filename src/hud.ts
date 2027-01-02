@@ -107,14 +107,75 @@ function persistSessionSnapshot(state: LiveHudState): void {
   writeFileAtomic(sessionsPath, JSON.stringify(trimmed));
 }
 
+export interface LiveSlotTelemetry {
+  kvKeepPct?: number;
+  tokPerSec?: number;
+  promptEvalTokens?: number;
+  promptEvalMs?: number;
+}
+
+/**
+ * Computes the honest effective KV cache hit rate for the current prompt.
+ * Prefers `llama.cpp`'s actual `prompt eval time` token count (`1 - eval/prompt`)
+ * over `f_keep` (which only measures how much of the *previous* slot survived).
+ */
+export function computeEffectiveKvPct(
+  promptTokens: number | undefined,
+  tel: LiveSlotTelemetry,
+): number | undefined {
+  if (
+    promptTokens !== undefined &&
+    promptTokens > 0 &&
+    tel.promptEvalTokens !== undefined &&
+    tel.promptEvalTokens > 0
+  ) {
+    return Math.max(0, Math.min(100, Math.round((1 - tel.promptEvalTokens / promptTokens) * 100)));
+  }
+  return tel.kvKeepPct;
+}
+
+const SESSION_PERSIST_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
 export function getSessionStartMs(scopeId: string): number {
   const key = scopeId || "default";
   let started = sessionStartByScope.get(key);
   if (!started) {
-    started = Date.now();
+    try {
+      const sessionsPath = getHudSessionsPath();
+      if (fs.existsSync(sessionsPath)) {
+        const parsed = JSON.parse(fs.readFileSync(sessionsPath, "utf8")) as Record<
+          string,
+          Partial<LiveHudState>
+        >;
+        const existing = parsed?.[key];
+        const ageMs =
+          existing && typeof existing.updatedAtMs === "number"
+            ? Date.now() - existing.updatedAtMs
+            : Infinity;
+        if (
+          existing &&
+          typeof existing.sessionStartedAtMs === "number" &&
+          Number.isFinite(existing.sessionStartedAtMs) &&
+          existing.sessionStartedAtMs > 0 &&
+          ageMs >= 0 &&
+          ageMs <= SESSION_PERSIST_MAX_AGE_MS
+        ) {
+          started = existing.sessionStartedAtMs;
+        }
+      }
+    } catch {
+      // Ignore unreadable session snapshot
+    }
+    if (!started) {
+      started = Date.now();
+    }
     sessionStartByScope.set(key, started);
   }
   return started;
+}
+
+export function resetSessionStartsForTest(): void {
+  sessionStartByScope.clear();
 }
 
 export function resetHudThrottleForTest(): void {
