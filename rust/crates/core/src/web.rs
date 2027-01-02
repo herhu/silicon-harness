@@ -1730,8 +1730,14 @@ fn html_fragment_to_markdown(html: &str) -> String {
                         if !is_closing {
                             in_code_inline = true;
                             if in_cell {
+                                if !cell_buf.is_empty() && !cell_buf.ends_with([' ', '\n', '(', '[', '`']) {
+                                    cell_buf.push(' ');
+                                }
                                 cell_buf.push('`');
                             } else {
+                                if !out.is_empty() && !out.ends_with([' ', '\n', '(', '[', '`']) {
+                                    out.push(' ');
+                                }
                                 out.push('`');
                             }
                         } else if in_code_inline {
@@ -1905,8 +1911,13 @@ fn html_fragment_to_markdown(html: &str) -> String {
                 }
             };
             if !collapsed.is_empty() {
+                let ends_suppress = if in_code_inline {
+                    out.ends_with([' ', '\n', '`', '(', '['])
+                } else {
+                    out.ends_with([' ', '\n', '(', '['])
+                };
                 if !out.is_empty()
-                    && !out.ends_with([' ', '\n', '`', '(', '['])
+                    && !ends_suppress
                     && !collapsed.starts_with(['.', ',', ';', ':', '!', '?', ')', ']'])
                 {
                     out.push(' ');
@@ -2191,15 +2202,43 @@ pub fn extract_focused_markdown(
         })
         .collect();
 
+    let render_selected = |selected: &HashSet<usize>| -> String {
+        let mut sorted: Vec<usize> = selected.iter().copied().collect();
+        sorted.sort_unstable();
+        let mut chunks = Vec::new();
+        let mut prev_idx: Option<usize> = None;
+        for idx in sorted {
+            if let Some(p) = prev_idx
+                && idx > p + 1
+            {
+                let omitted = idx - p - 1;
+                chunks.push(format!(
+                    "... [omitted {omitted} section{}] ...",
+                    if omitted == 1 { "" } else { "s" }
+                ));
+            }
+            chunks.push(passages[idx].text.clone());
+            prev_idx = Some(idx);
+        }
+        if let Some(last) = prev_idx
+            && last + 1 < passages.len()
+        {
+            let omitted = passages.len() - last - 1;
+            chunks.push(format!(
+                "... [omitted {omitted} section{}] ...",
+                if omitted == 1 { "" } else { "s" }
+            ));
+        }
+        chunks.join("\n\n")
+    };
+
     let mut chosen: HashSet<usize> = HashSet::new();
-    let mut used = 0usize;
 
     // Reserve title/lead passage up to 400 chars
     if let Some(first) = passages.first() {
         let len = first.text.chars().count();
         if len <= 400 {
             chosen.insert(0);
-            used += len + 2;
         }
     }
 
@@ -2215,42 +2254,22 @@ pub fn extract_focused_markdown(
         if chosen.contains(&idx) {
             continue;
         }
-        let cost = passages[idx].text.chars().count() + 4;
-        if used + cost > cap {
-            continue;
-        }
+        let current_len = render_selected(&chosen).chars().count();
         // Only pull zero-score passages when we haven't filled at least a tiny result
-        if smoothed[idx] <= 0.0 && used > 400 {
+        if smoothed[idx] <= 0.0 && current_len > 400 {
             continue;
         }
         chosen.insert(idx);
-        used += cost;
-    }
-
-    // Restore original document order with gap markers
-    let mut sorted_indices: Vec<usize> = chosen.into_iter().collect();
-    sorted_indices.sort_unstable();
-
-    let mut chunks = Vec::new();
-    let mut prev_idx: Option<usize> = None;
-    for idx in sorted_indices {
-        if let Some(p) = prev_idx
-            && idx > p + 1
-        {
-            let omitted = idx - p - 1;
-            chunks.push(format!("... [omitted {omitted} section{}] ...", if omitted == 1 { "" } else { "s" }));
+        if render_selected(&chosen).chars().count() > cap {
+            chosen.remove(&idx);
         }
-        chunks.push(passages[idx].text.clone());
-        prev_idx = Some(idx);
-    }
-    if let Some(last) = prev_idx
-        && last + 1 < passages.len()
-    {
-        let omitted = passages.len() - last - 1;
-        chunks.push(format!("... [omitted {omitted} section{}] ...", if omitted == 1 { "" } else { "s" }));
     }
 
-    (chunks.join("\n\n"), true)
+    let mut rendered = render_selected(&chosen);
+    if rendered.chars().count() > cap {
+        rendered = rendered.chars().take(cap).collect();
+    }
+    (rendered, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -2662,7 +2681,7 @@ mod tests {
               <h2>History</h2>
               <p>{long_filler}</p>
               <h2>SSRF Pinning</h2>
-              <p>Use resolve_to_addrs to pin validated DNS results before TLS handshake.</p>
+              <p>Use<code>resolve_to_addrs</code>to pin validated DNS results before TLS handshake.</p>
               <pre><code>Client::builder().resolve_to_addrs(host, &amp;addrs).build()</code></pre>
               <h2>Appendix</h2>
               <p>{long_filler}</p>
@@ -2677,11 +2696,13 @@ mod tests {
         assert!(!md.contains("SECRET HIDDEN INJECTION"));
         assert!(!md.contains("Copyright 2027"));
         assert!(md.contains("```"));
+        assert!(md.contains("Use `resolve_to_addrs` to pin"));
         assert!(md.contains("resolve_to_addrs(host, &addrs)"));
 
         // Focus mode keeps prose + adjacent code block via neighbor smoothing
         let (focused, truncated) = extract_focused_markdown(&md, Some("SSRF pinning"), 900);
         assert!(truncated);
+        assert!(focused.chars().count() <= 900, "expected <= 900 chars, got {}", focused.chars().count());
         assert!(focused.contains("## SSRF Pinning"));
         assert!(focused.contains("resolve_to_addrs(host, &addrs)"));
         assert!(focused.contains("omitted"));
