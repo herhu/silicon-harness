@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const HARNESS_VERSION: &str = "4.6.1";
+pub const HARNESS_VERSION: &str = "4.7.0";
 pub const HARNESS_PROTOCOL_VERSION: u32 = 5;
 
 const PINNED_GLOBAL_RULES_HEADER: &str = "[LEARNED GLOBAL RULES — ALWAYS FOLLOW]";
@@ -38,6 +38,7 @@ const PLAN_NATIVE_ALLOWLIST: &[&str] = &[
     "sh_job",
     "sh_web_search",
     "sh_web_fetch",
+    "sh_tool_search",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -516,9 +517,10 @@ pub fn evaluate_plan_tool_call_guard_with_context(
         }
     }
 
-    // Fail closed when workspace_root is absent for ALL path/external tools (only sh_skill, sh_job & web tools exempt)
+    // Fail closed when workspace_root is absent for ALL path/external tools (only sh_skill, sh_job, sh_tool_search & web tools exempt)
     let is_web_tool = matches!(tool_name, "sh_web_search" | "sh_web_fetch");
-    let requires_workspace = !matches!(tool_name, "sh_skill" | "sh_job") && !is_web_tool;
+    let requires_workspace =
+        !matches!(tool_name, "sh_skill" | "sh_job" | "sh_tool_search") && !is_web_tool;
     if requires_workspace && workspace_root.is_none() {
         return PlanGuardVerdict {
             allowed: false,
@@ -598,8 +600,14 @@ pub fn evaluate_plan_tool_call_guard_with_context(
                     )),
                 };
             }
+            let is_tool_results_read = matches!(tool_name, "sh_read" | "sh_grep")
+                && (canonicalize_best_effort(&default_data_dir().join("tool-results"))
+                    .is_some_and(|tr| resolved.starts_with(&tr))
+                    || canonicalize_best_effort(&default_data_dir().join("logs"))
+                        .is_some_and(|lg| resolved.starts_with(&lg)));
             if let Some(ws) = &canon_ws
                 && !resolved.starts_with(ws)
+                && !is_tool_results_read
             {
                 return PlanGuardVerdict {
                     allowed: false,
@@ -1367,6 +1375,7 @@ mod tests {
         assert!(web_blocked.is_empty());
         assert!(evaluate_plan_tool_call_guard("sh_web_search", &json!({"query": "tokio docs"})).allowed);
         assert!(evaluate_plan_tool_call_guard("sh_web_fetch", &json!({"url": "https://docs.rs/tokio"})).allowed);
+        assert!(evaluate_plan_tool_call_guard("sh_tool_search", &json!({"query": "decompile"})).allowed);
 
         // Even if a user opts in an extra tool by name, acronym network bypasses are STILL rejected
         let extras = vec!["readFile".to_string(), "getHTTPData".to_string()];

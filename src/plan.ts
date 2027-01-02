@@ -5,6 +5,7 @@ import type { Tool } from "@lmstudio/sdk";
 import type { WireMessage } from "./fallback";
 import { writeFileAtomic } from "./rustBridge";
 import { getStateRoot, sanitizeScopeId } from "./scope";
+import { isPathInJobLogs, isPathInToolResults } from "./toolStorage";
 
 export type PlanStatus = "draft" | "approved";
 
@@ -40,6 +41,7 @@ export const PLAN_NATIVE_ALLOWLIST = new Set([
   "sh_job",
   "sh_web_search",
   "sh_web_fetch",
+  "sh_tool_search",
 ]);
 
 const MUTATING_TOOL_RE =
@@ -180,7 +182,10 @@ export function evaluatePlanToolCallGuard(
           reason: `PLAN MODE: path '${val}' resolves to sensitive file '${realTarget}'.`,
         };
       }
-      if (realTarget !== realWs && !realTarget.startsWith(realWs + path.sep)) {
+      const allowToolResultsRead =
+        (toolName === "sh_read" || toolName === "sh_grep") &&
+        (isPathInToolResults(realTarget) || isPathInJobLogs(realTarget));
+      if (!allowToolResultsRead && realTarget !== realWs && !realTarget.startsWith(realWs + path.sep)) {
         return {
           allowed: false,
           reason: `PLAN MODE: path '${val}' escapes workspace root (${realWs}).`,
