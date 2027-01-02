@@ -7,7 +7,7 @@
 <p><strong>Fast, KV-cache-friendly agent harness for LM Studio Desktop &amp; LM Studio Bionic</strong> — powered by a persistent Pure Rust Tokio daemon and native macOS Dynamic Island HUD.</p>
 
 <p>
-  <a href="https://github.com/herhu/silicon-harness/releases/tag/v4.4.0"><img src="https://img.shields.io/badge/release-v4.4.0-2EE8B6?style=flat-square&amp;labelColor=0E1320" alt="Release v4.4.0" /></a>
+  <a href="https://github.com/herhu/silicon-harness/releases/tag/v4.5.0"><img src="https://img.shields.io/badge/release-v4.5.0-2EE8B6?style=flat-square&amp;labelColor=0E1320" alt="Release v4.5.0" /></a>
   <a href="https://lmstudio.ai/hernanhumana/silicon-harness"><img src="https://img.shields.io/badge/LM%20Studio-hernanhumana%2Fsilicon--harness-38BDF8?style=flat-square&amp;labelColor=0E1320" alt="LM Studio Hub" /></a>
   <a href="https://github.com/herhu/silicon-harness/tree/main/rust"><img src="https://img.shields.io/badge/engine-Rust%20Tokio%20daemon-A855F7?style=flat-square&amp;labelColor=0E1320" alt="Rust Engine" /></a>
   <img src="https://img.shields.io/badge/platform-macOS%2014%2B%20%C2%B7%20Linux%20%C2%B7%20Windows-94A3B8?style=flat-square&amp;labelColor=0E1320" alt="Platforms" />
@@ -19,6 +19,7 @@
   <a href="#benchmarks">Benchmarks</a> &nbsp;&middot;&nbsp;
   <a href="#quick-start">Quick Start</a> &nbsp;&middot;&nbsp;
   <a href="#colo--macos-dynamic-island-hud--pet">Colo HUD</a> &nbsp;&middot;&nbsp;
+  <a href="#remote-control-11-phone-hud">Remote Control</a> &nbsp;&middot;&nbsp;
   <a href="#lm-studio-bionic-integration">Bionic Companion</a> &nbsp;&middot;&nbsp;
   <a href="#slash-commands">Commands</a>
 </p>
@@ -164,6 +165,23 @@ A lightweight native SwiftUI accessory app (`0` external dependencies) that live
   - **`HUD`:** Live metrics + host-adaptive quick actions — Desktop (`/sleep`, `/plan`, `/explore`, `/compact`, `/rescue`) or Bionic (`@sleep`, `@plan`, `@explore`, `@learn`, `Open ↗`) — with optional Accessibility **Auto-Send** (`⌘V` + `Return`).
   - **`Plans`:** Scrollable list of saved plans (Latest / All, newest/oldest sort) that open natively in your default Markdown app.
   - **`Project`:** `+ Add Project` folder picker with per-chat isolation, auto-sorted recent list, sandbox badge, `AGENTS.md` / skills indicator, 1-click **Unbind (`×`)**, and open in Finder/Terminal.
+- **Native Terminal UX (`v4.5.0`):**
+  - Renders LM Studio's native collapsible tool cards with clean `$ command` / `[exit N · job_id]` / stdout transcripts (using `roleOverride: "tool"` and UI-only `<untrusted_tool_result>` tag stripping) and 0ms smart intent headlines (`📱 Launch …`, `🌐 HTTP · …`, `🔍 Grep …`, `📄 Read …`) with zero duplicate status icons.
+
+---
+
+## Remote Control (1:1 Phone HUD)
+
+Drive your active LM Studio chat privately from your phone over Wi-Fi or cellular — powered by the same Rust `axum 0.8` server built into `silicon-harness --remote`:
+
+- **Strict 1:1 QR pairing:** 256-bit single-use token (120s TTL), `HttpOnly; SameSite=Strict` session cookie, and hard `403` rejection to any second device until you mint a **New QR** inside Colo.
+- **LAN + WAN with auto-fallback:** Use **Wi-Fi (LAN)** at home or **Anywhere (WAN)** via Cloudflare Quick Tunnel (DNS-verified before showing a QR) with **automatic `ngrok` fallback** if `trycloudflare.com` DNS fails, plus `caffeinate` keep-awake.
+- **Hybrid Mirror + Direct Rust:** Mirrors straight into LM Studio while your Mac is unlocked (auto-attaching `Colo.app` to live CLI sessions), and falls back to **Direct Rust** writing an atomic companion `(Remote)` conversation when locked.
+- **Mobile Dark-Obsidian PWA:**
+  - **Animated Colo Dynamic Island header:** 16×16 CRT Pet (scanning visor during prefill), 60fps battery-friendly magic particle stream, rotating Colo spinner verbs, and real live `%` / prefill progress bar.
+  - **Server-backed Queued Messages tray:** Sending while the model is prefilling/thinking/generating queues cleanly (`→` Send now, `✎` Edit, `✕` Remove) and auto-drains once idle — even if your phone sleeps.
+  - **Collapsible Terminal Activity cards:** Smart intent rows with duration/exit badges, 1-line previews, and tappable `$ cmd` + stdout drawers with **Copy**.
+  - **Full Markdown &amp; Mermaid:** GFM tables, blockquotes, task lists, safe links, code blocks with **Copy**, lazy-loaded dark-themed Mermaid v11 diagrams, `/` live slash-command menu, inline `■` Stop button, and a floating `↓` jump-to-bottom button.
 
 ---
 
@@ -267,6 +285,7 @@ Enabled by default (`Native Rust Workspace Tools = true`). Runs over one warm pe
 | `/plan show \| clear` | View or clear the current chat's plan. |
 | `/project [path \| new name \| init \| undo \| clear]` | Bind (per-chat), scaffold (`AGENTS.md`, `.silicon/`, `.git/`), undo, or clear a sandboxed coding project. |
 | `/colo [open \| install \| quit \| status]` | Open, compile &amp; install, stop, or inspect the macOS `Colo` Dynamic Island HUD (`/notch` alias). |
+| `/remote [status \| stop]` | Inspect or stop the active 1:1 Remote Control server (toggle &amp; QR inside Colo → `Remote`). |
 | `/explore <topic>` | Latent Synthesis: auto-applies `T=0.92 · Min-P 0.04 · XTC 0.35` (no preset switch). |
 | `/explore --deep <topic>` | 2-pass Diverge (`T=1.0 · XTC 0.50`) &rarr; Converge (`T=0.30 · XTC off`) on shared KV prefix. |
 | `/explore fuse 1+2` | Collide two prior winners into one concrete prototype spec ready for `/plan`. |
