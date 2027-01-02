@@ -102,6 +102,26 @@ export const configSchematics = createConfigSchematics()
     "",
   )
   .field(
+    "lazyMcpTools",
+    "boolean",
+    {
+      displayName: "Lazy MCP Tool Search (>12 tools)",
+      subtitle:
+        "Defers large MCP toolsets behind sh_tool_search + sh_tool_call (~350 tok vs ~15k tok) to keep Metal KV prefill fast.",
+    },
+    true,
+  )
+  .field(
+    "persistLargeToolOutputs",
+    "boolean",
+    {
+      displayName: "Lossless Disk-Persisted Tool Outputs (>4 KB)",
+      subtitle:
+        "Saves large tool outputs to ~/.silicon-harness/tool-results/ and returns a 2 KB preview + path instead of truncating.",
+    },
+    true,
+  )
+  .field(
     "planAllowedMcpTools",
     "string",
     {

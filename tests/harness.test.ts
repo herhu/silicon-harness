@@ -32,10 +32,24 @@ import {
   capToolOutputText,
   describeToolAction,
   formatToolResultForUi,
+  interpretCommandExit,
   summarizeToolArgs,
   summarizeToolOutcome,
   wrapToolsForResilience,
 } from "../src/loopGuard";
+import {
+  computeToolFingerprint,
+  diagnoseKvTransition,
+  sortToolsDeterministically,
+} from "../src/kvGuard";
+import {
+  applyLazyMcpGateway,
+  searchDeferredTools,
+} from "../src/toolGateway";
+import {
+  isPathInToolResults,
+  persistLargeToolOutput,
+} from "../src/toolStorage";
 import { buildNativeWorkspaceTools } from "../src/nativeTools";
 import {
   consumeRemoteCancel,
@@ -355,7 +369,7 @@ describe("Accuracy & KV protection: loop recovery alternation, inline 16KB tool 
         } as unknown as Tool,
       ],
       fakeCtl,
-      { maxIdenticalCalls: 3, maxToolOutputChars: 16_384 },
+      { maxIdenticalCalls: 3, maxToolOutputChars: 16_384, persistLargeOutputs: false },
     );
     const impl = (wrapped[0] as unknown as { implementation: (p: Record<string, unknown>, c: unknown) => Promise<string> }).implementation;
     assert.ok((await impl({ big: true }, {})).length <= 16_384);
@@ -448,6 +462,141 @@ describe("Accuracy & KV protection: loop recovery alternation, inline 16KB tool 
     );
     assert.equal(webUi, "# Tokio\nAsync runtime");
     assert.ok(!webUi.includes("untrusted_tool_result"));
+
+    // Unix command exit-code semantics: grep/rg/diff/pidof exit 1 != error
+    assert.deepEqual(interpretCommandExit("echo hi | grep NO_MATCH", 1), {
+      isError: false,
+      note: "no matches",
+    });
+    assert.equal(interpretCommandExit("grep foo bar", 2).isError, true);
+    assert.equal(interpretCommandExit("false", 1).isError, true);
+
+    const grepOutcome = summarizeToolOutcome(
+      "sh_exec",
+      { status: "completed", exitCode: 1, output: "" },
+      { command: "grep -rn NEEDLE src/" },
+    );
+    assert.equal(grepOutcome.status, "ok");
+    assert.equal(grepOutcome.badge, "no matches");
+
+    assert.equal(
+      describeToolAction("sh_tool_search", { query: "decompile android" }),
+      '🔎 Tool Search · "decompile android"',
+    );
+  });
+
+  it("defers >12 MCP tools behind Lazy Gateway, detects KV schema breaks, and persists >4KB outputs losslessly", async () => {
+    const makeMockMcp = (idx: number, name: string, desc: string): Tool =>
+      ({
+        name,
+        description: desc,
+        parametersJsonSchema: {
+          type: "object",
+          properties: { target: { type: "string", description: `arg ${idx}` } },
+        },
+        implementation: async (args: Record<string, unknown>) => ({
+          ok: true,
+          invoked: name,
+          args,
+        }),
+      }) as unknown as Tool;
+
+    const nativeMock = [makeMockMcp(0, "sh_read", "read local file")];
+    const smallMcp = Array.from({ length: 5 }, (_, i) => makeMockMcp(i, `mcp_small_${i}`, "helper"));
+    const smallGw = applyLazyMcpGateway(nativeMock, smallMcp, {
+      enabled: true,
+      isReadOnlyPlanMode: false,
+    });
+    assert.equal(smallGw.gatewayActive, false);
+    assert.equal(smallGw.activeTools.length, 6);
+
+    const largeMcp = Array.from({ length: 40 }, (_, i) =>
+      i === 27
+        ? makeMockMcp(i, "inspect_android_class", "Decompile Android DEX class and methods")
+        : makeMockMcp(i, `generic_tool_${i}`, `Routine utility operation number ${i}`),
+    );
+    const gw = applyLazyMcpGateway(nativeMock, largeMcp, {
+      enabled: true,
+      isReadOnlyPlanMode: false,
+    });
+    assert.equal(gw.gatewayActive, true);
+    assert.equal(gw.deferredCount, 40);
+    assert.equal(gw.activeTools.length, 3); // sh_read + sh_tool_search + sh_tool_call
+
+    const hits = searchDeferredTools(largeMcp, "decompile android class", 3);
+    assert.equal(hits.matches[0]?.name, "inspect_android_class");
+
+    const callTool = gw.activeTools.find((t) => t.name === "sh_tool_call") as unknown as {
+      implementation: (args: Record<string, unknown>, ctx: unknown) => Promise<Record<string, unknown>>;
+    };
+    const callRes = await callTool.implementation(
+      { tool_name: "inspect_android_class", arguments: { target: "MainActivity" } },
+      {},
+    );
+    assert.equal(callRes.invoked, "inspect_android_class");
+
+    // In /plan mode, sh_tool_call must block non-allowlisted tools fail-closed
+    const planGw = applyLazyMcpGateway(nativeMock, largeMcp, {
+      enabled: true,
+      isReadOnlyPlanMode: true,
+      planGuardOptions: { workspaceRoot: TEST_WS, allowedMcpTools: ["safe_tool"] },
+    });
+    const planCall = planGw.activeTools.find((t) => t.name === "sh_tool_call") as unknown as {
+      implementation: (args: Record<string, unknown>, ctx: unknown) => Promise<Record<string, unknown>>;
+    };
+    const blocked = await planCall.implementation(
+      { tool_name: "inspect_android_class", arguments: {} },
+      {},
+    );
+    assert.equal(blocked.ok, false);
+    assert.ok(String(blocked.error).includes("PLAN MODE"));
+
+    // Deterministic sorting + KV Break Detector
+    const shuffledA = sortToolsDeterministically([largeMcp[3], largeMcp[1], nativeMock[0], largeMcp[2]]);
+    const shuffledB = sortToolsDeterministically([largeMcp[2], nativeMock[0], largeMcp[3], largeMcp[1]]);
+    const fpA = computeToolFingerprint(shuffledA);
+    const fpB = computeToolFingerprint(shuffledB);
+    assert.equal(fpA.toolsOrderHash, fpB.toolsOrderHash);
+
+    const mutatedTool = makeMockMcp(1, largeMcp[1].name!, "CHANGED DESCRIPTION THAT BUSTS KV");
+    const fpMut = computeToolFingerprint(sortToolsDeterministically([largeMcp[3], mutatedTool, nativeMock[0], largeMcp[2]]));
+    const diagSame = diagnoseKvTransition(
+      { modelId: "m1", systemPrefixHash: "sys1", ...fpA, timestampMs: 1 },
+      { modelId: "m1", systemPrefixHash: "sys1", ...fpB },
+      { effectiveKvPct: 98, evalTokens: 120 },
+    );
+    assert.equal(diagSame.broke, false);
+    const diagMut = diagnoseKvTransition(
+      { modelId: "m1", systemPrefixHash: "sys1", ...fpA, timestampMs: 1 },
+      { modelId: "m1", systemPrefixHash: "sys1", ...fpMut },
+      { effectiveKvPct: 30, evalTokens: 5000 },
+    );
+    assert.equal(diagMut.broke, true);
+    assert.deepEqual(diagMut.mutatedTools, [largeMcp[1].name!]);
+
+    // Lossless disk-persisted tool output (with secret redaction BEFORE disk write!)
+    const fakeSecret = `ghp_${"1234567890abcdefghijklmnopqrstuvwx"}`;
+    const bigDump = `START\nsecret=${fakeSecret}\n` + "line_data_payload_12345\n".repeat(1_200) + "END_MARK";
+    const persisted = persistLargeToolOutput("sh_exec", redactSecrets(bigDump).redactedText, "kv-test");
+    assert.equal(persisted.persisted, true);
+    assert.ok(persisted.filePath && isPathInToolResults(persisted.filePath));
+    assert.ok(persisted.text.length < 2_600);
+    const onDisk = fs.readFileSync(persisted.filePath!, "utf8");
+    assert.ok(!onDisk.includes(fakeSecret), "secret must be redacted before persisting to disk");
+    assert.ok(onDisk.includes("END_MARK"));
+
+    // sh_read opts out (never circularly persisted)
+    assert.equal(persistLargeToolOutput("sh_read", bigDump, "kv-test").persisted, false);
+
+    // /plan allows sh_read on tool-results/ while blocking ../ traversal
+    assert.equal(
+      evaluatePlanToolCallGuard("sh_read", { path: persisted.filePath }, { workspaceRoot: TEST_WS }).allowed,
+      true,
+    );
+    assert.equal(
+      evaluatePlanToolCallGuard("sh_read", { path: path.join(path.dirname(persisted.filePath!), "../../etc/passwd") }, { workspaceRoot: TEST_WS }).allowed,
+      false,
+    );
   });
 
   it("compacts long tool histories preserving objective & recent tail without losing fidelity", () => {

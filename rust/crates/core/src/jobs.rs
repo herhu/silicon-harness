@@ -39,8 +39,82 @@ pub struct ExecOutcome {
     pub job_id: String,
     pub pid: u32,
     pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_note: Option<String>,
+    #[serde(default)]
+    pub is_semantic_error: bool,
     pub output: String,
     pub log_path: String,
+}
+
+/// Interprets Unix command exit codes semantically so expected `exit 1` results
+/// (`grep` no matches, `diff` files differ, `pidof` not running, `test` false)
+/// don't confuse local 35B models into false error-retry loops.
+pub fn interpret_command_exit(command: &str, exit_code: i32) -> (bool, Option<&'static str>) {
+    if exit_code == 0 {
+        return (false, None);
+    }
+    // Extract the final non-empty segment across ;, |, &&, || (quote-aware, left-to-right)
+    let mut seg = command.trim();
+    let bytes = seg.as_bytes();
+    let mut last_cut = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b';' if !in_single && !in_double => {
+                if !seg[i + 1..].trim().is_empty() {
+                    last_cut = i + 1;
+                }
+            }
+            b'|' if !in_single && !in_double => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                    if !seg[i + 2..].trim().is_empty() {
+                        last_cut = i + 2;
+                    }
+                    i += 1;
+                } else if !seg[i + 1..].trim().is_empty() {
+                    last_cut = i + 1;
+                }
+            }
+            b'&' if !in_single && !in_double && i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
+                if !seg[i + 2..].trim().is_empty() {
+                    last_cut = i + 2;
+                }
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    seg = seg[last_cut..].trim();
+
+    let mut base_cmd = "";
+    for tok in seg.split_whitespace() {
+        if tok.contains('=') && !tok.starts_with('=') && !tok.starts_with('-') && !tok.starts_with('[') {
+            continue;
+        }
+        if matches!(tok, "sudo" | "env" | "command" | "nice" | "nohup") {
+            continue;
+        }
+        base_cmd = tok.rsplit('/').next().unwrap_or(tok);
+        break;
+    }
+
+    if exit_code == 1 {
+        match base_cmd {
+            "grep" | "egrep" | "fgrep" | "rg" => return (false, Some("no matches")),
+            "diff" | "cmp" => return (false, Some("files differ")),
+            "find" => return (false, Some("partial results (some dirs unreadable)")),
+            "pidof" | "pgrep" => return (false, Some("process not running")),
+            "test" | "[" | "[[" => return (false, Some("condition false")),
+            _ => {}
+        }
+    }
+    (true, None)
 }
 
 fn jobs_dir(data_dir: &Path) -> PathBuf {
@@ -246,11 +320,14 @@ pub async fn exec_with_auto_background_async(
     let safe_tail = wrap_untrusted_tool_result("sh_exec", &scrubbed);
 
     if let Some(code) = finished_code {
+        let (is_semantic_error, exit_note) = interpret_command_exit(command, code);
         Ok(ExecOutcome {
             status: "completed".to_string(),
             job_id,
             pid,
             exit_code: Some(code),
+            exit_note: exit_note.map(ToString::to_string),
+            is_semantic_error,
             output: safe_tail,
             log_path: log_path.display().to_string(),
         })
@@ -260,6 +337,8 @@ pub async fn exec_with_auto_background_async(
             job_id,
             pid,
             exit_code: None,
+            exit_note: None,
+            is_semantic_error: false,
             output: safe_tail,
             log_path: log_path.display().to_string(),
         })
@@ -273,6 +352,10 @@ pub fn job_status(data_dir: &Path, job_id: &str, tail_chars: usize) -> Result<Ex
     let rec: JobRecord = serde_json::from_str(&raw)?;
     let exit_code = read_exit_code(Path::new(&rec.exit_path));
     let alive = exit_code.is_none() && is_pid_alive(rec.pid);
+    let (is_semantic_error, exit_note) = match exit_code {
+        Some(code) => interpret_command_exit(&rec.command, code),
+        None => (false, None),
+    };
     let output = wrap_untrusted_tool_result(
         "sh_job",
         &read_log_tail(Path::new(&rec.log_path), tail_chars.clamp(500, 16_000)),
@@ -283,6 +366,8 @@ pub fn job_status(data_dir: &Path, job_id: &str, tail_chars: usize) -> Result<Ex
         job_id: rec.job_id,
         pid: rec.pid,
         exit_code,
+        exit_note: exit_note.map(ToString::to_string),
+        is_semantic_error,
         output,
         log_path: rec.log_path,
     })
@@ -451,5 +536,26 @@ mod tests {
         assert_eq!(res.exit_code, Some(0));
         assert!(res.output.contains("cd_ok"));
         let _ = fs::remove_dir_all(&abs_dir);
+    }
+
+    #[test]
+    fn command_exit_semantics_treats_grep_diff_pidof_exit1_as_non_error() {
+        assert_eq!(interpret_command_exit("echo hi | grep NO_MATCH", 1), (false, Some("no matches")));
+        assert_eq!(interpret_command_exit("rg foo src/", 1), (false, Some("no matches")));
+        assert_eq!(interpret_command_exit("grep foo bar", 2), (true, None));
+        assert_eq!(interpret_command_exit("diff a.txt b.txt", 1), (false, Some("files differ")));
+        assert_eq!(interpret_command_exit("pidof nonexistent_proc", 1), (false, Some("process not running")));
+        assert_eq!(interpret_command_exit("test -f missing.txt", 1), (false, Some("condition false")));
+        assert_eq!(interpret_command_exit("false", 1), (true, None));
+        assert_eq!(interpret_command_exit("echo ok && grep foo bar", 0), (false, None));
+
+        let tmp = std::env::temp_dir().join(format!("silicon-jobs-sem-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let res = exec_with_auto_background(&tmp, "echo hi | grep NO_MATCH_XYZ", &tmp, Some(5000), None).unwrap();
+        assert_eq!(res.exit_code, Some(1));
+        assert_eq!(res.is_semantic_error, false);
+        assert_eq!(res.exit_note.as_deref(), Some("no matches"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

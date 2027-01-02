@@ -1,6 +1,7 @@
 import * as crypto from "node:crypto";
 import type { PredictionLoopHandlerController, Tool } from "@lmstudio/sdk";
 import { redactSecrets } from "./redact";
+import { PERSIST_OPT_OUT_TOOLS, persistLargeToolOutput } from "./toolStorage";
 
 export interface LoopTripResult {
   tripped: boolean;
@@ -333,6 +334,21 @@ export function describeToolAction(
     return host ? `🌐 Read · ${host}${focus}` : "🌐 Read";
   }
 
+  if (toolName === "sh_tool_search") {
+    const q = typeof p.query === "string" ? shorten(p.query, 40) : "";
+    return q ? `🔎 Tool Search · "${q}"` : "🔎 Tool Search";
+  }
+
+  if (toolName === "sh_tool_call") {
+    const target = typeof p.tool_name === "string" ? p.tool_name : "tool";
+    const subArgs =
+      p.arguments && typeof p.arguments === "object" && !Array.isArray(p.arguments)
+        ? (p.arguments as Record<string, unknown>)
+        : undefined;
+    const subPreview = summarizeToolArgs(target, subArgs, 32);
+    return subPreview ? `🔧 ${target} · ${subPreview}` : `🔧 ${target}`;
+  }
+
   const preview = summarizeToolArgs(toolName, p, 38);
   return preview ? `🔧 ${toolName} · ${preview}` : `🔧 ${toolName}`;
 }
@@ -343,6 +359,63 @@ export interface ToolOutcomeSummary {
   preview: string;
 }
 
+export function interpretCommandExit(
+  command: string,
+  exitCode: number,
+): { isError: boolean; note?: string } {
+  if (exitCode === 0) return { isError: false };
+  const seg = command.trim();
+  let lastCut = 0;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < seg.length; i++) {
+    const ch = seg[i];
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle) inDouble = !inDouble;
+    else if (ch === ";" && !inSingle && !inDouble && seg.slice(i + 1).trim()) {
+      lastCut = i + 1;
+    } else if (ch === "|" && !inSingle && !inDouble) {
+      if (seg[i + 1] === "|") {
+        if (seg.slice(i + 2).trim()) lastCut = i + 2;
+        i++;
+      } else if (seg.slice(i + 1).trim()) {
+        lastCut = i + 1;
+      }
+    } else if (ch === "&" && !inSingle && !inDouble && seg[i + 1] === "&") {
+      if (seg.slice(i + 2).trim()) lastCut = i + 2;
+      i++;
+    }
+  }
+  const finalSeg = seg.slice(lastCut).trim();
+  let baseCmd = "";
+  for (const tok of finalSeg.split(/\s+/)) {
+    if (tok.includes("=") && !tok.startsWith("=") && !tok.startsWith("-") && !tok.startsWith("[")) {
+      continue;
+    }
+    if (["sudo", "env", "command", "nice", "nohup"].includes(tok)) continue;
+    baseCmd = tok.split("/").pop() ?? tok;
+    break;
+  }
+  if (exitCode === 1) {
+    if (["grep", "egrep", "fgrep", "rg"].includes(baseCmd)) {
+      return { isError: false, note: "no matches" };
+    }
+    if (["diff", "cmp"].includes(baseCmd)) {
+      return { isError: false, note: "files differ" };
+    }
+    if (baseCmd === "find") {
+      return { isError: false, note: "partial results" };
+    }
+    if (["pidof", "pgrep"].includes(baseCmd)) {
+      return { isError: false, note: "not running" };
+    }
+    if (["test", "[", "[["].includes(baseCmd)) {
+      return { isError: false, note: "condition false" };
+    }
+  }
+  return { isError: true };
+}
+
 /**
  * Extracts a clean 1-line outcome badge + preview from a tool return value
  * (stripping `<untrusted_tool_output>` wrappers ONLY for UI display).
@@ -350,6 +423,7 @@ export interface ToolOutcomeSummary {
 export function summarizeToolOutcome(
   toolName: string,
   rawValue: unknown,
+  params?: Record<string, unknown>,
 ): ToolOutcomeSummary {
   const obj = parseMaybeJsonObject(rawValue);
   if (obj) {
@@ -379,6 +453,26 @@ export function summarizeToolOutcome(
         return { status: "running", badge: jobId ? `bg · ${jobId}` : "bg", preview };
       }
       if (exitCode !== undefined && exitCode !== 0) {
+        const rustNote = typeof obj.exitNote === "string" && obj.exitNote.trim() ? obj.exitNote.trim() : undefined;
+        const rustSemanticErr =
+          typeof obj.isSemanticError === "boolean" ? obj.isSemanticError : undefined;
+        const cmdStr =
+          params && typeof params.command === "string"
+            ? params.command
+            : params && typeof params.cmd === "string"
+              ? params.cmd
+              : "";
+        const sem =
+          rustSemanticErr !== undefined
+            ? { isError: rustSemanticErr, note: rustNote }
+            : interpretCommandExit(cmdStr, exitCode);
+        if (!sem.isError) {
+          return {
+            status: "ok",
+            badge: sem.note ?? `exit ${exitCode}`,
+            preview,
+          };
+        }
         return { status: "error", badge: `exit ${exitCode}`, preview };
       }
       if (exitCode === 0) {
@@ -585,6 +679,10 @@ export interface ResilienceHooks {
   }) => void;
   /** Max characters allowed per single tool return before head+tail KV-safe capping (default 16,384). */
   maxToolOutputChars?: number;
+  /** Scope ID for disk-persisted tool outputs under `~/.silicon-harness/tool-results/<scopeId>/`. */
+  scopeId?: string;
+  /** When true (default), persists outputs >4 KB losslessly to disk with a 2 KB preview + path. */
+  persistLargeOutputs?: boolean;
 }
 
 export const DEFAULT_MAX_TOOL_OUTPUT_CHARS = 16_384;
@@ -611,16 +709,49 @@ function scrubToolReturnValue(
   hooks: ResilienceHooks,
 ): unknown {
   const maxChars = hooks.maxToolOutputChars ?? DEFAULT_MAX_TOOL_OUTPUT_CHARS;
+  const allowPersist =
+    hooks.persistLargeOutputs !== false && !PERSIST_OPT_OUT_TOOLS.has(toolName);
+
   if (typeof value === "string") {
     const rep = redactSecrets(value);
     if (rep.count > 0) hooks.onSecretsRedacted?.(toolName, rep.count, rep.kinds);
+    if (allowPersist) {
+      const p = persistLargeToolOutput(toolName, rep.redactedText, hooks.scopeId);
+      if (p.persisted) return p.text;
+    }
     return capToolOutputText(rep.redactedText, maxChars);
   }
   try {
+    // Preserve structured ExecOutcome fields when only `output` is huge
+    if (
+      value &&
+      typeof value === "object" &&
+      !Array.isArray(value) &&
+      typeof (value as Record<string, unknown>).output === "string"
+    ) {
+      const rec = value as Record<string, unknown>;
+      const rawOut = rec.output as string;
+      const repOut = redactSecrets(rawOut);
+      if (repOut.count > 0) hooks.onSecretsRedacted?.(toolName, repOut.count, repOut.kinds);
+      let nextOut = repOut.redactedText;
+      if (allowPersist) {
+        const p = persistLargeToolOutput(toolName, nextOut, hooks.scopeId);
+        if (p.persisted) nextOut = p.text;
+      }
+      if (nextOut.length > maxChars) {
+        nextOut = capToolOutputText(nextOut, maxChars);
+      }
+      return repOut.count > 0 || nextOut !== rawOut ? { ...rec, output: nextOut } : value;
+    }
+
     const serialized = JSON.stringify(value);
     const rep = redactSecrets(serialized);
     if (rep.count > 0) {
       hooks.onSecretsRedacted?.(toolName, rep.count, rep.kinds);
+    }
+    if (allowPersist) {
+      const p = persistLargeToolOutput(toolName, rep.redactedText, hooks.scopeId);
+      if (p.persisted) return p.text;
     }
     if (rep.redactedText.length > maxChars) {
       return capToolOutputText(rep.redactedText, maxChars);
@@ -841,7 +972,11 @@ export function wrapToolsForResilience(
                 return retried.json;
               }
               const scrubbedRetry = scrubToolReturnValue(retried.value, toolName, hooks);
-              const retryOutcome = summarizeToolOutcome(toolName, scrubbedRetry);
+              const retryOutcome = summarizeToolOutcome(
+                toolName,
+                scrubbedRetry,
+                decision.toolArgsOverride ?? params,
+              );
               const retryUiOut = formatToolResultForUi(
                 scrubbedRetry,
                 toolName,
@@ -885,11 +1020,11 @@ export function wrapToolsForResilience(
 
         const scrubbedValue = scrubToolReturnValue(result.value, toolName, hooks);
         const outPreview = serializeResultText(scrubbedValue);
-        const outcome = summarizeToolOutcome(toolName, scrubbedValue);
+        const outcome = summarizeToolOutcome(toolName, scrubbedValue, params);
         const uiOut = formatToolResultForUi(scrubbedValue, toolName, params).slice(0, 2400);
         const isSoftErr =
           outcome.status === "error" ||
-          /"(?:ok|success)"\s*:\s*false\b|"exit_code"\s*:\s*[1-9]\d*\b/i.test(outPreview);
+          /"(?:ok|success)"\s*:\s*false\b/i.test(outPreview);
         const secStr = (result.elapsedMs / 1000).toFixed(1);
         const badgeSuffix =
           outcome.badge && outcome.badge !== "exit 0" ? ` · ${outcome.badge}` : "";

@@ -35,6 +35,14 @@ import {
   publishLiveHud,
 } from "./hud";
 import {
+  computeSystemPrefixHash,
+  computeToolFingerprint,
+  getLastKvDiagnosis,
+  recordAndDiagnoseKvTurn,
+  sortToolsDeterministically,
+} from "./kvGuard";
+import { applyLazyMcpGateway } from "./toolGateway";
+import {
   addRule,
   buildLearnExtractionPrompt,
   clearAllRules,
@@ -1225,9 +1233,11 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
         listMemories(scopeId, workspaceRoot, 5),
       ]);
 
-      // Estimate active tool JSON-schema overhead (MCP + native workspace tools)
+      // Estimate active tool JSON-schema overhead (respecting Lazy MCP Gateway)
       let toolSchemaTok = 0;
       let statusToolCount = 0;
+      let statusDeferredCount = 0;
+      let statusSavedSchemaTok = 0;
       if (isRealModel(source)) {
         let s: { tools: Tool[]; [Symbol.dispose](): void } | undefined;
         try {
@@ -1248,57 +1258,21 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
               })
             : [];
           const seenNames = new Set(nativeTools.map((t) => t.name).filter(Boolean));
-          const allTools = [
-            ...nativeTools,
-            ...(s?.tools ?? []).filter((t) => !t.name || !seenNames.has(t.name)),
-          ];
-          statusToolCount = allTools.length;
-          const summarizeZod = (schema: unknown): unknown => {
-            if (!schema || typeof schema !== "object") return undefined;
-            const def = (schema as { _def?: Record<string, unknown> })._def;
-            if (!def) return undefined;
-            const typeName = typeof def.typeName === "string" ? def.typeName : undefined;
-            const desc = typeof def.description === "string" ? def.description : undefined;
-            if (typeof def.shape === "function") {
-              const shape = def.shape() as Record<string, unknown>;
-              const props: Record<string, unknown> = {};
-              for (const [k, v] of Object.entries(shape)) props[k] = summarizeZod(v);
-              return { type: "object", description: desc, properties: props };
-            }
-            if (def.innerType) {
-              const inner = summarizeZod(def.innerType);
-              return desc && inner && typeof inner === "object"
-                ? { ...(inner as Record<string, unknown>), description: desc }
-                : inner;
-            }
-            if (def.schema) return summarizeZod(def.schema);
-            if (Array.isArray(def.values)) return { type: "enum", enum: def.values, description: desc };
-            if (def.type) return { type: "array", items: summarizeZod(def.type), description: desc };
-            return { type: typeName?.replace(/^Zod/, "").toLowerCase() ?? "any", description: desc };
-          };
-          const schemas = allTools.map((t) => {
-            const raw = t as unknown as {
-              type?: string;
-              name?: string;
-              description?: string;
-              parametersJsonSchema?: unknown;
-              parametersSchema?: unknown;
-            };
-            return {
-              type: "function",
-              function: {
-                name: raw.name ?? "",
-                description: raw.description ?? "",
-                parameters:
-                  raw.parametersJsonSchema !== undefined
-                    ? raw.parametersJsonSchema
-                    : summarizeZod(raw.parametersSchema) ?? {},
-              },
-            };
+          const dedupedMcp = sortToolsDeterministically(
+            (s?.tools ?? []).filter((t) => !t.name || !seenNames.has(t.name)),
+          );
+          const sortedNative = sortToolsDeterministically(nativeTools);
+          const gw = applyLazyMcpGateway(sortedNative, dedupedMcp, {
+            enabled: cfg.get("lazyMcpTools"),
+            isReadOnlyPlanMode: activePlan?.status === "draft",
+            planGuardOptions: { workspaceRoot, allowedMcpTools },
           });
-          if (schemas.length > 0) {
-            toolSchemaTok = Math.ceil(JSON.stringify(schemas).length / 3.8);
-          }
+          const activeFp = computeToolFingerprint(gw.activeTools);
+          const fullFp = computeToolFingerprint([...sortedNative, ...dedupedMcp]);
+          statusToolCount = gw.activeTools.length;
+          statusDeferredCount = gw.deferredCount;
+          toolSchemaTok = activeFp.estimatedSchemaTokens;
+          statusSavedSchemaTok = Math.max(0, fullFp.estimatedSchemaTokens - activeFp.estimatedSchemaTokens);
         } catch {
           toolSchemaTok = 0;
         } finally {
@@ -1376,6 +1350,14 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           ? `${formatTok(sentTok, exactSent !== undefined)} msg tok + ~${toolSchemaTok.toLocaleString()} tools (${statusToolCount}) ≈ ${estTotalTok.toLocaleString()} / ${contextLength.toLocaleString()} tok ${renderBar(estTotalTok / contextLength)} ${estTotalPct}%`
           : `${formatTok(sentTok, exactSent !== undefined)} / ${contextLength.toLocaleString()} tok ${renderBar(sentTok / contextLength)} ${sentPct}% (messages only)`) +
         ringNote;
+      const lastKvDiag = getLastKvDiagnosis(scopeId);
+      const lazyLine =
+        statusDeferredCount > 0
+          ? `\n• Lazy MCP Gateway: ${statusToolCount} active, ${statusDeferredCount} deferred (~${statusSavedSchemaTok.toLocaleString()} tok saved)`
+          : "";
+      const kvDiagLine = lastKvDiag
+        ? `\n• Last KV Audit: ${lastKvDiag.broke ? `⚠️ ${lastKvDiag.summary}` : `✓ ${lastKvDiag.summary}`}`
+        : "";
       const block = ctl.createContentBlock({
         includeInContext: false,
         style: { type: "customLabel", label: "silicon-harness" },
@@ -1390,6 +1372,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           `• Memory: ${mem.scopedCount} scoped, ${mem.globalCount} global${mem.globalMuted ? " [MUTED]" : ""}, ${mem.skillCount} skill(s)\n` +
           `• Sleep Memory: ${hippoList.memories.length} consolidated, ${hippoList.pendingEpisodes} pending (${sleepModeStr})\n` +
           `• Context: ${contextLine}` +
+          lazyLine +
+          kvDiagLine +
           (rawPct >= 80 && rawPct - sentPct >= 10 ? `\n• ${buildRingDriftNote(rawPct, sentPct)}` : ""),
       );
       return;
@@ -1555,15 +1539,32 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
           })
         : [];
     const seenNames = new Set(nativeTools.map((t) => t.name).filter(Boolean));
-    const connectedTools = [
-      ...nativeTools,
-      ...mcpTools.filter((t) => !t.name || !seenNames.has(t.name)),
-    ];
+    const sortedNative = sortToolsDeterministically(nativeTools);
+    const sortedMcp = sortToolsDeterministically(
+      mcpTools.filter((t) => !t.name || !seenNames.has(t.name)),
+    );
+    const gwResult = applyLazyMcpGateway(sortedNative, sortedMcp, {
+      enabled: cfg.get("lazyMcpTools"),
+      isReadOnlyPlanMode,
+      planGuardOptions: { workspaceRoot, allowedMcpTools },
+    });
+    if (gwResult.gatewayActive && !exploreCmd) {
+      ctl.createStatus({
+        status: "done",
+        text: `⚡ Lazy MCP Gateway: ${gwResult.deferredCount} MCP tools deferred behind sh_tool_search + sh_tool_call`,
+      });
+    }
+    const connectedTools = gwResult.activeTools;
 
   let effectiveTools = connectedTools;
   let blockedToolNames: string[] = [];
   if (isReadOnlyPlanMode && !exploreCmd) {
-    const gated = filterReadOnlyTools(connectedTools, allowedMcpTools);
+    const gated = filterReadOnlyTools(
+      connectedTools,
+      gwResult.gatewayActive && allowedMcpTools.length > 0
+        ? [...allowedMcpTools, "sh_tool_call"]
+        : allowedMcpTools,
+    );
     effectiveTools = gated.allowed;
     blockedToolNames = gated.blockedNames;
     ctl.createStatus({
@@ -1664,6 +1665,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   const resilientTools = wrapToolsForResilience(effectiveTools, ctl, {
     maxIdenticalCalls: 3,
     maxToolOutputChars: DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+    scopeId,
+    persistLargeOutputs: cfg.get("persistLargeToolOutputs"),
     onToolStatus: (text, meta) => {
       const toolName = meta?.toolName ?? text.match(/'([^']+)'/)?.[1];
       const phase = meta?.phase ?? "running";
@@ -1842,6 +1845,8 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
   if (ctl.abortSignal.aborted) return;
 
   const view = buildChatFromWire(compactResp.messages);
+  const turnToolFp = computeToolFingerprint(resilientTools);
+  const turnSystemHash = computeSystemPrefixHash(compactResp.messages);
   const rawTok = compactResp.tokens_before;
   const sentTok = compactResp.tokens_after;
   const rawPct = Math.round((rawTok / contextLength) * 100);
@@ -2065,6 +2070,33 @@ async function runHandler(ctl: PredictionLoopHandlerController): Promise<void> {
     const finalTel = readLiveSlotTelemetry(logStartOffset);
     const finalKv = computeEffectiveKvPct(effectiveTok, finalTel);
     if (finalKv !== undefined) lastKvKeepPct = finalKv;
+    const kvDiag = recordAndDiagnoseKvTurn(
+      scopeId,
+      {
+        modelId,
+        systemPrefixHash: turnSystemHash,
+        toolsOrderHash: turnToolFp.toolsOrderHash,
+        toolNames: turnToolFp.toolNames,
+        perToolHashes: turnToolFp.perToolHashes,
+      },
+      { effectiveKvPct: lastKvKeepPct, evalTokens: finalTel.promptEvalTokens },
+    );
+    if (
+      kvDiag.broke &&
+      kvDiag.reasons.some((r) =>
+        ["tool_schema_mutated", "tool_order_changed", "system_prompt_changed"].includes(r),
+      ) &&
+      !ctl.abortSignal.aborted
+    ) {
+      try {
+        ctl.createStatus({
+          status: "done",
+          text: `⚠️ KV prefix break detected: ${kvDiag.summary}`,
+        });
+      } catch {
+        // Ignore
+      }
+    }
     const ttftSec =
       verifiedStats?.timeToFirstTokenSec ?? Math.max(0.1, (Date.now() - prefillStartMs) / 1000);
     const tps = verifiedStats?.tokensPerSecond;
